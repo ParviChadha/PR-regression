@@ -1,0 +1,653 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include only the specific QuantLib headers you use, not <ql/quantlib.hpp> (the umbrella header takes about 12 s to compile per program, a specific header under 1 s). Use namespace QuantLib. The library is linked for you.
+- Use exactly the header paths below; do not guess paths. Every class needs its own header (Settings, SimpleQuote and the term-structure classes are not pulled in by other headers). Header for each class:
+    ql/qldefines.hpp (Real, Rate, Size, Integer), ql/settings.hpp (Settings), ql/handle.hpp (Handle, RelinkableHandle), ql/quote.hpp (Quote), ql/quotes/simplequote.hpp (SimpleQuote), ql/interestrate.hpp (InterestRate), ql/compounding.hpp (Compounding), ql/money.hpp (Money), ql/exercise.hpp (EuropeanExercise, AmericanExercise, BermudanExercise), ql/math/array.hpp (Array), ql/math/matrix.hpp (Matrix)
+    time: ql/time/date.hpp (Date, Month), ql/time/period.hpp (Period), ql/time/weekday.hpp (Weekday), ql/time/frequency.hpp (Frequency), ql/time/businessdayconvention.hpp, ql/time/dategenerationrule.hpp, ql/time/schedule.hpp (Schedule, MakeSchedule), ql/time/calendars/<name>.hpp (target.hpp: TARGET, unitedstates.hpp, unitedkingdom.hpp, nullcalendar.hpp, ...), ql/time/daycounters/actual360.hpp, actual365fixed.hpp, actualactual.hpp, thirty360.hpp
+    currencies: ql/currencies/europe.hpp (EURCurrency, GBPCurrency, ...), ql/currencies/america.hpp (USDCurrency, ...)
+    yield curves: ql/termstructures/yieldtermstructure.hpp (YieldTermStructure), ql/termstructures/yield/flatforward.hpp (FlatForward), ql/termstructures/yield/zerocurve.hpp (ZeroCurve, InterpolatedZeroCurve), ql/termstructures/yield/discountcurve.hpp (DiscountCurve, InterpolatedDiscountCurve), ql/termstructures/yield/piecewiseyieldcurve.hpp (PiecewiseYieldCurve) with ql/termstructures/yield/bootstraptraits.hpp (Discount, ZeroYield, ForwardRate), ql/termstructures/yield/ratehelpers.hpp (DepositRateHelper, FraRateHelper, SwapRateHelper), ql/termstructures/yield/oisratehelper.hpp (OISRateHelper), ql/termstructures/yield/bondhelpers.hpp, ql/termstructures/yield/fittedbonddiscountcurve.hpp, ql/termstructures/yield/nonlinearfittingmethods.hpp (NelsonSiegelFitting, SvenssonFitting)
+    volatility: ql/termstructures/volatility/equityfx/blackconstantvol.hpp (BlackConstantVol), ql/termstructures/volatility/equityfx/blackvariancesurface.hpp, ql/termstructures/volatility/optionlet/constantoptionletvol.hpp (ConstantOptionletVolatility), ql/termstructures/volatility/capfloor/constantcapfloortermvol.hpp, ql/termstructures/volatility/swaption/swaptionconstantvol.hpp (ConstantSwaptionVolatility)
+    inflation: ql/indexes/inflationindex.hpp (ZeroInflationIndex, YoYInflationIndex), ql/indexes/inflation/euhicp.hpp (EUHICP), ql/indexes/inflation/ukrpi.hpp (UKRPI), ql/indexes/inflation/uscpi.hpp (USCPI), ql/termstructures/inflationtermstructure.hpp, ql/termstructures/inflation/interpolatedzeroinflationcurve.hpp, ql/termstructures/inflation/inflationhelpers.hpp, ql/instruments/inflationcapfloor.hpp (YoYInflationCapFloor), ql/instruments/cpiswap.hpp, ql/instruments/zerocouponinflationswap.hpp
+    indexes: ql/indexes/ibor/euribor.hpp (Euribor, Euribor3M, Euribor6M), ql/indexes/ibor/sofr.hpp (the class is Sofr, not SOFR), ql/indexes/ibor/estr.hpp (Estr), ql/indexes/ibor/eonia.hpp (Eonia), ql/indexes/ibor/fedfunds.hpp (FedFunds)
+    cash flows: ql/cashflows/cashflows.hpp (CashFlows), ql/cashflows/fixedratecoupon.hpp (FixedRateCoupon, FixedRateLeg), ql/cashflows/iborcoupon.hpp (IborCoupon, IborLeg), ql/cashflows/overnightindexedcoupon.hpp (OvernightIndexedCoupon, OvernightLeg), ql/cashflows/overnightindexedcouponpricer.hpp
+    instruments: ql/instruments/payoffs.hpp (PlainVanillaPayoff, PercentageStrikePayoff, ...), ql/instruments/vanillaoption.hpp, ql/instruments/europeanoption.hpp, ql/instruments/cliquetoption.hpp, ql/instruments/vanillaswap.hpp, ql/instruments/makevanillaswap.hpp, ql/instruments/overnightindexedswap.hpp, ql/instruments/makeois.hpp, ql/instruments/capfloor.hpp (CapFloor, Cap, Floor), ql/instruments/swaption.hpp, ql/instruments/bonds/fixedratebond.hpp, ql/instruments/bonds/zerocouponbond.hpp, ql/instruments/bonds/floatingratebond.hpp
+    processes and models: ql/processes/blackscholesprocess.hpp (GeneralizedBlackScholesProcess, BlackScholesMertonProcess, BlackScholesProcess), ql/processes/hestonprocess.hpp, ql/models/equity/hestonmodel.hpp
+    engines: ql/pricingengines/vanilla/analyticeuropeanengine.hpp, analytichestonengine.hpp, binomialengine.hpp, fdblackscholesvanillaengine.hpp (all under ql/pricingengines/vanilla/), ql/pricingengines/swap/discountingswapengine.hpp, ql/pricingengines/bond/discountingbondengine.hpp, ql/pricingengines/capfloor/blackcapfloorengine.hpp, ql/pricingengines/capfloor/bacheliercapfloorengine.hpp, ql/pricingengines/swaption/blackswaptionengine.hpp, ql/pricingengines/cliquet/analyticcliquetengine.hpp, ql/pricingengines/blackformula.hpp (blackFormula), ql/pricingengines/blackcalculator.hpp, ql/pricingengines/bacheliercalculator.hpp
+    For a class not listed, use the header path shown in the diff or in the upstream tests above.
+- Smart pointers: QuantLib here uses Boost pointers. Use ext::shared_ptr and ext::make_shared for every QuantLib object, never std::shared_ptr or std::make_shared.
+- Do not use helpers from QuantLib's test suite (flatRate, flatVol, the fixtures, "utilities.hpp"): they are not in the library. Build curves and volatilities directly, e.g. ext::make_shared<FlatForward>(today, 0.03, Actual365Fixed()) and ext::make_shared<BlackConstantVol>(today, TARGET(), 0.20, Actual365Fixed()).
+- Always set the evaluation date first, e.g. Settings::instance().evaluationDate() = Date(15, January, 2026); never depend on today's date, which makes output change from day to day.
+- Print numbers with fixed precision (std::fixed << std::setprecision(10)) and dates with operator<<. std::setprecision needs #include <iomanip>; include every standard header you use (<iostream>, <iomanip>, <vector>, <string>, ...), since QuantLib headers do not pull them in reliably.
+- Format: real line breaks in the code, each #include on its own line. Write comments as /* ... */, never //.
+- Prefer analytic and lattice/finite-difference pricing engines. Do not use Monte Carlo engines (slow, and their output depends on seeds and thread counts).
+- Wrap calls that may fail in try/catch (std::exception& e) and print e.what() instead of crashing.
+
+[user]
+# Pull request #3030: Add New Zealand NZFMA calendar
+
+## Description
+Adds `NewZealand::NZFMA`, which follows the NZFMA recommended holidays, updated earlier this year. Wellington and Auckland Anniversary Days are considered holidays through 2025 and business days from 2026 onward.
+
+Please see https://swapsmonitor.com/%f0%9f%93%8c-new-zealand-business-day-nzbd-calendar-update/
+
+## Commit message
+
+
+## Discussion before merge
+- coveralls: [![Coverage Status](https://coveralls.io/builds/82915120/badge)](https://coveralls.io/builds/82915120)
+
+coverage: 79.732% (+0.003%) from 79.729% — **sdacek:nzfma_calendar** into **lballabio:master**
+- eltoder: These helpers are usually declared as `(Day d, Month m, Year y, Weekday w)` or similar to avoid recomputing date fields, which is a non-trivial computation.
+
+You can apply this to `NewZealand::CommonImpl::isBusinessDay()` as well for the same reason (which is an improvement on the current code). To do so you'll have to rename it and drop `override`, so you can change the signature.
+
+## Changed functions (from changes.py)
+- QuantLib::NewZealand::AucklandImpl::isBusinessDay(const Date &) (private); reached from the public API through: QuantLib::Calendar::isBusinessDay(const Date &), QuantLib::NewZealand::NewZealand(Market), QuantLib::operator!=(const Calendar &, const Calendar &), QuantLib::operator<<(std::ostream &, const Calendar &), QuantLib::operator==(const Calendar &, const Calendar &), QuantLib::sinkingSchedule(const Date &, const Period &, const Frequency &, const Calendar &), QuantLib::historicalForwardRatesAnalysis(SequenceStatistics &, std::vector<Date> &, std::vector<std::string> &, std::vector<Date> &, std::vector<std::string> &, std::vector<Period> &, const Date &, const Date &, const Period &, const ext::shared_ptr<InterestRateIndex> &, const Period &, const Period &, const std::vector<ext::shared_ptr<IborIndex>> &, const std::vector<ext::shared_ptr<SwapIndex>> &, const DayCounter &, Real, const Interpolator &), QuantLib::FloatingDigitalLeg(const Schedule &, const std::vector<Real> &, const ext::shared_ptr<InterestRateIndexType> &, const DayCounter &, BusinessDayConvention, const std::vector<Natural> &, const std::vector<Real> &, const std::vector<Spread> &, bool, const std::vector<Rate> &, Position::Type, bool, const std::vector<Rate> &, const std::vector<Rate> &, Position::Type, bool, const std::vector<Rate> &, const ext::shared_ptr<DigitalReplication> &, bool), QuantLib::FloatingLeg(const Schedule &, const std::vector<Real> &, const ext::shared_ptr<InterestRateIndexType> &, const DayCounter &, BusinessDayConvention, const std::vector<Natural> &, const std::vector<Real> &, const std::vector<Spread> &, const std::vector<Rate> &, const std::vector<Rate> &, bool, bool, Integer, Calendar, Period, Calendar, BusinessDayConvention, bool, BusinessDayConvention), QuantLib::AbcdAtmVolCurve::AbcdAtmVolCurve(Natural, const Calendar &, const std::vector<Period> &, const std::vector<Handle<Quote>> &, std::vector<bool>, BusinessDayConvention, const DayCounter &)
+- QuantLib::NewZealand::WellingtonImpl::isBusinessDay(const Date &) (private); reached from the public API through: QuantLib::Calendar::isBusinessDay(const Date &), QuantLib::NewZealand::NewZealand(Market), QuantLib::operator!=(const Calendar &, const Calendar &), QuantLib::operator<<(std::ostream &, const Calendar &), QuantLib::operator==(const Calendar &, const Calendar &), QuantLib::sinkingSchedule(const Date &, const Period &, const Frequency &, const Calendar &), QuantLib::historicalForwardRatesAnalysis(SequenceStatistics &, std::vector<Date> &, std::vector<std::string> &, std::vector<Date> &, std::vector<std::string> &, std::vector<Period> &, const Date &, const Date &, const Period &, const ext::shared_ptr<InterestRateIndex> &, const Period &, const Period &, const std::vector<ext::shared_ptr<IborIndex>> &, const std::vector<ext::shared_ptr<SwapIndex>> &, const DayCounter &, Real, const Interpolator &), QuantLib::FloatingDigitalLeg(const Schedule &, const std::vector<Real> &, const ext::shared_ptr<InterestRateIndexType> &, const DayCounter &, BusinessDayConvention, const std::vector<Natural> &, const std::vector<Real> &, const std::vector<Spread> &, bool, const std::vector<Rate> &, Position::Type, bool, const std::vector<Rate> &, const std::vector<Rate> &, Position::Type, bool, const std::vector<Rate> &, const ext::shared_ptr<DigitalReplication> &, bool), QuantLib::FloatingLeg(const Schedule &, const std::vector<Real> &, const ext::shared_ptr<InterestRateIndexType> &, const DayCounter &, BusinessDayConvention, const std::vector<Natural> &, const std::vector<Real> &, const std::vector<Spread> &, const std::vector<Rate> &, const std::vector<Rate> &, bool, bool, Integer, Calendar, Period, Calendar, BusinessDayConvention, bool, BusinessDayConvention), QuantLib::AbcdAtmVolCurve::AbcdAtmVolCurve(Natural, const Calendar &, const std::vector<Period> &, const std::vector<Handle<Quote>> &, std::vector<bool>, BusinessDayConvention, const DayCounter &)
+- QuantLib::NewZealand::CommonImpl (private)
+- QuantLib::NewZealand::NZFMAImpl::isBusinessDay(const Date &) (private); reached from the public API through: QuantLib::Calendar::isBusinessDay(const Date &), QuantLib::NewZealand::NewZealand(Market), QuantLib::operator!=(const Calendar &, const Calendar &), QuantLib::operator<<(std::ostream &, const Calendar &), QuantLib::operator==(const Calendar &, const Calendar &), QuantLib::sinkingSchedule(const Date &, const Period &, const Frequency &, const Calendar &), QuantLib::historicalForwardRatesAnalysis(SequenceStatistics &, std::vector<Date> &, std::vector<std::string> &, std::vector<Date> &, std::vector<std::string> &, std::vector<Period> &, const Date &, const Date &, const Period &, const ext::shared_ptr<InterestRateIndex> &, const Period &, const Period &, const std::vector<ext::shared_ptr<IborIndex>> &, const std::vector<ext::shared_ptr<SwapIndex>> &, const DayCounter &, Real, const Interpolator &), QuantLib::FloatingDigitalLeg(const Schedule &, const std::vector<Real> &, const ext::shared_ptr<InterestRateIndexType> &, const DayCounter &, BusinessDayConvention, const std::vector<Natural> &, const std::vector<Real> &, const std::vector<Spread> &, bool, const std::vector<Rate> &, Position::Type, bool, const std::vector<Rate> &, const std::vector<Rate> &, Position::Type, bool, const std::vector<Rate> &, const ext::shared_ptr<DigitalReplication> &, bool), QuantLib::FloatingLeg(const Schedule &, const std::vector<Real> &, const ext::shared_ptr<InterestRateIndexType> &, const DayCounter &, BusinessDayConvention, const std::vector<Natural> &, const std::vector<Real> &, const std::vector<Spread> &, const std::vector<Rate> &, const std::vector<Rate> &, bool, bool, Integer, Calendar, Period, Calendar, BusinessDayConvention, bool, BusinessDayConvention), QuantLib::AbcdAtmVolCurve::AbcdAtmVolCurve(Natural, const Calendar &, const std::vector<Period> &, const std::vector<Handle<Quote>> &, std::vector<bool>, BusinessDayConvention, const DayCounter &)
+- QuantLib::NewZealand::CommonImpl::isCommonBusinessDay(Day, Day, Month, Year, Weekday) (private); reached from the public API through: QuantLib::Calendar::isBusinessDay(const Date &), QuantLib::NewZealand::NewZealand(Market), QuantLib::operator!=(const Calendar &, const Calendar &), QuantLib::operator<<(std::ostream &, const Calendar &), QuantLib::operator==(const Calendar &, const Calendar &), QuantLib::sinkingSchedule(const Date &, const Period &, const Frequency &, const Calendar &), QuantLib::historicalForwardRatesAnalysis(SequenceStatistics &, std::vector<Date> &, std::vector<std::string> &, std::vector<Date> &, std::vector<std::string> &, std::vector<Period> &, const Date &, const Date &, const Period &, const ext::shared_ptr<InterestRateIndex> &, const Period &, const Period &, const std::vector<ext::shared_ptr<IborIndex>> &, const std::vector<ext::shared_ptr<SwapIndex>> &, const DayCounter &, Real, const Interpolator &), QuantLib::FloatingDigitalLeg(const Schedule &, const std::vector<Real> &, const ext::shared_ptr<InterestRateIndexType> &, const DayCounter &, BusinessDayConvention, const std::vector<Natural> &, const std::vector<Real> &, const std::vector<Spread> &, bool, const std::vector<Rate> &, Position::Type, bool, const std::vector<Rate> &, const std::vector<Rate> &, Position::Type, bool, const std::vector<Rate> &, const ext::shared_ptr<DigitalReplication> &, bool), QuantLib::FloatingLeg(const Schedule &, const std::vector<Real> &, const ext::shared_ptr<InterestRateIndexType> &, const DayCounter &, BusinessDayConvention, const std::vector<Natural> &, const std::vector<Real> &, const std::vector<Spread> &, const std::vector<Rate> &, const std::vector<Rate> &, bool, bool, Integer, Calendar, Period, Calendar, BusinessDayConvention, bool, BusinessDayConvention), QuantLib::AbcdAtmVolCurve::AbcdAtmVolCurve(Natural, const Calendar &, const std::vector<Period> &, const std::vector<Handle<Quote>> &, std::vector<bool>, BusinessDayConvention, const DayCounter &)
+- QuantLib::(anonymous)::isAucklandAnniversary(Day, Month, Weekday) (private); reached from the public API through: QuantLib::Calendar::isBusinessDay(const Date &), QuantLib::NewZealand::NewZealand(Market), QuantLib::operator!=(const Calendar &, const Calendar &), QuantLib::operator<<(std::ostream &, const Calendar &), QuantLib::operator==(const Calendar &, const Calendar &), QuantLib::sinkingSchedule(const Date &, const Period &, const Frequency &, const Calendar &), QuantLib::historicalForwardRatesAnalysis(SequenceStatistics &, std::vector<Date> &, std::vector<std::string> &, std::vector<Date> &, std::vector<std::string> &, std::vector<Period> &, const Date &, const Date &, const Period &, const ext::shared_ptr<InterestRateIndex> &, const Period &, const Period &, const std::vector<ext::shared_ptr<IborIndex>> &, const std::vector<ext::shared_ptr<SwapIndex>> &, const DayCounter &, Real, const Interpolator &), QuantLib::FloatingDigitalLeg(const Schedule &, const std::vector<Real> &, const ext::shared_ptr<InterestRateIndexType> &, const DayCounter &, BusinessDayConvention, const std::vector<Natural> &, const std::vector<Real> &, const std::vector<Spread> &, bool, const std::vector<Rate> &, Position::Type, bool, const std::vector<Rate> &, const std::vector<Rate> &, Position::Type, bool, const std::vector<Rate> &, const ext::shared_ptr<DigitalReplication> &, bool), QuantLib::FloatingLeg(const Schedule &, const std::vector<Real> &, const ext::shared_ptr<InterestRateIndexType> &, const DayCounter &, BusinessDayConvention, const std::vector<Natural> &, const std::vector<Real> &, const std::vector<Spread> &, const std::vector<Rate> &, const std::vector<Rate> &, bool, bool, Integer, Calendar, Period, Calendar, BusinessDayConvention, bool, BusinessDayConvention), QuantLib::AbcdAtmVolCurve::AbcdAtmVolCurve(Natural, const Calendar &, const std::vector<Period> &, const std::vector<Handle<Quote>> &, std::vector<bool>, BusinessDayConvention, const DayCounter &)
+- QuantLib::(anonymous)::isWellingtonAnniversary(Day, Month, Weekday) (private); reached from the public API through: QuantLib::Calendar::isBusinessDay(const Date &), QuantLib::NewZealand::NewZealand(Market), QuantLib::operator!=(const Calendar &, const Calendar &), QuantLib::operator<<(std::ostream &, const Calendar &), QuantLib::operator==(const Calendar &, const Calendar &), QuantLib::sinkingSchedule(const Date &, const Period &, const Frequency &, const Calendar &), QuantLib::historicalForwardRatesAnalysis(SequenceStatistics &, std::vector<Date> &, std::vector<std::string> &, std::vector<Date> &, std::vector<std::string> &, std::vector<Period> &, const Date &, const Date &, const Period &, const ext::shared_ptr<InterestRateIndex> &, const Period &, const Period &, const std::vector<ext::shared_ptr<IborIndex>> &, const std::vector<ext::shared_ptr<SwapIndex>> &, const DayCounter &, Real, const Interpolator &), QuantLib::FloatingDigitalLeg(const Schedule &, const std::vector<Real> &, const ext::shared_ptr<InterestRateIndexType> &, const DayCounter &, BusinessDayConvention, const std::vector<Natural> &, const std::vector<Real> &, const std::vector<Spread> &, bool, const std::vector<Rate> &, Position::Type, bool, const std::vector<Rate> &, const std::vector<Rate> &, Position::Type, bool, const std::vector<Rate> &, const ext::shared_ptr<DigitalReplication> &, bool), QuantLib::FloatingLeg(const Schedule &, const std::vector<Real> &, const ext::shared_ptr<InterestRateIndexType> &, const DayCounter &, BusinessDayConvention, const std::vector<Natural> &, const std::vector<Real> &, const std::vector<Spread> &, const std::vector<Rate> &, const std::vector<Rate> &, bool, bool, Integer, Calendar, Period, Calendar, BusinessDayConvention, bool, BusinessDayConvention), QuantLib::AbcdAtmVolCurve::AbcdAtmVolCurve(Natural, const Calendar &, const std::vector<Period> &, const std::vector<Handle<Quote>> &, std::vector<bool>, BusinessDayConvention, const DayCounter &)
+- QuantLib::NewZealand::NZFMAImpl (private)
+- QuantLib::NewZealand::NZFMAImpl::name() (private); reached from the public API through: QuantLib::Calendar::name(), QuantLib::operator!=(const Calendar &, const Calendar &), QuantLib::operator<<(std::ostream &, const Calendar &), QuantLib::operator==(const Calendar &, const Calendar &), QuantLib::sinkingSchedule(const Date &, const Period &, const Frequency &, const Calendar &), QuantLib::historicalForwardRatesAnalysis(SequenceStatistics &, std::vector<Date> &, std::vector<std::string> &, std::vector<Date> &, std::vector<std::string> &, std::vector<Period> &, const Date &, const Date &, const Period &, const ext::shared_ptr<InterestRateIndex> &, const Period &, const Period &, const std::vector<ext::shared_ptr<IborIndex>> &, const std::vector<ext::shared_ptr<SwapIndex>> &, const DayCounter &, Real, const Interpolator &), QuantLib::FloatingDigitalLeg(const Schedule &, const std::vector<Real> &, const ext::shared_ptr<InterestRateIndexType> &, const DayCounter &, BusinessDayConvention, const std::vector<Natural> &, const std::vector<Real> &, const std::vector<Spread> &, bool, const std::vector<Rate> &, Position::Type, bool, const std::vector<Rate> &, const std::vector<Rate> &, Position::Type, bool, const std::vector<Rate> &, const ext::shared_ptr<DigitalReplication> &, bool), QuantLib::FloatingLeg(const Schedule &, const std::vector<Real> &, const ext::shared_ptr<InterestRateIndexType> &, const DayCounter &, BusinessDayConvention, const std::vector<Natural> &, const std::vector<Real> &, const std::vector<Spread> &, const std::vector<Rate> &, const std::vector<Rate> &, bool, bool, Integer, Calendar, Period, Calendar, BusinessDayConvention, bool, BusinessDayConvention), QuantLib::AbcdAtmVolCurve::AbcdAtmVolCurve(Natural, const Calendar &, const std::vector<Period> &, const std::vector<Handle<Quote>> &, std::vector<bool>, BusinessDayConvention, const DayCounter &), QuantLib::AmortizingFixedRateBond::AmortizingFixedRateBond(Natural, const std::vector<Real> &, Schedule, const std::vector<Rate> &, const DayCounter &, BusinessDayConvention, const Date &, const Period &, const Calendar &, BusinessDayConvention, bool, const std::vector<Real> &, Integer)
+- QuantLib::NewZealand::CommonImpl::isBusinessDay(const Date &) (private); reached from the public API through: QuantLib::Calendar::isBusinessDay(const Date &), QuantLib::NewZealand::NewZealand(Market), QuantLib::operator!=(const Calendar &, const Calendar &), QuantLib::operator<<(std::ostream &, const Calendar &), QuantLib::operator==(const Calendar &, const Calendar &), QuantLib::sinkingSchedule(const Date &, const Period &, const Frequency &, const Calendar &), QuantLib::historicalForwardRatesAnalysis(SequenceStatistics &, std::vector<Date> &, std::vector<std::string> &, std::vector<Date> &, std::vector<std::string> &, std::vector<Period> &, const Date &, const Date &, const Period &, const ext::shared_ptr<InterestRateIndex> &, const Period &, const Period &, const std::vector<ext::shared_ptr<IborIndex>> &, const std::vector<ext::shared_ptr<SwapIndex>> &, const DayCounter &, Real, const Interpolator &), QuantLib::FloatingDigitalLeg(const Schedule &, const std::vector<Real> &, const ext::shared_ptr<InterestRateIndexType> &, const DayCounter &, BusinessDayConvention, const std::vector<Natural> &, const std::vector<Real> &, const std::vector<Spread> &, bool, const std::vector<Rate> &, Position::Type, bool, const std::vector<Rate> &, const std::vector<Rate> &, Position::Type, bool, const std::vector<Rate> &, const ext::shared_ptr<DigitalReplication> &, bool), QuantLib::FloatingLeg(const Schedule &, const std::vector<Real> &, const ext::shared_ptr<InterestRateIndexType> &, const DayCounter &, BusinessDayConvention, const std::vector<Natural> &, const std::vector<Real> &, const std::vector<Spread> &, const std::vector<Rate> &, const std::vector<Rate> &, bool, bool, Integer, Calendar, Period, Calendar, BusinessDayConvention, bool, BusinessDayConvention), QuantLib::AbcdAtmVolCurve::AbcdAtmVolCurve(Natural, const Calendar &, const std::vector<Period> &, const std::vector<Handle<Quote>> &, std::vector<bool>, BusinessDayConvention, const DayCounter &)
+- QuantLib::NewZealand::AucklandImpl (private)
+- QuantLib::NewZealand::NewZealand(Market) (public)
+- QuantLib::NewZealand::Market (public)
+
+## Declarations in the changed headers (after the change, comments removed)
+### ql/time/calendars/newzealand.hpp
+```cpp
+#ifndef quantlib_new_zealand_calendar_hpp
+#define quantlib_new_zealand_calendar_hpp
+#include <ql/time/calendar.hpp>
+namespace QuantLib {
+    class NewZealand : public Calendar {
+      private:
+        class CommonImpl : public Calendar::WesternImpl {
+          protected:
+            bool isCommonBusinessDay(Day d, Day dayOfYear, Month m, Year y, Weekday w) const;
+        };
+        class WellingtonImpl final : public CommonImpl {
+          public:
+            std::string name() const override { return "New Zealand (Wellington)"; }
+            bool isBusinessDay(const Date&) const override;
+        };
+        class AucklandImpl final : public CommonImpl {
+          public:
+            std::string name() const override { return "New Zealand (Auckland)"; }
+            bool isBusinessDay(const Date&) const override;
+        };
+        class NZFMAImpl final : public CommonImpl {
+          public:
+            std::string name() const override { return "New Zealand (NZFMA)"; }
+            bool isBusinessDay(const Date&) const override;
+        };
+      public:
+        enum Market { Wellington, Auckland, NZFMA };
+        explicit NewZealand(Market market = Wellington);
+    };
+}
+#endif
+```
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/ql/time/calendars/newzealand.cpp b/ql/time/calendars/newzealand.cpp
+index e138a2182..73deca9e0 100644
+--- a/ql/time/calendars/newzealand.cpp
++++ b/ql/time/calendars/newzealand.cpp
+@@ -21,11 +21,22 @@
+ 
+ namespace QuantLib {
+ 
+-    bool NewZealand::CommonImpl::isBusinessDay(const Date& date) const {
+-        Weekday w = date.weekday();
+-        Day d = date.dayOfMonth(), dd = date.dayOfYear();
+-        Month m = date.month();
+-        Year y = date.year();
++    namespace {
++
++        // Wellington Anniversary Day, Monday nearest to January 22nd
++        bool isWellingtonAnniversary(Day d, Month m, Weekday w) {
++            return w == Monday && d >= 19 && d <= 25 && m == January;
++        }
++
++        // Auckland Anniversary Day, Monday nearest to January 29th
++        bool isAucklandAnniversary(Day d, Month m, Weekday w) {
++            return w == Monday && ((d >= 26 && m == January) || (d == 1 && m == February));
++        }
++
++    }
++
++    bool NewZealand::CommonImpl::isCommonBusinessDay(Day d, Day dayOfYear, Month m, Year y,
++                                                     Weekday w) const {
+         Day em = easterMonday(y);
+         if (isWeekend(w)
+             // New Year's Day (possibly moved to Monday or Tuesday)
+@@ -38,9 +49,9 @@ namespace QuantLib {
+             || (d == 6 && m == February)
+             || ((d == 7 || d == 8) && w == Monday && m == February && y > 2013)
+             // Good Friday
+-            || (dd == em-3)
++            || (dayOfYear == em-3)
+             // Easter Monday
+-            || (dd == em)
++            || (dayOfYear == em)
+             // ANZAC Day. April 25th (possibly moved to Monday since 2013) 
+             || (d == 25 && m == April)
+             || ((d == 26 || d == 27) && w == Monday && m == April && y > 2013)
+@@ -81,35 +92,36 @@ namespace QuantLib {
+     }
+ 
+     bool NewZealand::WellingtonImpl::isBusinessDay(const Date& date) const {
+-        if (!NewZealand::CommonImpl::isBusinessDay(date))
+-            return false;
+         Weekday w = date.weekday();
+-        Day d = date.dayOfMonth();
++        Day d = date.dayOfMonth(), dd = date.dayOfYear();
+         Month m = date.month();
+-        // Anniversary Day, Monday nearest January 22nd
+-        if ((d >= 19 && d <= 25) && w == Monday && m == January)
+-            return false; // NOLINT(readability-simplify-boolean-expr)
+-        return true;
++        Year y = date.year();
++        return isCommonBusinessDay(d, dd, m, y, w) && !isWellingtonAnniversary(d, m, w);
+     }
+ 
+     bool NewZealand::AucklandImpl::isBusinessDay(const Date& date) const {
+-        if (!NewZealand::CommonImpl::isBusinessDay(date))
+-            return false;
+         Weekday w = date.weekday();
+-        Day d = date.dayOfMonth();
++        Day d = date.dayOfMonth(), dd = date.dayOfYear();
+         Month m = date.month();
+-        // Anniversary Day, Monday nearest January 29nd
+-        if ((d >= 26 && w == Monday && m == January)
+-            || (d == 1 && w == Monday && m == February))
+-            return false; // NOLINT(readability-simplify-boolean-expr)
+-        return true;
++        Year y = date.year();
++        return isCommonBusinessDay(d, dd, m, y, w) && !isAucklandAnniversary(d, m, w);
++    }
++
++    bool NewZealand::NZFMAImpl::isBusinessDay(const Date& date) const {
++        Weekday w = date.weekday();
++        Day d = date.dayOfMonth(), dd = date.dayOfYear();
++        Month m = date.month();
++        Year y = date.year();
++        return isCommonBusinessDay(d, dd, m, y, w)
++            && (y >= 2026
++                || !(isWellingtonAnniversary(d, m, w) || isAucklandAnniversary(d, m, w)));
+     }
+-        
+ 
+     NewZealand::NewZealand(Market market) {
+         // all calendar instances for a given market share the same implementation instance
+         static auto wellingtonImpl = ext::make_shared<NewZealand::WellingtonImpl>();
+         static auto aucklandImpl = ext::make_shared<NewZealand::AucklandImpl>();
++        static auto nzfmaImpl = ext::make_shared<NewZealand::NZFMAImpl>();
+ 
+         switch (market) {
+           case Wellington:
+@@ -118,6 +130,9 @@ namespace QuantLib {
+           case Auckland:
+             impl_ = aucklandImpl;
+             break;
++          case NZFMA:
++            impl_ = nzfmaImpl;
++            break;
+           default:
+             QL_FAIL("unknown market");
+         }
+diff --git a/ql/time/calendars/newzealand.hpp b/ql/time/calendars/newzealand.hpp
+index ac6b4c48b..0b748ea6c 100644
+--- a/ql/time/calendars/newzealand.hpp
++++ b/ql/time/calendars/newzealand.hpp
+@@ -34,7 +34,7 @@ namespace QuantLib {
+         <li>Saturdays</li>
+         <li>Sundays</li>
+         <li>New Year's Day, January 1st (possibly moved to Monday or Tuesday)</li>
+-        <li>Day after New Year's Day, January 2st (possibly moved to Monday or Tuesday)</li>
++        <li>Day after New Year's Day, January 2nd (possibly moved to Monday or Tuesday)</li>
+         <li>Waitangi Day. February 6th (possibly moved to Monday since 2013)</li>
+         <li>Good Friday</li>
+         <li>Easter Monday</li>
+@@ -53,9 +53,15 @@ namespace QuantLib {
+ 
+         Additional holidays for Auckland:
+         <ul>
+-        <li>Anniversary Day, Monday nearest January 29nd</li>
++        <li>Anniversary Day, Monday nearest January 29th</li>
+         </ul>
+-        
++
++        Additional holidays for NZFMA (New Zealand Financial Markets
++        Association recommended non-business days):
++        <ul>
++        <li>Wellington and Auckland Anniversary Days, up to and including 2025</li>
++        </ul>
++
+         \note The holiday rules for New Zealand were documented by
+               David Gilbert for IDB (http://www.jrefinery.com/ibd/)
+               The Matariki holiday calendar has been released by the NZ Government
+@@ -66,8 +72,8 @@ namespace QuantLib {
+     class NewZealand : public Calendar {
+       private:
+         class CommonImpl : public Calendar::WesternImpl {
+-          public:
+-            bool isBusinessDay(const Date&) const override;
++          protected:
++            bool isCommonBusinessDay(Day d, Day dayOfYear, Month m, Year y, Weekday w) const;
+         };
+         class WellingtonImpl final : public CommonImpl {
+           public:
+@@ -79,9 +85,14 @@ namespace QuantLib {
+             std::string name() const override { return "New Zealand (Auckland)"; }
+             bool isBusinessDay(const Date&) const override;
+         };
++        class NZFMAImpl final : public CommonImpl {
++          public:
++            std::string name() const override { return "New Zealand (NZFMA)"; }
++            bool isBusinessDay(const Date&) const override;
++        };
+       public:
+         //! NZ calendars
+-        enum Market { Wellington, Auckland };
++        enum Market { Wellington, Auckland, NZFMA };
+         explicit NewZealand(Market market = Wellington);
+     };
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit 6042ed01b that use the changed code.
+// Names searched (test lines using each): NewZealand (0), Market (19), isBusinessDay (160), sinkingSchedule (1), historicalForwardRatesAnalysis (0), FloatingDigitalLeg (0), FloatingLeg (0), AbcdAtmVolCurve (0), name (74), AmortizingFixedRateBond (0), operator!= (0), operator<< (0), operator== (0), CommonImpl (0), isCommonBusinessDay (0), NZFMAImpl (0), AucklandImpl (0)
+
+// ---- test-suite/amortizingbond.cpp:47-71  (uses: sinkingSchedule)
+                      0.477415295, 0.536821623, 0.599550525,
+                      0.665302495, 0.733764574, 0.804622617,
+                      0.877571570, 0.952323396, 1.028612597};
+
+    Frequency freq = Monthly;
+
+    Date refDate = Settings::instance().evaluationDate();
+
+    const Real tolerance = 1.0e-6;
+
+    for (Size i=0; i<std::size(rates); ++i) {
+
+        auto schedule = sinkingSchedule(refDate, Period(30, Years), freq, NullCalendar());
+        auto notionals = sinkingNotionals(Period(30, Years), freq, rates[i], 100.0);
+
+        AmortizingFixedRateBond myBond(0, notionals, schedule, {rates[i]},
+                                       ActualActual(ActualActual::ISMA));
+
+        const Leg& cashflows = myBond.cashflows();
+
+        for (Size k=0; k < cashflows.size() / 2; ++k) {
+            Real coupon = cashflows[2*k]->amount();
+            Real principal = cashflows[2*k+1]->amount();
+            Real totalAmount = coupon + principal;
+
+
+// ---- test-suite/marketmodel.cpp:360-384  (uses: Market)
+}
+
+enum MeasureType { ProductSuggested, Terminal,
+                   MoneyMarket, MoneyMarketPlus };
+
+std::string measureTypeToString(MeasureType type) {
+    switch (type) {
+      case ProductSuggested:
+        return "ProductSuggested measure";
+      case Terminal:
+        return "Terminal measure";
+      case MoneyMarket:
+        return "Money Market measure";
+      case MoneyMarketPlus:
+        return "Money Market Plus measure";
+      default:
+        QL_FAIL("unknown measure type");
+    }
+}
+
+std::vector<Size> makeMeasure(const MarketModelMultiProduct& product,
+                              MeasureType measureType) {
+    std::vector<Size> result;
+    const EvolutionDescription& evolution(product.evolution());
+    switch (measureType) {
+
+// ---- test-suite/marketmodel_cms.cpp:259-283  (uses: Market)
+}
+
+enum MeasureType { ProductSuggested, Terminal,
+                   MoneyMarket, MoneyMarketPlus };
+
+std::string measureTypeToString(MeasureType type) {
+    switch (type) {
+      case ProductSuggested:
+        return "ProductSuggested measure";
+      case Terminal:
+        return "Terminal measure";
+      case MoneyMarket:
+        return "Money Market measure";
+      case MoneyMarketPlus:
+        return "Money Market Plus measure";
+      default:
+        QL_FAIL("unknown measure type");
+    }
+}
+
+std::vector<Size> makeMeasure(const MarketModelMultiProduct& product,
+                              MeasureType measureType) {
+    std::vector<Size> result;
+    const EvolutionDescription& evolution(product.evolution());
+    switch (measureType) {
+
+// ---- test-suite/marketmodel_smm.cpp:255-279  (uses: Market)
+}
+
+enum MeasureType { ProductSuggested, Terminal,
+                   MoneyMarket, MoneyMarketPlus };
+
+std::string measureTypeToString(MeasureType type) {
+    switch (type) {
+      case ProductSuggested:
+        return "ProductSuggested measure";
+      case Terminal:
+        return "Terminal measure";
+      case MoneyMarket:
+        return "Money Market measure";
+      case MoneyMarketPlus:
+        return "Money Market Plus measure";
+      default:
+        QL_FAIL("unknown measure type");
+    }
+}
+
+std::vector<Size> makeMeasure(const MarketModelMultiProduct& product,
+                              MeasureType measureType) {
+    std::vector<Size> result;
+    const EvolutionDescription& evolution(product.evolution());
+    switch (measureType) {
+
+// ---- test-suite/daycounters.cpp:1141-1173  (uses: Market)
+BOOST_AUTO_TEST_CASE(testActualActualOutOfScheduleRange) {
+    BOOST_TEST_MESSAGE("Testing usage of actual/actual out of schedule...");
+
+    Date today = Date(10, November, 2020);
+    Date temp = Settings::instance().evaluationDate();
+    Settings::instance().evaluationDate() = today;
+
+    Date effectiveDate = Date(21, May, 2019);
+    Date terminationDate = Date(21, May, 2029);
+    Period tenor = Period(1, Years);
+    Calendar calendar = China(China::Market::IB);
+    BusinessDayConvention convention = Unadjusted;
+    BusinessDayConvention terminationDateConvention = convention;
+    DateGeneration::Rule rule = DateGeneration::Backward;
+    bool endOfMonth = false;
+
+    Schedule schedule = Schedule(effectiveDate, terminationDate, tenor, calendar, convention,
+                                 terminationDateConvention, rule, endOfMonth);
+    DayCounter dayCounter = ActualActual(ActualActual::Convention::Bond, schedule);
+    bool raised = false;
+
+    try {
+        dayCounter.yearFraction(today, today + Period(9, Years));
+    } catch (const std::exception&) {
+        raised = true;
+    }
+       
+    if (!raised) {
+        BOOST_FAIL("Exception expected but did not happen!");
+    }
+
+    Settings::instance().evaluationDate() = temp;
+}
+
+// ---- test-suite/markovfunctional.cpp:1062-1086  (uses: Market)
+                 MarkovFunctional::ModelSettings::KahaleSmile |
+                 MarkovFunctional::ModelSettings::SmileExponentialExtrapolation)
+            .withSmileMoneynessCheckpoints(money)));
+
+    MarkovFunctional::ModelOutputs outputs1 =
+        mf1->modelOutputs(); // this costs a lot of time, so only use it if you
+                             // want to check the calibration
+    // BOOST_TEST_MESSAGE(outputs1);
+
+    for (Size i = 0; i < outputs1.expiries_.size(); i++) {
+        if (fabs(outputs1.marketZerorate_[i] - outputs1.modelZerorate_[i]) >
+            tol0)
+            BOOST_ERROR("Basket 1 / flat termstructures : Market zero rate ("
+                        << outputs1.marketZerorate_[i]
+                        << ") and model zero rate ("
+                        << outputs1.modelZerorate_[i] << ") do not agree.");
+    }
+
+    for (Size i = 0; i < outputs1.expiries_.size(); i++) {
+        for (Size j = 0; j < outputs1.smileStrikes_[i].size(); j++) {
+            if (fabs(outputs1.marketCallPremium_[i][j] -
+                     outputs1.modelCallPremium_[i][j]) > tol1)
+                BOOST_ERROR(
+                    "Basket 1 / flat termstructures : Market call premium ("
+                    << outputs1.marketCallPremium_[i][j]
+
+// ---- test-suite/commodityunitofmeasure.cpp:33-40  (uses: name)
+BOOST_AUTO_TEST_CASE(testCommodityType) {
+    BOOST_TEST_MESSAGE("Testing commodity type...");
+
+    CommodityType commodityType("Heating Oil", "HO");
+
+    BOOST_CHECK_EQUAL(commodityType.name(), "Heating Oil");
+    BOOST_CHECK_EQUAL(commodityType.code(), "HO");
+}
+
+# Programs to repair
+
+## gen_05.cpp (detect)
+Intent: Compare Wellington and NZFMA calendars on Wellington Anniversary Day in 2026.
+DETECTION REWRITE. The program fails to compile against the OLD library because the API or type it uses is not accepted there; it compiles against the NEW one. Rewrite it so it compiles against both. Check whether the expression is well-formed with the detection idiom (std::void_t or requires), print that result, and use the expression ONLY inside a function template that depends on the types involved, guarded by `if constexpr`. This matters: `if constexpr` in a plain function such as main() does NOT discard the other branch, so the old library would still fail to compile. Call that function template from main. When the expression is supported, exercise it fully (print every result, wrap throwing calls in try/catch). Keep the same types and inputs. Skeleton:
+```cpp
+template <class J, class K, class = void> struct can_use : std::false_type {};
+template <class J, class K>
+struct can_use<J, K, std::void_t<decltype(std::declval<J&>()[std::declval<K>()])>> : std::true_type {};
+template <class J, class K> void probe(J& j, K&& k) {
+    std::cout << "supported: " << can_use<J, K>::value << "\n";
+    if constexpr (can_use<J, K>::value) { /* use j[k] here, print results */ }
+}
+```
+(Replace the decltype expression with the one under test.)
+Compiler errors:
+```
+gen_05.cpp:15:38: error: ‘NZFMA’ is not a member of ‘QuantLib::NewZealand’
+```
+Source:
+```cpp
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+/* removed #include <ql/time/month.hpp>: no such header in the library */
+#include <ql/time/calendars/newzealand.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        NewZealand wellington(NewZealand::Wellington);
+        NewZealand nzfma(NewZealand::NZFMA);
+        Date ann(19, January, 2026);
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Wellington is business day 2026: " << (wellington.isBusinessDay(ann) ? "true" : "false") << std::endl;
+        std::cout << "NZFMA is business day 2026: " << (nzfma.isBusinessDay(ann) ? "true" : "false") << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_06.cpp (detect)
+Intent: Compare Auckland and NZFMA calendars on Auckland Anniversary Day in 2025.
+DETECTION REWRITE. The program fails to compile against the OLD library because the API or type it uses is not accepted there; it compiles against the NEW one. Rewrite it so it compiles against both. Check whether the expression is well-formed with the detection idiom (std::void_t or requires), print that result, and use the expression ONLY inside a function template that depends on the types involved, guarded by `if constexpr`. This matters: `if constexpr` in a plain function such as main() does NOT discard the other branch, so the old library would still fail to compile. Call that function template from main. When the expression is supported, exercise it fully (print every result, wrap throwing calls in try/catch). Keep the same types and inputs. Skeleton:
+```cpp
+template <class J, class K, class = void> struct can_use : std::false_type {};
+template <class J, class K>
+struct can_use<J, K, std::void_t<decltype(std::declval<J&>()[std::declval<K>()])>> : std::true_type {};
+template <class J, class K> void probe(J& j, K&& k) {
+    std::cout << "supported: " << can_use<J, K>::value << "\n";
+    if constexpr (can_use<J, K>::value) { /* use j[k] here, print results */ }
+}
+```
+(Replace the decltype expression with the one under test.)
+Compiler errors:
+```
+gen_06.cpp:15:38: error: ‘NZFMA’ is not a member of ‘QuantLib::NewZealand’
+```
+Source:
+```cpp
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+/* removed #include <ql/time/month.hpp>: no such header in the library */
+#include <ql/time/calendars/newzealand.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        NewZealand auckland(NewZealand::Auckland);
+        NewZealand nzfma(NewZealand::NZFMA);
+        Date ann(27, January, 2025);
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Auckland is business day 2025: " << (auckland.isBusinessDay(ann) ? "true" : "false") << std::endl;
+        std::cout << "NZFMA is business day 2025: " << (nzfma.isBusinessDay(ann) ? "true" : "false") << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_07.cpp (detect)
+Intent: Compare Auckland and NZFMA calendars on Auckland Anniversary Day in 2026.
+DETECTION REWRITE. The program fails to compile against the OLD library because the API or type it uses is not accepted there; it compiles against the NEW one. Rewrite it so it compiles against both. Check whether the expression is well-formed with the detection idiom (std::void_t or requires), print that result, and use the expression ONLY inside a function template that depends on the types involved, guarded by `if constexpr`. This matters: `if constexpr` in a plain function such as main() does NOT discard the other branch, so the old library would still fail to compile. Call that function template from main. When the expression is supported, exercise it fully (print every result, wrap throwing calls in try/catch). Keep the same types and inputs. Skeleton:
+```cpp
+template <class J, class K, class = void> struct can_use : std::false_type {};
+template <class J, class K>
+struct can_use<J, K, std::void_t<decltype(std::declval<J&>()[std::declval<K>()])>> : std::true_type {};
+template <class J, class K> void probe(J& j, K&& k) {
+    std::cout << "supported: " << can_use<J, K>::value << "\n";
+    if constexpr (can_use<J, K>::value) { /* use j[k] here, print results */ }
+}
+```
+(Replace the decltype expression with the one under test.)
+Compiler errors:
+```
+gen_07.cpp:15:38: error: ‘NZFMA’ is not a member of ‘QuantLib::NewZealand’
+```
+Source:
+```cpp
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+/* removed #include <ql/time/month.hpp>: no such header in the library */
+#include <ql/time/calendars/newzealand.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        NewZealand auckland(NewZealand::Auckland);
+        NewZealand nzfma(NewZealand::NZFMA);
+        Date ann(26, January, 2026);
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Auckland is business day 2026: " << (auckland.isBusinessDay(ann) ? "true" : "false") << std::endl;
+        std::cout << "NZFMA is business day 2026: " << (nzfma.isBusinessDay(ann) ? "true" : "false") << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_08.cpp (detect)
+Intent: Check that Waitangi Day is correctly treated as a holiday in NZFMA calendar.
+DETECTION REWRITE. The program fails to compile against the OLD library because the API or type it uses is not accepted there; it compiles against the NEW one. Rewrite it so it compiles against both. Check whether the expression is well-formed with the detection idiom (std::void_t or requires), print that result, and use the expression ONLY inside a function template that depends on the types involved, guarded by `if constexpr`. This matters: `if constexpr` in a plain function such as main() does NOT discard the other branch, so the old library would still fail to compile. Call that function template from main. When the expression is supported, exercise it fully (print every result, wrap throwing calls in try/catch). Keep the same types and inputs. Skeleton:
+```cpp
+template <class J, class K, class = void> struct can_use : std::false_type {};
+template <class J, class K>
+struct can_use<J, K, std::void_t<decltype(std::declval<J&>()[std::declval<K>()])>> : std::true_type {};
+template <class J, class K> void probe(J& j, K&& k) {
+    std::cout << "supported: " << can_use<J, K>::value << "\n";
+    if constexpr (can_use<J, K>::value) { /* use j[k] here, print results */ }
+}
+```
+(Replace the decltype expression with the one under test.)
+Compiler errors:
+```
+gen_08.cpp:14:38: error: ‘NZFMA’ is not a member of ‘QuantLib::NewZealand’
+```
+Source:
+```cpp
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+/* removed #include <ql/time/month.hpp>: no such header in the library */
+#include <ql/time/calendars/newzealand.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        NewZealand nzfma(NewZealand::NZFMA);
+        Date waitangi(6, February, 2026);
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Waitangi day 2026 is business day: " << (nzfma.isBusinessDay(waitangi) ? "true" : "false") << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

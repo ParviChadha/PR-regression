@@ -1,0 +1,1470 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include only the specific QuantLib headers you use, not <ql/quantlib.hpp> (the umbrella header takes about 12 s to compile per program, a specific header under 1 s). Use namespace QuantLib. The library is linked for you.
+- Use exactly the header paths below; do not guess paths. Every class needs its own header (Settings, SimpleQuote and the term-structure classes are not pulled in by other headers). Header for each class:
+    ql/qldefines.hpp (Real, Rate, Size, Integer), ql/settings.hpp (Settings), ql/handle.hpp (Handle, RelinkableHandle), ql/quote.hpp (Quote), ql/quotes/simplequote.hpp (SimpleQuote), ql/interestrate.hpp (InterestRate), ql/compounding.hpp (Compounding), ql/money.hpp (Money), ql/exercise.hpp (EuropeanExercise, AmericanExercise, BermudanExercise), ql/math/array.hpp (Array), ql/math/matrix.hpp (Matrix)
+    time: ql/time/date.hpp (Date, Month), ql/time/period.hpp (Period), ql/time/weekday.hpp (Weekday), ql/time/frequency.hpp (Frequency), ql/time/businessdayconvention.hpp, ql/time/dategenerationrule.hpp, ql/time/schedule.hpp (Schedule, MakeSchedule), ql/time/calendars/<name>.hpp (target.hpp: TARGET, unitedstates.hpp, unitedkingdom.hpp, nullcalendar.hpp, ...), ql/time/daycounters/actual360.hpp, actual365fixed.hpp, actualactual.hpp, thirty360.hpp
+    currencies: ql/currencies/europe.hpp (EURCurrency, GBPCurrency, ...), ql/currencies/america.hpp (USDCurrency, ...)
+    yield curves: ql/termstructures/yieldtermstructure.hpp (YieldTermStructure), ql/termstructures/yield/flatforward.hpp (FlatForward), ql/termstructures/yield/zerocurve.hpp (ZeroCurve, InterpolatedZeroCurve), ql/termstructures/yield/discountcurve.hpp (DiscountCurve, InterpolatedDiscountCurve), ql/termstructures/yield/piecewiseyieldcurve.hpp (PiecewiseYieldCurve) with ql/termstructures/yield/bootstraptraits.hpp (Discount, ZeroYield, ForwardRate), ql/termstructures/yield/ratehelpers.hpp (DepositRateHelper, FraRateHelper, SwapRateHelper), ql/termstructures/yield/oisratehelper.hpp (OISRateHelper), ql/termstructures/yield/bondhelpers.hpp, ql/termstructures/yield/fittedbonddiscountcurve.hpp, ql/termstructures/yield/nonlinearfittingmethods.hpp (NelsonSiegelFitting, SvenssonFitting)
+    volatility: ql/termstructures/volatility/equityfx/blackconstantvol.hpp (BlackConstantVol), ql/termstructures/volatility/equityfx/blackvariancesurface.hpp, ql/termstructures/volatility/optionlet/constantoptionletvol.hpp (ConstantOptionletVolatility), ql/termstructures/volatility/capfloor/constantcapfloortermvol.hpp, ql/termstructures/volatility/swaption/swaptionconstantvol.hpp (ConstantSwaptionVolatility)
+    inflation: ql/indexes/inflationindex.hpp (ZeroInflationIndex, YoYInflationIndex), ql/indexes/inflation/euhicp.hpp (EUHICP), ql/indexes/inflation/ukrpi.hpp (UKRPI), ql/indexes/inflation/uscpi.hpp (USCPI), ql/termstructures/inflationtermstructure.hpp, ql/termstructures/inflation/interpolatedzeroinflationcurve.hpp, ql/termstructures/inflation/inflationhelpers.hpp, ql/instruments/inflationcapfloor.hpp (YoYInflationCapFloor), ql/instruments/cpiswap.hpp, ql/instruments/zerocouponinflationswap.hpp
+    indexes: ql/indexes/ibor/euribor.hpp (Euribor, Euribor3M, Euribor6M), ql/indexes/ibor/sofr.hpp (the class is Sofr, not SOFR), ql/indexes/ibor/estr.hpp (Estr), ql/indexes/ibor/eonia.hpp (Eonia), ql/indexes/ibor/fedfunds.hpp (FedFunds)
+    cash flows: ql/cashflows/cashflows.hpp (CashFlows), ql/cashflows/fixedratecoupon.hpp (FixedRateCoupon, FixedRateLeg), ql/cashflows/iborcoupon.hpp (IborCoupon, IborLeg), ql/cashflows/overnightindexedcoupon.hpp (OvernightIndexedCoupon, OvernightLeg), ql/cashflows/overnightindexedcouponpricer.hpp
+    instruments: ql/instruments/payoffs.hpp (PlainVanillaPayoff, PercentageStrikePayoff, ...), ql/instruments/vanillaoption.hpp, ql/instruments/europeanoption.hpp, ql/instruments/cliquetoption.hpp, ql/instruments/vanillaswap.hpp, ql/instruments/makevanillaswap.hpp, ql/instruments/overnightindexedswap.hpp, ql/instruments/makeois.hpp, ql/instruments/capfloor.hpp (CapFloor, Cap, Floor), ql/instruments/swaption.hpp, ql/instruments/bonds/fixedratebond.hpp, ql/instruments/bonds/zerocouponbond.hpp, ql/instruments/bonds/floatingratebond.hpp
+    processes and models: ql/processes/blackscholesprocess.hpp (GeneralizedBlackScholesProcess, BlackScholesMertonProcess, BlackScholesProcess), ql/processes/hestonprocess.hpp, ql/models/equity/hestonmodel.hpp
+    engines: ql/pricingengines/vanilla/analyticeuropeanengine.hpp, analytichestonengine.hpp, binomialengine.hpp, fdblackscholesvanillaengine.hpp (all under ql/pricingengines/vanilla/), ql/pricingengines/swap/discountingswapengine.hpp, ql/pricingengines/bond/discountingbondengine.hpp, ql/pricingengines/capfloor/blackcapfloorengine.hpp, ql/pricingengines/capfloor/bacheliercapfloorengine.hpp, ql/pricingengines/swaption/blackswaptionengine.hpp, ql/pricingengines/cliquet/analyticcliquetengine.hpp, ql/pricingengines/blackformula.hpp (blackFormula), ql/pricingengines/blackcalculator.hpp, ql/pricingengines/bacheliercalculator.hpp
+    For a class not listed, use the header path shown in the diff or in the upstream tests above.
+- Smart pointers: QuantLib here uses Boost pointers. Use ext::shared_ptr and ext::make_shared for every QuantLib object, never std::shared_ptr or std::make_shared.
+- Do not use helpers from QuantLib's test suite (flatRate, flatVol, the fixtures, "utilities.hpp"): they are not in the library. Build curves and volatilities directly, e.g. ext::make_shared<FlatForward>(today, 0.03, Actual365Fixed()) and ext::make_shared<BlackConstantVol>(today, TARGET(), 0.20, Actual365Fixed()).
+- Always set the evaluation date first, e.g. Settings::instance().evaluationDate() = Date(15, January, 2026); never depend on today's date, which makes output change from day to day.
+- Print numbers with fixed precision (std::fixed << std::setprecision(10)) and dates with operator<<. std::setprecision needs #include <iomanip>; include every standard header you use (<iostream>, <iomanip>, <vector>, <string>, ...), since QuantLib headers do not pull them in reliably.
+- Format: real line breaks in the code, each #include on its own line. Write comments as /* ... */, never //.
+- Prefer analytic and lattice/finite-difference pricing engines. Do not use Monte Carlo engines (slow, and their output depends on seeds and thread counts).
+- Wrap calls that may fail in try/catch (std::exception& e) and print e.what() instead of crashing.
+
+[user]
+# Pull request #2986: Add optional equity-coupon frequency to equity total return swaps
+
+## Description
+Related to #2862
+In equity total return swaps, the equity leg has only one payment. Extended EquityTotalReturnSwap with an optional equity payment frequency, reusing EquityCashFlow for each settlement period.
+
+## Commit message
+
+
+## Discussion before merge
+- CLAassistant: [![CLA assistant check](https://cla-assistant.io/pull/badge/signed)](https://cla-assistant.io/lballabio/QuantLib?pullRequest=2986) <br/>All committers have signed the CLA.
+- boring-cyborg[bot]: Thanks for opening this pull request!  It might take a while before we look at it, so don't worry if there seems to be no feedback.  We'll get to it.
+- coveralls: [![Coverage Status](https://coveralls.io/builds/82871293/badge)](https://coveralls.io/builds/82871293)
+
+coverage: 79.677% (+0.01%) from 79.665% — **jeganathan-shyam:feature/issue-2862-shyam-equity-total-return-swap** into **lballabio:master**
+- lballabio: Instead of defining a new enumeration, you could pass the frequency of the equity payments.  `Once` or `0` would give you the current payment at maturity, while passing a different frequency would also allow you to create equity cash flows independently of the frequency of the funding leg.
+- lballabio: I would probably add the new argument at the end of the existing constructors, instead of defining new ones.  They might multiply quickly if we keep adding flags for optional resets, dividends and whatnot.
+
+## Changed functions (from changes.py)
+- QuantLib::(anonymous)::createEquityLeg(const Schedule &, const ext::shared_ptr<EquityIndex> &, Real, Frequency, const Calendar &, BusinessDayConvention, Natural) (private); reached from the public API through: QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(Type, Real, Schedule, ext::shared_ptr<EquityIndex>, const ext::shared_ptr<IborIndex> &, DayCounter, Rate, Real, Calendar, BusinessDayConvention, Natural, Frequency), QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(Type, Real, Schedule, ext::shared_ptr<EquityIndex>, const ext::shared_ptr<OvernightIndex> &, DayCounter, Rate, Real, Calendar, BusinessDayConvention, Natural, Frequency)
+- QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(ext::shared_ptr<EquityIndex>, ext::shared_ptr<InterestRateIndex>, Type, Real, Schedule, DayCounter, Rate, Real, Calendar, BusinessDayConvention, Natural, Frequency) (private); reached from the public API through: QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(Type, Real, Schedule, ext::shared_ptr<EquityIndex>, const ext::shared_ptr<IborIndex> &, DayCounter, Rate, Real, Calendar, BusinessDayConvention, Natural, Frequency), QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(Type, Real, Schedule, ext::shared_ptr<EquityIndex>, const ext::shared_ptr<OvernightIndex> &, DayCounter, Rate, Real, Calendar, BusinessDayConvention, Natural, Frequency)
+- QuantLib::EquityTotalReturnSwap::equityPaymentFrequency_ (private); reached from the public API through: QuantLib::EquityTotalReturnSwap::equityPaymentFrequency()
+- QuantLib::(anonymous)::createEquityCashFlow(const Schedule &, const ext::shared_ptr<EquityIndex> &, Real, const Calendar &, BusinessDayConvention, Natural) (private); reached from the public API through: QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(Type, Real, Schedule, ext::shared_ptr<EquityIndex>, const ext::shared_ptr<IborIndex> &, DayCounter, Rate, Real, Calendar, BusinessDayConvention, Natural), QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(Type, Real, Schedule, ext::shared_ptr<EquityIndex>, const ext::shared_ptr<OvernightIndex> &, DayCounter, Rate, Real, Calendar, BusinessDayConvention, Natural)
+- QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(ext::shared_ptr<EquityIndex>, ext::shared_ptr<InterestRateIndex>, Type, Real, Schedule, DayCounter, Rate, Real, Calendar, BusinessDayConvention, Natural) (private); reached from the public API through: QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(Type, Real, Schedule, ext::shared_ptr<EquityIndex>, const ext::shared_ptr<IborIndex> &, DayCounter, Rate, Real, Calendar, BusinessDayConvention, Natural), QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(Type, Real, Schedule, ext::shared_ptr<EquityIndex>, const ext::shared_ptr<OvernightIndex> &, DayCounter, Rate, Real, Calendar, BusinessDayConvention, Natural)
+- QuantLib::EquityTotalReturnSwap::paymentDelay_ (private); reached from the public API through: QuantLib::EquityTotalReturnSwap::paymentDelay()
+- QuantLib::EquityTotalReturnSwap (public)
+- QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(Type, Real, Schedule, ext::shared_ptr<EquityIndex>, const ext::shared_ptr<IborIndex> &, DayCounter, Rate, Real, Calendar, BusinessDayConvention, Natural, Frequency) (public)
+- QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(Type, Real, Schedule, ext::shared_ptr<EquityIndex>, const ext::shared_ptr<OvernightIndex> &, DayCounter, Rate, Real, Calendar, BusinessDayConvention, Natural, Frequency) (public)
+- QuantLib::EquityTotalReturnSwap::equityPaymentFrequency() (public)
+- QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(Type, Real, Schedule, ext::shared_ptr<EquityIndex>, const ext::shared_ptr<IborIndex> &, DayCounter, Rate, Real, Calendar, BusinessDayConvention, Natural) (public)
+- QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(Type, Real, Schedule, ext::shared_ptr<EquityIndex>, const ext::shared_ptr<OvernightIndex> &, DayCounter, Rate, Real, Calendar, BusinessDayConvention, Natural) (public)
+- QuantLib::EquityTotalReturnSwap::type() (public)
+
+## Declarations in the changed headers (after the change, comments removed)
+### ql/instruments/equitytotalreturnswap.hpp
+```cpp
+#ifndef quantlib_equitytotalreturnswap_hpp
+#define quantlib_equitytotalreturnswap_hpp
+#include <ql/instruments/swap.hpp>
+#include <ql/time/schedule.hpp>
+#include <ql/time/calendar.hpp>
+#include <ql/time/daycounter.hpp>
+#include <ql/time/frequency.hpp>
+namespace QuantLib {
+    class InterestRateIndex;
+    class IborIndex;
+    class OvernightIndex;
+    class EquityIndex;
+    class EquityTotalReturnSwap : public Swap {
+      public:
+        EquityTotalReturnSwap(Type type,
+                              Real nominal,
+                              Schedule schedule,
+                              ext::shared_ptr<EquityIndex> equityIndex,
+                              const ext::shared_ptr<IborIndex>& interestRateIndex,
+                              DayCounter dayCounter,
+                              Rate margin,
+                              Real gearing = 1.0,
+                              Calendar paymentCalendar = Calendar(),
+                              BusinessDayConvention paymentConvention = Unadjusted,
+                              Natural paymentDelay = 0,
+                              Frequency equityPaymentFrequency = Once);
+        EquityTotalReturnSwap(Type type,
+                              Real nominal,
+                              Schedule schedule,
+                              ext::shared_ptr<EquityIndex> equityIndex,
+                              const ext::shared_ptr<OvernightIndex>& interestRateIndex,
+                              DayCounter dayCounter,
+                              Rate margin,
+                              Real gearing = 1.0,
+                              Calendar paymentCalendar = Calendar(),
+                              BusinessDayConvention paymentConvention = Unadjusted,
+                              Natural paymentDelay = 0,
+                              Frequency equityPaymentFrequency = Once);
+        Type type() const { return type_; }
+        Frequency equityPaymentFrequency() const { return equityPaymentFrequency_; }
+        Real nominal() const { return nominal_; }
+        const ext::shared_ptr<EquityIndex>& equityIndex() const { return equityIndex_; }
+        const ext::shared_ptr<InterestRateIndex>& interestRateIndex() const { return interestRateIndex_; }
+        const Schedule& schedule() const { return schedule_; }
+        const DayCounter& dayCounter() const { return dayCounter_; }
+        Rate margin() const { return margin_; }
+        Real gearing() const { return gearing_; }
+        const Calendar& paymentCalendar() const { return paymentCalendar_; }
+        BusinessDayConvention paymentConvention() const { return paymentConvention_; }
+        Natural paymentDelay() const { return paymentDelay_; }
+        const Leg& equityLeg() const;
+        const Leg& interestRateLeg() const;
+        Real equityLegNPV() const;
+        Real interestRateLegNPV() const;
+        Real fairMargin() const;
+      private:
+        EquityTotalReturnSwap(ext::shared_ptr<EquityIndex> equityIndex,
+                              ext::shared_ptr<InterestRateIndex> interestRateIndex,
+                              Type type,
+                              Real nominal,
+                              Schedule schedule,
+                              DayCounter dayCounter,
+                              Rate margin,
+                              Real gearing = 1.0,
+                              Calendar paymentCalendar = Calendar(),
+                              BusinessDayConvention paymentConvention = Unadjusted,
+                              Natural paymentDelay = 0,
+                              Frequency equityPaymentFrequency = Once);
+        ext::shared_ptr<EquityIndex> equityIndex_;
+        ext::shared_ptr<InterestRateIndex> interestRateIndex_;
+        Type type_;
+        Real nominal_;
+        Schedule schedule_;
+        DayCounter dayCounter_;
+        Rate margin_;
+        Real gearing_;
+        Calendar paymentCalendar_;
+        BusinessDayConvention paymentConvention_;
+        Natural paymentDelay_;
+        Frequency equityPaymentFrequency_;
+    };
+}
+#endif
+```
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/ql/instruments/equitytotalreturnswap.cpp b/ql/instruments/equitytotalreturnswap.cpp
+index 25a0f72f1..2bf0f8ccf 100644
+--- a/ql/instruments/equitytotalreturnswap.cpp
++++ b/ql/instruments/equitytotalreturnswap.cpp
+@@ -27,25 +27,56 @@ Copyright (C) 2023 Marcin Rybacki
+ namespace QuantLib {
+ 
+     namespace {
+-        ext::shared_ptr<CashFlow>
+-        createEquityCashFlow(const Schedule& schedule,
+-                             const ext::shared_ptr<EquityIndex>& equityIndex,
+-                             Real nominal,
+-                             const Calendar& paymentCalendar,
+-                             BusinessDayConvention paymentConvention,
+-                             Natural paymentDelay) {
+-            Date startDate = schedule.startDate();
+-            Date endDate = schedule.endDate();
++        Leg createEquityLeg(const Schedule& schedule,
++                            const ext::shared_ptr<EquityIndex>& equityIndex,
++                            Real nominal,
++                            Frequency equityPaymentFrequency,
++                            const Calendar& paymentCalendar,
++                            BusinessDayConvention paymentConvention,
++                            Natural paymentDelay) {
++            QL_REQUIRE(schedule.size() >= 2, "Schedule must contain at least two dates");
+ 
+             Calendar cal = paymentCalendar;
+             if (cal.empty()) {
+                 QL_REQUIRE(!schedule.calendar().empty(), "Calendar in schedule cannot be empty");
+                 cal = schedule.calendar();
+             }
+-            Date paymentDate =
+-                cal.advance(endDate, paymentDelay, Days, paymentConvention, schedule.endOfMonth());
+-            return ext::make_shared<EquityCashFlow>(nominal, equityIndex, startDate, endDate,
+-                                                    paymentDate);
++
++            const bool endOfMonth = schedule.hasEndOfMonth() && schedule.endOfMonth();
++            Leg leg;
++            const auto addCashFlow = [&](const Date& startDate, const Date& endDate) {
++                Date paymentDate = cal.advance(endDate, paymentDelay, Days, paymentConvention,
++                                               endOfMonth);
++                leg.push_back(ext::make_shared<EquityCashFlow>(
++                    nominal, equityIndex, startDate, endDate, paymentDate));
++            };
++
++            if (equityPaymentFrequency == Once) {
++                addCashFlow(schedule.startDate(), schedule.endDate());
++            } else {
++                QL_REQUIRE(equityPaymentFrequency != NoFrequency &&
++                               equityPaymentFrequency != OtherFrequency,
++                           "unsupported equity payment frequency: " << equityPaymentFrequency);
++                const Period tenor(equityPaymentFrequency);
++                DateGeneration::Rule rule = DateGeneration::Backward;
++                if (schedule.hasRule() && (schedule.rule() == DateGeneration::Forward ||
++                                           schedule.rule() == DateGeneration::Backward))
++                    rule = schedule.rule();
++                const BusinessDayConvention terminationConvention =
++                    schedule.hasTerminationDateBusinessDayConvention()
++                        ? schedule.terminationDateBusinessDayConvention()
++                        : schedule.businessDayConvention();
++                const Schedule equitySchedule(
++                    schedule.startDate(), schedule.endDate(), tenor, schedule.calendar(),
++                    schedule.businessDayConvention(), terminationConvention, rule, endOfMonth);
++                leg.reserve(equitySchedule.size() - 1);
++                for (Size i = 1; i < equitySchedule.size(); ++i) {
++                    QL_REQUIRE(equitySchedule[i] > equitySchedule[i - 1],
++                               "Equity schedule dates must be strictly increasing");
++                    addCashFlow(equitySchedule[i - 1], equitySchedule[i]);
++                }
++            }
++            return leg;
+         }
+ 
+         template <typename IndexType, typename LegType>
+@@ -80,17 +111,19 @@ namespace QuantLib {
+         Real gearing,
+         Calendar paymentCalendar,
+         BusinessDayConvention paymentConvention,
+-        Natural paymentDelay)
++        Natural paymentDelay,
++        Frequency equityPaymentFrequency)
+     : Swap(2), equityIndex_(std::move(equityIndex)),
+       interestRateIndex_(std::move(interestRateIndex)), type_(type), nominal_(nominal),
+       schedule_(std::move(schedule)), dayCounter_(std::move(dayCounter)), margin_(margin),
+       gearing_(gearing), paymentCalendar_(std::move(paymentCalendar)),
+-      paymentConvention_(paymentConvention), paymentDelay_(paymentDelay) {
++      paymentConvention_(paymentConvention), paymentDelay_(paymentDelay),
++      equityPaymentFrequency_(equityPaymentFrequency) {
+ 
+         QL_REQUIRE(!(nominal_ < 0.0), "Nominal cannot be negative");
+ 
+-        legs_[0].push_back(createEquityCashFlow(schedule_, equityIndex_, nominal_, paymentCalendar_,
+-                                                paymentConvention_, paymentDelay_));
++        legs_[0] = createEquityLeg(schedule_, equityIndex_, nominal_, equityPaymentFrequency_,
++                                  paymentCalendar_, paymentConvention_, paymentDelay_);
+         for (auto i = legs_[0].begin(); i < legs_[0].end(); ++i)
+             registerWith(*i);
+ 
+@@ -118,7 +151,8 @@ namespace QuantLib {
+                                                  Real gearing,
+                                                  Calendar paymentCalendar,
+                                                  BusinessDayConvention paymentConvention,
+-                                                 Natural paymentDelay)
++                                                 Natural paymentDelay,
++                                                 Frequency equityPaymentFrequency)
+     : EquityTotalReturnSwap(std::move(equityIndex),
+                             interestRateIndex,
+                             type,
+@@ -129,7 +163,8 @@ namespace QuantLib {
+                             gearing,
+                             std::move(paymentCalendar),
+                             paymentConvention,
+-                            paymentDelay) {
++                            paymentDelay,
++                            equityPaymentFrequency) {
+         legs_[1] = createInterestLeg<IborIndex, IborLeg>(
+             schedule_, interestRateIndex, nominal_, dayCounter_, margin_, gearing_,
+             paymentCalendar_, paymentConvention_, paymentDelay_);
+@@ -147,7 +182,8 @@ namespace QuantLib {
+                                                  Real gearing,
+                                                  Calendar paymentCalendar,
+                                                  BusinessDayConvention paymentConvention,
+-                                                 Natural paymentDelay)
++                                                 Natural paymentDelay,
++                                                 Frequency equityPaymentFrequency)
+     : EquityTotalReturnSwap(std::move(equityIndex),
+                             interestRateIndex,
+                             type,
+@@ -158,7 +194,8 @@ namespace QuantLib {
+                             gearing,
+                             std::move(paymentCalendar),
+                             paymentConvention,
+-                            paymentDelay) {
++                            paymentDelay,
++                            equityPaymentFrequency) {
+         legs_[1] = createInterestLeg<OvernightIndex, OvernightLeg>(
+             schedule_, interestRateIndex, nominal_, dayCounter_, margin_, gearing_,
+             paymentCalendar_, paymentConvention_, paymentDelay_);
+diff --git a/ql/instruments/equitytotalreturnswap.hpp b/ql/instruments/equitytotalreturnswap.hpp
+index a09419665..a2abf02d4 100644
+--- a/ql/instruments/equitytotalreturnswap.hpp
++++ b/ql/instruments/equitytotalreturnswap.hpp
+@@ -28,6 +28,7 @@
+ #include <ql/time/schedule.hpp>
+ #include <ql/time/calendar.hpp>
+ #include <ql/time/daycounter.hpp>
++#include <ql/time/frequency.hpp>
+ 
+ namespace QuantLib {
+     class InterestRateIndex;
+@@ -38,21 +39,46 @@ namespace QuantLib {
+     //! Equity total return swap
+     /*! It exchanges a total return of an equity index for a set of
+         floating cash flows linked to either Ibor or overnight index.
+-        The equity leg future value (FV) is:
++        With equity payment frequency Once, the equity leg future value (FV) is:
+         \f[
+         FV^{equity} = N \left[ \frac{I(t, T_{M})}{I(T_{0})} -1 \right],
+         \f]
+         where \f$ N \f$ is the swap notional, \f$ I(T_{0}) \f$ is the
+         value of the equity index on the start date and \f$ I(t, T_{M}) \f$
+         is the value of the equity index at maturity.
++        For periodic equity payments, the cash flow for each equity period is:
++        \f[
++        C_i = N \left[ \frac{I(T_i)}{I(T_{i-1})} - 1 \right],
++        \f]
++        where \f$ T_{i-1} \f$ and \f$ T_i \f$ are consecutive equity
++        period boundaries and \f$ I(T_i) \f$ is the equity index level at
++        that boundary. Each period uses the same fixed notional \f$ N \f$;
++        returns are not accumulated into the notional. Each cash flow is paid
++        on its period end date, adjusted for the payment convention and delay.
+         The floating leg payments are linked to either an Ibor or
+         an overnight index. In case of an overnight index the interest
+         rate fixings are compounded over the accrual period.
+ 
+-        Swap type (payer of receiver) refers to the equity leg.
++        The supplied schedule controls the funding leg. Equity payments default
++        to Once, settling the full return at maturity. Other frequencies generate
++        independent equity periods, each paying the return on the fixed notional
++        between its start and end dates. The equity schedule uses the funding
++        schedule's endpoints, calendar, adjustment conventions and end-of-month
++        setting (false if unavailable). It uses the funding schedule's Forward
++        or Backward rule, defaulting to Backward for other or unavailable rules.
++        Stub dates are generated from these endpoints rather than copied from
++        the funding schedule. Payment adjustment and delay apply to both legs.
++
++        Swap type (payer or receiver) refers to the equity leg.
+     */
+     class EquityTotalReturnSwap : public Swap {
+       public:
++        /*! Construct a swap with Ibor funding.
++            \param equityPaymentFrequency Frequency of equity settlements,
++            independent of the funding schedule. Defaults to Once, which pays
++            the full equity return at maturity. NoFrequency, OtherFrequency
++            and invalid frequency values are not supported.
++        */
+         EquityTotalReturnSwap(Type type,
+                               Real nominal,
+                               Schedule schedule,
+@@ -63,8 +89,15 @@ namespace QuantLib {
+                               Real gearing = 1.0,
+                               Calendar paymentCalendar = Calendar(),
+                               BusinessDayConvention paymentConvention = Unadjusted,
+-                              Natural paymentDelay = 0);
+-
++                              Natural paymentDelay = 0,
++                              Frequency equityPaymentFrequency = Once);
++
++        /*! Construct a swap with overnight funding.
++            \param equityPaymentFrequency Frequency of equity settlements,
++            independent of the funding schedule. Defaults to Once, which pays
++            the full equity return at maturity. NoFrequency, OtherFrequency
++            and invalid frequency values are not supported.
++        */
+         EquityTotalReturnSwap(Type type,
+                               Real nominal,
+                               Schedule schedule,
+@@ -75,11 +108,14 @@ namespace QuantLib {
+                               Real gearing = 1.0,
+                               Calendar paymentCalendar = Calendar(),
+                               BusinessDayConvention paymentConvention = Unadjusted,
+-                              Natural paymentDelay = 0);
++                              Natural paymentDelay = 0,
++                              Frequency equityPaymentFrequency = Once);
+ 
+         //! \name Inspectors
+         //@{
+         Type type() const { return type_; }
++        //! Frequency of equity settlements; Once denotes payment at maturity.
++        Frequency equityPaymentFrequency() const { return equityPaymentFrequency_; }
+         Real nominal() const { return nominal_; }
+         const ext::shared_ptr<EquityIndex>& equityIndex() const { return equityIndex_; } 
+         const ext::shared_ptr<InterestRateIndex>& interestRateIndex() const { return interestRateIndex_; }
+@@ -113,7 +149,8 @@ namespace QuantLib {
+                               Real gearing = 1.0,
+                               Calendar paymentCalendar = Calendar(),
+                               BusinessDayConvention paymentConvention = Unadjusted,
+-                              Natural paymentDelay = 0);
++                              Natural paymentDelay = 0,
++                              Frequency equityPaymentFrequency = Once);
+ 
+         ext::shared_ptr<EquityIndex> equityIndex_;
+         ext::shared_ptr<InterestRateIndex> interestRateIndex_;
+@@ -126,6 +163,7 @@ namespace QuantLib {
+         Calendar paymentCalendar_;
+         BusinessDayConvention paymentConvention_;
+         Natural paymentDelay_;
++        Frequency equityPaymentFrequency_;
+     };
+ }
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit e0247baf5 that use the changed code.
+// Names searched (test lines using each): EquityTotalReturnSwap (5), equityPaymentFrequency (0), type (7), paymentDelay (0), equityPaymentFrequency_ (0), paymentDelay_ (0)
+
+// ---- test-suite/equitytotalreturnswap.cpp:87-111  (uses: EquityTotalReturnSwap)
+        usdLibor->addFixing(Date(3, January, 2023), 0.035);
+
+        interestHandle.linkTo(flatRate(0.0375, dayCount));
+        dividendHandle.linkTo(flatRate(0.005, dayCount));
+
+        discountEngine =
+            ext::shared_ptr<PricingEngine>(new DiscountingSwapEngine(interestHandle));
+
+        spot = ext::make_shared<SimpleQuote>(8700.0);
+        spotHandle.linkTo(spot);
+    }
+
+    ext::shared_ptr<EquityTotalReturnSwap> createTRS(Swap::Type type,
+                                                     const Schedule& schedule,
+                                                     bool useOvernightIndex,
+                                                     Rate margin = 0.0,
+                                                     Real nominal = 1.0e7,
+                                                     Real gearing = 1.0,
+                                                     Natural paymentDelay = 0) {
+        ext::shared_ptr<EquityTotalReturnSwap> swap;
+        if (useOvernightIndex) {
+            swap = ext::make_shared<EquityTotalReturnSwap>(
+                    type, nominal, schedule, equityIndex, sofr, dayCount, margin, gearing,
+                    schedule.calendar(), Following, paymentDelay);
+        } else {
+
+// ---- test-suite/gsr.cpp:216-240  (uses: type)
+            // its actual payment date, consistently with the GSR engine. This
+            // deliberately excludes post-exercise payment-delay convexity.
+            const Real amount =
+                coupon->nominal() * coupon->accrualPeriod() *
+                (coupon->gearing() * rate + coupon->spread());
+            floatingLegNpv += amount * hullWhiteDiscountBond(
+                discountCurve, expiryTime, coupon->date(), x, reversion,
+                volatility);
+        }
+
+        const Real payerNpv = floatingLegNpv - fixedLegNpv;
+        const Real exerciseValue =
+            swap->type() == Swap::Payer ? payerNpv : -payerNpv;
+        return pathDiscount * std::max(exerciseValue, 0.0);
+    }
+
+    Real hullWhiteMonteCarloEuropeanSwaption(
+        const Handle<YieldTermStructure>& curve,
+        Real reversion,
+        Real volatility,
+        const ext::shared_ptr<FixedVsFloatingSwap>& swap,
+        const Date& expiry,
+        Size samplePairs = 65536) {
+
+        const Time expiryTime = curve->timeFromReference(expiry);
+
+// ---- test-suite/swaption.cpp:504-528  (uses: type)
+                        // check only relevant vega
+                        if (numericalVegaPerPoint/swaptionNPV>1.0e-7) {
+                            Real analyticalVegaPerPoint =
+                                swaption->result<Real>("vega")/100.0;
+                            Real discrepancy = std::fabs(analyticalVegaPerPoint
+                                - numericalVegaPerPoint);
+                            discrepancy /= numericalVegaPerPoint;
+                            Real tolerance = 0.015;
+                            if (discrepancy > tolerance)
+                                BOOST_FAIL("failed to compute swaption vega:"
+                                           << "\n  option tenor:    " << exercise
+                                           << "\n  volatility:      " << io::rate(vol)
+                                           << "\n  option type:     " << swaption->type()
+                                           << "\n  swap tenor:      " << length
+                                           << "\n  strike:          " << io::rate(strike)
+                                           << "\n  settlement:      " << types[h]
+                                           << "\n  nominal:         "
+                                           << swaption->underlying()->nominal()
+                                           << "\n  npv:             " << swaptionNPV
+                                           << "\n  calculated vega: " << analyticalVegaPerPoint
+                                           << "\n  expected vega:   " << numericalVegaPerPoint
+                                           << "\n  discrepancy:     " << io::rate(discrepancy)
+                                           << "\n  tolerance:       " << io::rate(tolerance));
+                        }
+                    }
+
+// ---- test-suite/swaption.cpp:617-641  (uses: type)
+                    new FlatForward(vars.settlement,swap_u365->fairRate(),
+                                    Actual365Fixed(),Compounded,
+                                    vars.fixedFrequency)));
+            Handle<YieldTermStructure> termStructure_a365(
+                ext::shared_ptr<YieldTermStructure>(
+                    new FlatForward(vars.settlement,swap_a365->fairRate(),
+                                    Actual365Fixed(),Compounded,
+                                    vars.fixedFrequency)));
+
+            // Annuity calculated by swap method fixedLegBPS().
+            // Fixed leg conventions: Unadjusted, 30/360
+            Real annuity_u360 = swap_u360->fixedLegBPS() / 0.0001;
+            annuity_u360 = swap_u360->type()==Swap::Payer ?
+                -annuity_u360 : annuity_u360;
+            // Fixed leg conventions: ModifiedFollowing, act/365
+            Real annuity_a365 = swap_a365->fixedLegBPS() / 0.0001;
+            annuity_a365 = swap_a365->type()==Swap::Payer ?
+                -annuity_a365 : annuity_a365;
+            // Fixed leg conventions: ModifiedFollowing, 30/360
+            Real annuity_a360 = swap_a360->fixedLegBPS() / 0.0001;
+            annuity_a360 = swap_a360->type()==Swap::Payer ?
+                -annuity_a360 : annuity_a360;
+            // Fixed leg conventions: Unadjusted, act/365
+            Real annuity_u365 = swap_u365->fixedLegBPS() / 0.0001;
+            annuity_u365 = swap_u365->type()==Swap::Payer ?
+
+# Programs to repair
+
+## gen_01.cpp (compile)
+Intent: Verify that equityPaymentFrequency returns the correct frequency supplied to the EquityTotalReturnSwap constructor.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_01.cpp:33:81: error: ‘FlatForward’ was not declared in this scope
+gen_01.cpp:33:93: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+from errors.hpp:29,
+gen_01.cpp:33:93: error: template argument 1 is invalid
+gen_01.cpp:34:93: error: no matching function for call to ‘make_shared<FlatForward>(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+gen_01.cpp:38:152: error: no matching function for call to ‘QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(QuantLib::Swap::Type, double, QuantLib::Schedule&, boost::shared_ptr<QuantLib::EquityIndex>&, boost::shared_ptr<QuantLib::IborIndex>&, QuantLib::Actual365Fixed, double, double, QuantLib
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/handle.hpp>
+#include <ql/quote.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/businessdayconvention.hpp>
+#include <ql/time/schedule.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/currencies/america.hpp>
+#include <ql/indexes/equityindex.hpp>
+#include <ql/indexes/ibor/usdlibor.hpp>
+#include <ql/instruments/equitytotalreturnswap.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2023);
+        Date startDate(15, January, 2023);
+        Date endDate(15, January, 2024);
+        Schedule schedule(startDate, endDate, Period(1, Years), NullCalendar(), Unadjusted, Unadjusted, DateGeneration::Backward, false);
+        
+        ext::shared_ptr<SimpleQuote> spot = ext::make_shared<SimpleQuote>(100.0);
+        ext::shared_ptr<YieldTermStructure> divTermStructure = ext::make_shared<FlatForward>(startDate, 0.01, Actual365Fixed());
+        ext::shared_ptr<YieldTermStructure> intTermStructure = ext::make_shared<FlatForward>(startDate, 0.03, Actual365Fixed());
+        ext::shared_ptr<EquityIndex> eqIndex = ext::make_shared<EquityIndex>("GenericEquity", NullCalendar(), USDCurrency(), Handle<Quote>(spot), Handle<YieldTermStructure>(divTermStructure), Handle<YieldTermStructure>(intTermStructure));
+        ext::shared_ptr<IborIndex> libor = ext::make_shared<USDLibor>(Period(3, Months), Handle<YieldTermStructure>(intTermStructure));
+        
+        EquityTotalReturnSwap trsOnce(Swap::Payer, 10000.0, schedule, eqIndex, libor, Actual365Fixed(), 0.001, 1.0, NullCalendar(), Unadjusted, 0, Once);
+        EquityTotalReturnSwap trsSemi(Swap::Payer, 10000.0, schedule, eqIndex, libor, Actual365Fixed(), 0.001, 1.0, NullCalendar(), Unadjusted, 0, Semiannual);
+        EquityTotalReturnSwap trsQuarterly(Swap::Payer, 10000.0, schedule, eqIndex, libor, Actual365Fixed(), 0.001, 1.0, NullCalendar(), Unadjusted, 0, Quarterly);
+        
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Once frequency: " << static_cast<int>(trsOnce.equityPaymentFrequency()) << std::endl;
+        std::cout << "Semiannual frequency: " << static_cast<int>(trsSemi.equityPaymentFrequency()) << std::endl;
+        std::cout << "Quarterly frequency: " << static_cast<int>(trsQuarterly.equityPaymentFrequency()) << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_02.cpp (compile)
+Intent: Verify that equityPaymentFrequency Once creates exactly one cash flow in the equity leg.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_02.cpp:33:81: error: ‘FlatForward’ was not declared in this scope
+gen_02.cpp:33:93: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+from errors.hpp:29,
+gen_02.cpp:33:93: error: template argument 1 is invalid
+gen_02.cpp:34:93: error: no matching function for call to ‘make_shared<FlatForward>(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+gen_02.cpp:38:146: error: no matching function for call to ‘QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(QuantLib::Swap::Type, double, QuantLib::Schedule&, boost::shared_ptr<QuantLib::EquityIndex>&, boost::shared_ptr<QuantLib::IborIndex>&, QuantLib::Actual365Fixed, double, double, QuantLib
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/handle.hpp>
+#include <ql/quote.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/businessdayconvention.hpp>
+#include <ql/time/schedule.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/currencies/america.hpp>
+#include <ql/indexes/equityindex.hpp>
+#include <ql/indexes/ibor/usdlibor.hpp>
+#include <ql/instruments/equitytotalreturnswap.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2023);
+        Date startDate(15, January, 2023);
+        Date endDate(15, January, 2024);
+        Schedule schedule(startDate, endDate, Period(6, Months), NullCalendar(), Unadjusted, Unadjusted, DateGeneration::Backward, false);
+        
+        ext::shared_ptr<SimpleQuote> spot = ext::make_shared<SimpleQuote>(100.0);
+        ext::shared_ptr<YieldTermStructure> divTermStructure = ext::make_shared<FlatForward>(startDate, 0.01, Actual365Fixed());
+        ext::shared_ptr<YieldTermStructure> intTermStructure = ext::make_shared<FlatForward>(startDate, 0.03, Actual365Fixed());
+        ext::shared_ptr<EquityIndex> eqIndex = ext::make_shared<EquityIndex>("GenericEquity", NullCalendar(), USDCurrency(), Handle<Quote>(spot), Handle<YieldTermStructure>(divTermStructure), Handle<YieldTermStructure>(intTermStructure));
+        ext::shared_ptr<IborIndex> libor = ext::make_shared<USDLibor>(Period(3, Months), Handle<YieldTermStructure>(intTermStructure));
+        
+        EquityTotalReturnSwap trs(Swap::Payer, 10000.0, schedule, eqIndex, libor, Actual365Fixed(), 0.0, 1.0, NullCalendar(), Unadjusted, 0, Once);
+        
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Equity leg size (Once): " << trs.equityLeg().size() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_03.cpp (compile)
+Intent: Verify that setting equityPaymentFrequency to Semiannual produces multiple equity cash flows matching the frequency over the schedule horizon.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_03.cpp:33:81: error: ‘FlatForward’ was not declared in this scope
+gen_03.cpp:33:93: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+from errors.hpp:29,
+gen_03.cpp:33:93: error: template argument 1 is invalid
+gen_03.cpp:34:93: error: no matching function for call to ‘make_shared<FlatForward>(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+gen_03.cpp:38:152: error: no matching function for call to ‘QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(QuantLib::Swap::Type, double, QuantLib::Schedule&, boost::shared_ptr<QuantLib::EquityIndex>&, boost::shared_ptr<QuantLib::IborIndex>&, QuantLib::Actual365Fixed, double, double, QuantLib
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/handle.hpp>
+#include <ql/quote.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/businessdayconvention.hpp>
+#include <ql/time/schedule.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/currencies/america.hpp>
+#include <ql/indexes/equityindex.hpp>
+#include <ql/indexes/ibor/usdlibor.hpp>
+#include <ql/instruments/equitytotalreturnswap.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2023);
+        Date startDate(15, January, 2023);
+        Date endDate(15, January, 2024);
+        Schedule schedule(startDate, endDate, Period(1, Years), NullCalendar(), Unadjusted, Unadjusted, DateGeneration::Backward, false);
+        
+        ext::shared_ptr<SimpleQuote> spot = ext::make_shared<SimpleQuote>(100.0);
+        ext::shared_ptr<YieldTermStructure> divTermStructure = ext::make_shared<FlatForward>(startDate, 0.01, Actual365Fixed());
+        ext::shared_ptr<YieldTermStructure> intTermStructure = ext::make_shared<FlatForward>(startDate, 0.03, Actual365Fixed());
+        ext::shared_ptr<EquityIndex> eqIndex = ext::make_shared<EquityIndex>("GenericEquity", NullCalendar(), USDCurrency(), Handle<Quote>(spot), Handle<YieldTermStructure>(divTermStructure), Handle<YieldTermStructure>(intTermStructure));
+        ext::shared_ptr<IborIndex> libor = ext::make_shared<USDLibor>(Period(3, Months), Handle<YieldTermStructure>(intTermStructure));
+        
+        EquityTotalReturnSwap trs(Swap::Payer, 10000.0, schedule, eqIndex, libor, Actual365Fixed(), 0.0, 1.0, NullCalendar(), Unadjusted, 0, Semiannual);
+        
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Equity leg size (Semiannual): " << trs.equityLeg().size() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_04.cpp (compile)
+Intent: Verify that setting equityPaymentFrequency to Quarterly generates the expected number of cash flows over a one year schedule.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_04.cpp:33:81: error: ‘FlatForward’ was not declared in this scope
+gen_04.cpp:33:93: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+from errors.hpp:29,
+gen_04.cpp:33:93: error: template argument 1 is invalid
+gen_04.cpp:34:93: error: no matching function for call to ‘make_shared<FlatForward>(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+gen_04.cpp:38:151: error: no matching function for call to ‘QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(QuantLib::Swap::Type, double, QuantLib::Schedule&, boost::shared_ptr<QuantLib::EquityIndex>&, boost::shared_ptr<QuantLib::IborIndex>&, QuantLib::Actual365Fixed, double, double, QuantLib
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/handle.hpp>
+#include <ql/quote.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/businessdayconvention.hpp>
+#include <ql/time/schedule.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/currencies/america.hpp>
+#include <ql/indexes/equityindex.hpp>
+#include <ql/indexes/ibor/usdlibor.hpp>
+#include <ql/instruments/equitytotalreturnswap.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2023);
+        Date startDate(15, January, 2023);
+        Date endDate(15, January, 2024);
+        Schedule schedule(startDate, endDate, Period(1, Years), NullCalendar(), Unadjusted, Unadjusted, DateGeneration::Backward, false);
+        
+        ext::shared_ptr<SimpleQuote> spot = ext::make_shared<SimpleQuote>(100.0);
+        ext::shared_ptr<YieldTermStructure> divTermStructure = ext::make_shared<FlatForward>(startDate, 0.01, Actual365Fixed());
+        ext::shared_ptr<YieldTermStructure> intTermStructure = ext::make_shared<FlatForward>(startDate, 0.03, Actual365Fixed());
+        ext::shared_ptr<EquityIndex> eqIndex = ext::make_shared<EquityIndex>("GenericEquity", NullCalendar(), USDCurrency(), Handle<Quote>(spot), Handle<YieldTermStructure>(divTermStructure), Handle<YieldTermStructure>(intTermStructure));
+        ext::shared_ptr<IborIndex> libor = ext::make_shared<USDLibor>(Period(3, Months), Handle<YieldTermStructure>(intTermStructure));
+        
+        EquityTotalReturnSwap trs(Swap::Payer, 10000.0, schedule, eqIndex, libor, Actual365Fixed(), 0.0, 1.0, NullCalendar(), Unadjusted, 0, Quarterly);
+        
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Equity leg size (Quarterly): " << trs.equityLeg().size() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_05.cpp (compile)
+Intent: Verify that passing NoFrequency as equityPaymentFrequency throws an exception.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_05.cpp:33:81: error: ‘FlatForward’ was not declared in this scope
+gen_05.cpp:33:93: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+from errors.hpp:29,
+gen_05.cpp:33:93: error: template argument 1 is invalid
+gen_05.cpp:34:93: error: no matching function for call to ‘make_shared<FlatForward>(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+gen_05.cpp:38:153: error: no matching function for call to ‘QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(QuantLib::Swap::Type, double, QuantLib::Schedule&, boost::shared_ptr<QuantLib::EquityIndex>&, boost::shared_ptr<QuantLib::IborIndex>&, QuantLib::Actual365Fixed, double, double, QuantLib
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/handle.hpp>
+#include <ql/quote.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/businessdayconvention.hpp>
+#include <ql/time/schedule.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/currencies/america.hpp>
+#include <ql/indexes/equityindex.hpp>
+#include <ql/indexes/ibor/usdlibor.hpp>
+#include <ql/instruments/equitytotalreturnswap.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2023);
+        Date startDate(15, January, 2023);
+        Date endDate(15, January, 2024);
+        Schedule schedule(startDate, endDate, Period(1, Years), NullCalendar(), Unadjusted, Unadjusted, DateGeneration::Backward, false);
+        
+        ext::shared_ptr<SimpleQuote> spot = ext::make_shared<SimpleQuote>(100.0);
+        ext::shared_ptr<YieldTermStructure> divTermStructure = ext::make_shared<FlatForward>(startDate, 0.01, Actual365Fixed());
+        ext::shared_ptr<YieldTermStructure> intTermStructure = ext::make_shared<FlatForward>(startDate, 0.03, Actual365Fixed());
+        ext::shared_ptr<EquityIndex> eqIndex = ext::make_shared<EquityIndex>("GenericEquity", NullCalendar(), USDCurrency(), Handle<Quote>(spot), Handle<YieldTermStructure>(divTermStructure), Handle<YieldTermStructure>(intTermStructure));
+        ext::shared_ptr<IborIndex> libor = ext::make_shared<USDLibor>(Period(3, Months), Handle<YieldTermStructure>(intTermStructure));
+        
+        EquityTotalReturnSwap trs(Swap::Payer, 10000.0, schedule, eqIndex, libor, Actual365Fixed(), 0.0, 1.0, NullCalendar(), Unadjusted, 0, NoFrequency);
+        trs.equityLeg();
+        std::cout << "No exception thrown" << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Caught expected exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_06.cpp (compile)
+Intent: Verify that passing OtherFrequency as equityPaymentFrequency throws an exception.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_06.cpp:33:81: error: ‘FlatForward’ was not declared in this scope
+gen_06.cpp:33:93: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+from errors.hpp:29,
+gen_06.cpp:33:93: error: template argument 1 is invalid
+gen_06.cpp:34:93: error: no matching function for call to ‘make_shared<FlatForward>(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+gen_06.cpp:38:156: error: no matching function for call to ‘QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(QuantLib::Swap::Type, double, QuantLib::Schedule&, boost::shared_ptr<QuantLib::EquityIndex>&, boost::shared_ptr<QuantLib::IborIndex>&, QuantLib::Actual365Fixed, double, double, QuantLib
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/handle.hpp>
+#include <ql/quote.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/businessdayconvention.hpp>
+#include <ql/time/schedule.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/currencies/america.hpp>
+#include <ql/indexes/equityindex.hpp>
+#include <ql/indexes/ibor/usdlibor.hpp>
+#include <ql/instruments/equitytotalreturnswap.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2023);
+        Date startDate(15, January, 2023);
+        Date endDate(15, January, 2024);
+        Schedule schedule(startDate, endDate, Period(1, Years), NullCalendar(), Unadjusted, Unadjusted, DateGeneration::Backward, false);
+        
+        ext::shared_ptr<SimpleQuote> spot = ext::make_shared<SimpleQuote>(100.0);
+        ext::shared_ptr<YieldTermStructure> divTermStructure = ext::make_shared<FlatForward>(startDate, 0.01, Actual365Fixed());
+        ext::shared_ptr<YieldTermStructure> intTermStructure = ext::make_shared<FlatForward>(startDate, 0.03, Actual365Fixed());
+        ext::shared_ptr<EquityIndex> eqIndex = ext::make_shared<EquityIndex>("GenericEquity", NullCalendar(), USDCurrency(), Handle<Quote>(spot), Handle<YieldTermStructure>(divTermStructure), Handle<YieldTermStructure>(intTermStructure));
+        ext::shared_ptr<IborIndex> libor = ext::make_shared<USDLibor>(Period(3, Months), Handle<YieldTermStructure>(intTermStructure));
+        
+        EquityTotalReturnSwap trs(Swap::Payer, 10000.0, schedule, eqIndex, libor, Actual365Fixed(), 0.0, 1.0, NullCalendar(), Unadjusted, 0, OtherFrequency);
+        trs.equityLeg();
+        std::cout << "No exception thrown" << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Caught expected exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_07.cpp (compile)
+Intent: Verify that an EquityTotalReturnSwap using OvernightIndex funding supports monthly equity payment frequency.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_07.cpp:33:81: error: ‘FlatForward’ was not declared in this scope
+gen_07.cpp:33:93: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+from errors.hpp:29,
+gen_07.cpp:33:93: error: template argument 1 is invalid
+gen_07.cpp:34:93: error: no matching function for call to ‘make_shared<FlatForward>(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+gen_07.cpp:38:150: error: no matching function for call to ‘QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(QuantLib::Swap::Type, double, QuantLib::Schedule&, boost::shared_ptr<QuantLib::EquityIndex>&, boost::shared_ptr<QuantLib::Sofr>&, QuantLib::Actual365Fixed, double, double, QuantLib::Nul
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/handle.hpp>
+#include <ql/quote.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/businessdayconvention.hpp>
+#include <ql/time/schedule.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/currencies/america.hpp>
+#include <ql/indexes/equityindex.hpp>
+#include <ql/indexes/ibor/sofr.hpp>
+#include <ql/instruments/equitytotalreturnswap.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2023);
+        Date startDate(15, January, 2023);
+        Date endDate(15, January, 2024);
+        Schedule schedule(startDate, endDate, Period(1, Years), NullCalendar(), Unadjusted, Unadjusted, DateGeneration::Backward, false);
+        
+        ext::shared_ptr<SimpleQuote> spot = ext::make_shared<SimpleQuote>(100.0);
+        ext::shared_ptr<YieldTermStructure> divTermStructure = ext::make_shared<FlatForward>(startDate, 0.01, Actual365Fixed());
+        ext::shared_ptr<YieldTermStructure> intTermStructure = ext::make_shared<FlatForward>(startDate, 0.03, Actual365Fixed());
+        ext::shared_ptr<EquityIndex> eqIndex = ext::make_shared<EquityIndex>("GenericEquity", NullCalendar(), USDCurrency(), Handle<Quote>(spot), Handle<YieldTermStructure>(divTermStructure), Handle<YieldTermStructure>(intTermStructure));
+        ext::shared_ptr<Sofr> sofr = ext::make_shared<Sofr>(Handle<YieldTermStructure>(intTermStructure));
+        
+        EquityTotalReturnSwap trs(Swap::Payer, 50000.0, schedule, eqIndex, sofr, Actual365Fixed(), 0.002, 1.0, NullCalendar(), Unadjusted, 0, Monthly);
+        
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Overnight TRS equity frequency: " << static_cast<int>(trs.equityPaymentFrequency()) << std::endl;
+        std::cout << "Equity leg size: " << trs.equityLeg().size() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_08.cpp (compile)
+Intent: Verify that the default constructor argument for equityPaymentFrequency is Once.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_08.cpp:33:81: error: ‘FlatForward’ was not declared in this scope
+gen_08.cpp:33:93: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+from errors.hpp:29,
+gen_08.cpp:33:93: error: template argument 1 is invalid
+gen_08.cpp:34:93: error: no matching function for call to ‘make_shared<FlatForward>(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+gen_08.cpp:41:75: error: ‘class QuantLib::EquityTotalReturnSwap’ has no member named ‘equityPaymentFrequency’
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/handle.hpp>
+#include <ql/quote.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/businessdayconvention.hpp>
+#include <ql/time/schedule.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/currencies/america.hpp>
+#include <ql/indexes/equityindex.hpp>
+#include <ql/indexes/ibor/usdlibor.hpp>
+#include <ql/instruments/equitytotalreturnswap.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2023);
+        Date startDate(15, January, 2023);
+        Date endDate(15, January, 2024);
+        Schedule schedule(startDate, endDate, Period(1, Years), NullCalendar(), Unadjusted, Unadjusted, DateGeneration::Backward, false);
+        
+        ext::shared_ptr<SimpleQuote> spot = ext::make_shared<SimpleQuote>(100.0);
+        ext::shared_ptr<YieldTermStructure> divTermStructure = ext::make_shared<FlatForward>(startDate, 0.01, Actual365Fixed());
+        ext::shared_ptr<YieldTermStructure> intTermStructure = ext::make_shared<FlatForward>(startDate, 0.03, Actual365Fixed());
+        ext::shared_ptr<EquityIndex> eqIndex = ext::make_shared<EquityIndex>("GenericEquity", NullCalendar(), USDCurrency(), Handle<Quote>(spot), Handle<YieldTermStructure>(divTermStructure), Handle<YieldTermStructure>(intTermStructure));
+        ext::shared_ptr<IborIndex> libor = ext::make_shared<USDLibor>(Period(3, Months), Handle<YieldTermStructure>(intTermStructure));
+        
+        EquityTotalReturnSwap trs(Swap::Payer, 10000.0, schedule, eqIndex, libor, Actual365Fixed(), 0.0, 1.0, NullCalendar(), Unadjusted, 0);
+        
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Default equity frequency: " << static_cast<int>(trs.equityPaymentFrequency()) << std::endl;
+        std::cout << "Equity leg size: " << trs.equityLeg().size() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_09.cpp (compile)
+Intent: Verify that a schedule with Forward date generation rule correctly guides the periodic equity leg generation.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_09.cpp:33:81: error: ‘FlatForward’ was not declared in this scope
+gen_09.cpp:33:93: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+from errors.hpp:29,
+gen_09.cpp:33:93: error: template argument 1 is invalid
+gen_09.cpp:34:93: error: no matching function for call to ‘make_shared<FlatForward>(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+gen_09.cpp:38:152: error: no matching function for call to ‘QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(QuantLib::Swap::Type, double, QuantLib::Schedule&, boost::shared_ptr<QuantLib::EquityIndex>&, boost::shared_ptr<QuantLib::IborIndex>&, QuantLib::Actual365Fixed, double, double, QuantLib
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/handle.hpp>
+#include <ql/quote.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/businessdayconvention.hpp>
+#include <ql/time/schedule.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/currencies/america.hpp>
+#include <ql/indexes/equityindex.hpp>
+#include <ql/indexes/ibor/usdlibor.hpp>
+#include <ql/instruments/equitytotalreturnswap.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2023);
+        Date startDate(15, January, 2023);
+        Date endDate(15, January, 2024);
+        Schedule schedule(startDate, endDate, Period(6, Months), NullCalendar(), Unadjusted, Unadjusted, DateGeneration::Forward, false);
+        
+        ext::shared_ptr<SimpleQuote> spot = ext::make_shared<SimpleQuote>(100.0);
+        ext::shared_ptr<YieldTermStructure> divTermStructure = ext::make_shared<FlatForward>(startDate, 0.01, Actual365Fixed());
+        ext::shared_ptr<YieldTermStructure> intTermStructure = ext::make_shared<FlatForward>(startDate, 0.03, Actual365Fixed());
+        ext::shared_ptr<EquityIndex> eqIndex = ext::make_shared<EquityIndex>("GenericEquity", NullCalendar(), USDCurrency(), Handle<Quote>(spot), Handle<YieldTermStructure>(divTermStructure), Handle<YieldTermStructure>(intTermStructure));
+        ext::shared_ptr<IborIndex> libor = ext::make_shared<USDLibor>(Period(3, Months), Handle<YieldTermStructure>(intTermStructure));
+        
+        EquityTotalReturnSwap trs(Swap::Payer, 10000.0, schedule, eqIndex, libor, Actual365Fixed(), 0.0, 1.0, NullCalendar(), Unadjusted, 0, Semiannual);
+        
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Forward rule equity leg size: " << trs.equityLeg().size() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_10.cpp (compile)
+Intent: Verify that discounting engine computes NPV for an EquityTotalReturnSwap with periodic equity payments without error.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_10.cpp:34:81: error: ‘FlatForward’ was not declared in this scope
+gen_10.cpp:34:93: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+from errors.hpp:29,
+gen_10.cpp:34:93: error: template argument 1 is invalid
+gen_10.cpp:35:93: error: no matching function for call to ‘make_shared<FlatForward>(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+gen_10.cpp:39:154: error: no matching function for call to ‘QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(QuantLib::Swap::Type, double, QuantLib::Schedule&, boost::shared_ptr<QuantLib::EquityIndex>&, boost::shared_ptr<QuantLib::IborIndex>&, QuantLib::Actual365Fixed, double, double, QuantLib
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/handle.hpp>
+#include <ql/quote.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/businessdayconvention.hpp>
+#include <ql/time/schedule.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/currencies/america.hpp>
+#include <ql/indexes/equityindex.hpp>
+#include <ql/indexes/ibor/usdlibor.hpp>
+#include <ql/instruments/equitytotalreturnswap.hpp>
+#include <ql/pricingengines/swap/discountingswapengine.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2023);
+        Date startDate(15, January, 2023);
+        Date endDate(15, January, 2024);
+        Schedule schedule(startDate, endDate, Period(6, Months), NullCalendar(), Unadjusted, Unadjusted, DateGeneration::Backward, false);
+        
+        ext::shared_ptr<SimpleQuote> spot = ext::make_shared<SimpleQuote>(100.0);
+        ext::shared_ptr<YieldTermStructure> divTermStructure = ext::make_shared<FlatForward>(startDate, 0.01, Actual365Fixed());
+        ext::shared_ptr<YieldTermStructure> intTermStructure = ext::make_shared<FlatForward>(startDate, 0.03, Actual365Fixed());
+        ext::shared_ptr<EquityIndex> eqIndex = ext::make_shared<EquityIndex>("GenericEquity", NullCalendar(), USDCurrency(), Handle<Quote>(spot), Handle<YieldTermStructure>(divTermStructure), Handle<YieldTermStructure>(intTermStructure));
+        ext::shared_ptr<IborIndex> libor = ext::make_shared<USDLibor>(Period(3, Months), Handle<YieldTermStructure>(intTermStructure));
+        
+        EquityTotalReturnSwap trs(Swap::Payer, 10000.0, schedule, eqIndex, libor, Actual365Fixed(), 0.001, 1.0, NullCalendar(), Unadjusted, 0, Semiannual);
+        ext::shared_ptr<PricingEngine> engine = ext::make_shared<DiscountingSwapEngine>(Handle<YieldTermStructure>(intTermStructure));
+        trs.setPricingEngine(engine);
+        
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "TRS NPV: " << trs.NPV() << std::endl;
+        std::cout << "Equity leg NPV: " << trs.equityLegNPV() << std::endl;
+        std::cout << "Interest rate leg NPV: " << trs.interestRateLegNPV() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_11.cpp (compile)
+Intent: Verify that periodic equity cash flows have distinct and increasing payment dates.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_11.cpp:34:81: error: ‘FlatForward’ was not declared in this scope
+gen_11.cpp:34:93: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+from errors.hpp:29,
+gen_11.cpp:34:93: error: template argument 1 is invalid
+gen_11.cpp:35:93: error: no matching function for call to ‘make_shared<FlatForward>(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+gen_11.cpp:39:151: error: no matching function for call to ‘QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(QuantLib::Swap::Type, double, QuantLib::Schedule&, boost::shared_ptr<QuantLib::EquityIndex>&, boost::shared_ptr<QuantLib::IborIndex>&, QuantLib::Actual365Fixed, double, double, QuantLib
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/handle.hpp>
+#include <ql/quote.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/businessdayconvention.hpp>
+#include <ql/time/schedule.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/currencies/america.hpp>
+#include <ql/indexes/equityindex.hpp>
+#include <ql/indexes/ibor/usdlibor.hpp>
+#include <ql/instruments/equitytotalreturnswap.hpp>
+#include <ql/cashflow.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2023);
+        Date startDate(15, January, 2023);
+        Date endDate(15, January, 2024);
+        Schedule schedule(startDate, endDate, Period(6, Months), NullCalendar(), Unadjusted, Unadjusted, DateGeneration::Backward, false);
+        
+        ext::shared_ptr<SimpleQuote> spot = ext::make_shared<SimpleQuote>(100.0);
+        ext::shared_ptr<YieldTermStructure> divTermStructure = ext::make_shared<FlatForward>(startDate, 0.01, Actual365Fixed());
+        ext::shared_ptr<YieldTermStructure> intTermStructure = ext::make_shared<FlatForward>(startDate, 0.03, Actual365Fixed());
+        ext::shared_ptr<EquityIndex> eqIndex = ext::make_shared<EquityIndex>("GenericEquity", NullCalendar(), USDCurrency(), Handle<Quote>(spot), Handle<YieldTermStructure>(divTermStructure), Handle<YieldTermStructure>(intTermStructure));
+        ext::shared_ptr<IborIndex> libor = ext::make_shared<USDLibor>(Period(3, Months), Handle<YieldTermStructure>(intTermStructure));
+        
+        EquityTotalReturnSwap trs(Swap::Payer, 10000.0, schedule, eqIndex, libor, Actual365Fixed(), 0.0, 1.0, NullCalendar(), Unadjusted, 0, Quarterly);
+        
+        const Leg& leg = trs.equityLeg();
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Number of cash flows: " << leg.size() << std::endl;
+        for (Size i = 0; i < leg.size(); ++i) {
+            std::cout << "Cash flow " << i << " date: " << leg[i]->date() << std::endl;
+        }
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_12.cpp (compile)
+Intent: Verify that payment delay correctly shifts payment dates for periodic equity cash flows.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_12.cpp:34:81: error: ‘FlatForward’ was not declared in this scope
+gen_12.cpp:34:93: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+from errors.hpp:29,
+gen_12.cpp:34:93: error: template argument 1 is invalid
+gen_12.cpp:35:93: error: no matching function for call to ‘make_shared<FlatForward>(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+gen_12.cpp:39:157: error: no matching function for call to ‘QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(QuantLib::Swap::Type, double, QuantLib::Schedule&, boost::shared_ptr<QuantLib::EquityIndex>&, boost::shared_ptr<QuantLib::IborIndex>&, QuantLib::Actual365Fixed, double, double, QuantLib
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/handle.hpp>
+#include <ql/quote.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/businessdayconvention.hpp>
+#include <ql/time/schedule.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/currencies/america.hpp>
+#include <ql/indexes/equityindex.hpp>
+#include <ql/indexes/ibor/usdlibor.hpp>
+#include <ql/instruments/equitytotalreturnswap.hpp>
+#include <ql/cashflow.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2023);
+        Date startDate(15, January, 2023);
+        Date endDate(15, January, 2024);
+        Schedule schedule(startDate, endDate, Period(6, Months), NullCalendar(), Unadjusted, Unadjusted, DateGeneration::Backward, false);
+        
+        ext::shared_ptr<SimpleQuote> spot = ext::make_shared<SimpleQuote>(100.0);
+        ext::shared_ptr<YieldTermStructure> divTermStructure = ext::make_shared<FlatForward>(startDate, 0.01, Actual365Fixed());
+        ext::shared_ptr<YieldTermStructure> intTermStructure = ext::make_shared<FlatForward>(startDate, 0.03, Actual365Fixed());
+        ext::shared_ptr<EquityIndex> eqIndex = ext::make_shared<EquityIndex>("GenericEquity", NullCalendar(), USDCurrency(), Handle<Quote>(spot), Handle<YieldTermStructure>(divTermStructure), Handle<YieldTermStructure>(intTermStructure));
+        ext::shared_ptr<IborIndex> libor = ext::make_shared<USDLibor>(Period(3, Months), Handle<YieldTermStructure>(intTermStructure));
+        
+        EquityTotalReturnSwap trsDelay(Swap::Payer, 10000.0, schedule, eqIndex, libor, Actual365Fixed(), 0.0, 1.0, NullCalendar(), Unadjusted, 5, Semiannual);
+        
+        const Leg& leg = trsDelay.equityLeg();
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Delayed cash flow date 0: " << leg[0]->date() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_13.cpp (compile)
+Intent: Verify that swap type Receiver is correctly set and inspected with periodic equity frequency.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_13.cpp:33:81: error: ‘FlatForward’ was not declared in this scope
+gen_13.cpp:33:93: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+from errors.hpp:29,
+gen_13.cpp:33:93: error: template argument 1 is invalid
+gen_13.cpp:34:93: error: no matching function for call to ‘make_shared<FlatForward>(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+gen_13.cpp:38:155: error: no matching function for call to ‘QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(QuantLib::Swap::Type, double, QuantLib::Schedule&, boost::shared_ptr<QuantLib::EquityIndex>&, boost::shared_ptr<QuantLib::IborIndex>&, QuantLib::Actual365Fixed, double, double, QuantLib
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/handle.hpp>
+#include <ql/quote.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/businessdayconvention.hpp>
+#include <ql/time/schedule.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/currencies/america.hpp>
+#include <ql/indexes/equityindex.hpp>
+#include <ql/indexes/ibor/usdlibor.hpp>
+#include <ql/instruments/equitytotalreturnswap.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2023);
+        Date startDate(15, January, 2023);
+        Date endDate(15, January, 2024);
+        Schedule schedule(startDate, endDate, Period(6, Months), NullCalendar(), Unadjusted, Unadjusted, DateGeneration::Backward, false);
+        
+        ext::shared_ptr<SimpleQuote> spot = ext::make_shared<SimpleQuote>(100.0);
+        ext::shared_ptr<YieldTermStructure> divTermStructure = ext::make_shared<FlatForward>(startDate, 0.01, Actual365Fixed());
+        ext::shared_ptr<YieldTermStructure> intTermStructure = ext::make_shared<FlatForward>(startDate, 0.03, Actual365Fixed());
+        ext::shared_ptr<EquityIndex> eqIndex = ext::make_shared<EquityIndex>("GenericEquity", NullCalendar(), USDCurrency(), Handle<Quote>(spot), Handle<YieldTermStructure>(divTermStructure), Handle<YieldTermStructure>(intTermStructure));
+        ext::shared_ptr<IborIndex> libor = ext::make_shared<USDLibor>(Period(3, Months), Handle<YieldTermStructure>(intTermStructure));
+        
+        EquityTotalReturnSwap trs(Swap::Receiver, 10000.0, schedule, eqIndex, libor, Actual365Fixed(), 0.0, 1.0, NullCalendar(), Unadjusted, 0, Semiannual);
+        
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Swap type is Receiver: " << (trs.type() == Swap::Receiver ? "true" : "false") << std::endl;
+        std::cout << "Equity payment frequency: " << static_cast<int>(trs.equityPaymentFrequency()) << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_14.cpp (compile)
+Intent: Verify nominal and gearing inspectors on a TRS with periodic equity frequency.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_14.cpp:33:81: error: ‘FlatForward’ was not declared in this scope
+gen_14.cpp:33:93: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+from errors.hpp:29,
+gen_14.cpp:33:93: error: template argument 1 is invalid
+gen_14.cpp:34:93: error: no matching function for call to ‘make_shared<FlatForward>(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+gen_14.cpp:40:158: error: no matching function for call to ‘QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(QuantLib::Swap::Type, QuantLib::Real&, QuantLib::Schedule&, boost::shared_ptr<QuantLib::EquityIndex>&, boost::shared_ptr<QuantLib::IborIndex>&, QuantLib::Actual365Fixed, double, QuantLi
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/handle.hpp>
+#include <ql/quote.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/businessdayconvention.hpp>
+#include <ql/time/schedule.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/currencies/america.hpp>
+#include <ql/indexes/equityindex.hpp>
+#include <ql/indexes/ibor/usdlibor.hpp>
+#include <ql/instruments/equitytotalreturnswap.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2023);
+        Date startDate(15, January, 2023);
+        Date endDate(15, January, 2024);
+        Schedule schedule(startDate, endDate, Period(6, Months), NullCalendar(), Unadjusted, Unadjusted, DateGeneration::Backward, false);
+        
+        ext::shared_ptr<SimpleQuote> spot = ext::make_shared<SimpleQuote>(100.0);
+        ext::shared_ptr<YieldTermStructure> divTermStructure = ext::make_shared<FlatForward>(startDate, 0.01, Actual365Fixed());
+        ext::shared_ptr<YieldTermStructure> intTermStructure = ext::make_shared<FlatForward>(startDate, 0.03, Actual365Fixed());
+        ext::shared_ptr<EquityIndex> eqIndex = ext::make_shared<EquityIndex>("GenericEquity", NullCalendar(), USDCurrency(), Handle<Quote>(spot), Handle<YieldTermStructure>(divTermStructure), Handle<YieldTermStructure>(intTermStructure));
+        ext::shared_ptr<IborIndex> libor = ext::make_shared<USDLibor>(Period(3, Months), Handle<YieldTermStructure>(intTermStructure));
+        
+        Real nominal = 25000.0;
+        Real gearing = 1.5;
+        EquityTotalReturnSwap trs(Swap::Payer, nominal, schedule, eqIndex, libor, Actual365Fixed(), 0.005, gearing, NullCalendar(), Unadjusted, 0, Semiannual);
+        
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Nominal: " << trs.nominal() << std::endl;
+        std::cout << "Gearing: " << trs.gearing() << std::endl;
+        std::cout << "Margin: " << trs.margin() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_15.cpp (compile)
+Intent: Verify that end-of-month scheduling flag is correctly honored when constructing periodic equity legs.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_15.cpp:33:81: error: ‘FlatForward’ was not declared in this scope
+gen_15.cpp:33:93: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+from errors.hpp:29,
+gen_15.cpp:33:93: error: template argument 1 is invalid
+gen_15.cpp:34:93: error: no matching function for call to ‘make_shared<FlatForward>(QuantLib::Date&, double, QuantLib::Actual365Fixed)’
+gen_15.cpp:38:149: error: no matching function for call to ‘QuantLib::EquityTotalReturnSwap::EquityTotalReturnSwap(QuantLib::Swap::Type, double, QuantLib::Schedule&, boost::shared_ptr<QuantLib::EquityIndex>&, boost::shared_ptr<QuantLib::IborIndex>&, QuantLib::Actual365Fixed, double, double, QuantLib
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/handle.hpp>
+#include <ql/quote.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/businessdayconvention.hpp>
+#include <ql/time/schedule.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/currencies/america.hpp>
+#include <ql/indexes/equityindex.hpp>
+#include <ql/indexes/ibor/usdlibor.hpp>
+#include <ql/instruments/equitytotalreturnswap.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(31, January, 2023);
+        Date startDate(31, January, 2023);
+        Date endDate(31, January, 2024);
+        Schedule schedule(startDate, endDate, Period(1, Months), NullCalendar(), Unadjusted, Unadjusted, DateGeneration::Backward, true);
+        
+        ext::shared_ptr<SimpleQuote> spot = ext::make_shared<SimpleQuote>(100.0);
+        ext::shared_ptr<YieldTermStructure> divTermStructure = ext::make_shared<FlatForward>(startDate, 0.01, Actual365Fixed());
+        ext::shared_ptr<YieldTermStructure> intTermStructure = ext::make_shared<FlatForward>(startDate, 0.03, Actual365Fixed());
+        ext::shared_ptr<EquityIndex> eqIndex = ext::make_shared<EquityIndex>("GenericEquity", NullCalendar(), USDCurrency(), Handle<Quote>(spot), Handle<YieldTermStructure>(divTermStructure), Handle<YieldTermStructure>(intTermStructure));
+        ext::shared_ptr<IborIndex> libor = ext::make_shared<USDLibor>(Period(3, Months), Handle<YieldTermStructure>(intTermStructure));
+        
+        EquityTotalReturnSwap trs(Swap::Payer, 10000.0, schedule, eqIndex, libor, Actual365Fixed(), 0.0, 1.0, NullCalendar(), Unadjusted, 0, Monthly);
+        
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "EOM Equity leg size: " << trs.equityLeg().size() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

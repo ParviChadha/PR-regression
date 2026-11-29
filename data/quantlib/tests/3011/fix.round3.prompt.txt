@@ -1,0 +1,1213 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include only the specific QuantLib headers you use, not <ql/quantlib.hpp> (the umbrella header takes about 12 s to compile per program, a specific header under 1 s). Use namespace QuantLib. The library is linked for you.
+- Use exactly the header paths below; do not guess paths. Every class needs its own header (Settings, SimpleQuote and the term-structure classes are not pulled in by other headers). Header for each class:
+    ql/qldefines.hpp (Real, Rate, Size, Integer), ql/settings.hpp (Settings), ql/handle.hpp (Handle, RelinkableHandle), ql/quote.hpp (Quote), ql/quotes/simplequote.hpp (SimpleQuote), ql/interestrate.hpp (InterestRate), ql/compounding.hpp (Compounding), ql/money.hpp (Money), ql/exercise.hpp (EuropeanExercise, AmericanExercise, BermudanExercise), ql/math/array.hpp (Array), ql/math/matrix.hpp (Matrix)
+    time: ql/time/date.hpp (Date, Month), ql/time/period.hpp (Period), ql/time/weekday.hpp (Weekday), ql/time/frequency.hpp (Frequency), ql/time/businessdayconvention.hpp, ql/time/dategenerationrule.hpp, ql/time/schedule.hpp (Schedule, MakeSchedule), ql/time/calendars/<name>.hpp (target.hpp: TARGET, unitedstates.hpp, unitedkingdom.hpp, nullcalendar.hpp, ...), ql/time/daycounters/actual360.hpp, actual365fixed.hpp, actualactual.hpp, thirty360.hpp
+    currencies: ql/currencies/europe.hpp (EURCurrency, GBPCurrency, ...), ql/currencies/america.hpp (USDCurrency, ...)
+    yield curves: ql/termstructures/yieldtermstructure.hpp (YieldTermStructure), ql/termstructures/yield/flatforward.hpp (FlatForward), ql/termstructures/yield/zerocurve.hpp (ZeroCurve, InterpolatedZeroCurve), ql/termstructures/yield/discountcurve.hpp (DiscountCurve, InterpolatedDiscountCurve), ql/termstructures/yield/piecewiseyieldcurve.hpp (PiecewiseYieldCurve) with ql/termstructures/yield/bootstraptraits.hpp (Discount, ZeroYield, ForwardRate), ql/termstructures/yield/ratehelpers.hpp (DepositRateHelper, FraRateHelper, SwapRateHelper), ql/termstructures/yield/oisratehelper.hpp (OISRateHelper), ql/termstructures/yield/bondhelpers.hpp, ql/termstructures/yield/fittedbonddiscountcurve.hpp, ql/termstructures/yield/nonlinearfittingmethods.hpp (NelsonSiegelFitting, SvenssonFitting)
+    volatility: ql/termstructures/volatility/equityfx/blackconstantvol.hpp (BlackConstantVol), ql/termstructures/volatility/equityfx/blackvariancesurface.hpp, ql/termstructures/volatility/optionlet/constantoptionletvol.hpp (ConstantOptionletVolatility), ql/termstructures/volatility/capfloor/constantcapfloortermvol.hpp, ql/termstructures/volatility/swaption/swaptionconstantvol.hpp (ConstantSwaptionVolatility)
+    inflation: ql/indexes/inflationindex.hpp (ZeroInflationIndex, YoYInflationIndex), ql/indexes/inflation/euhicp.hpp (EUHICP), ql/indexes/inflation/ukrpi.hpp (UKRPI), ql/indexes/inflation/uscpi.hpp (USCPI), ql/termstructures/inflationtermstructure.hpp, ql/termstructures/inflation/interpolatedzeroinflationcurve.hpp, ql/termstructures/inflation/inflationhelpers.hpp, ql/instruments/inflationcapfloor.hpp (YoYInflationCapFloor), ql/instruments/cpiswap.hpp, ql/instruments/zerocouponinflationswap.hpp
+    indexes: ql/indexes/ibor/euribor.hpp (Euribor, Euribor3M, Euribor6M), ql/indexes/ibor/sofr.hpp (the class is Sofr, not SOFR), ql/indexes/ibor/estr.hpp (Estr), ql/indexes/ibor/eonia.hpp (Eonia), ql/indexes/ibor/fedfunds.hpp (FedFunds)
+    cash flows: ql/cashflows/cashflows.hpp (CashFlows), ql/cashflows/fixedratecoupon.hpp (FixedRateCoupon, FixedRateLeg), ql/cashflows/iborcoupon.hpp (IborCoupon, IborLeg), ql/cashflows/overnightindexedcoupon.hpp (OvernightIndexedCoupon, OvernightLeg), ql/cashflows/overnightindexedcouponpricer.hpp
+    instruments: ql/instruments/payoffs.hpp (PlainVanillaPayoff, PercentageStrikePayoff, ...), ql/instruments/vanillaoption.hpp, ql/instruments/europeanoption.hpp, ql/instruments/cliquetoption.hpp, ql/instruments/vanillaswap.hpp, ql/instruments/makevanillaswap.hpp, ql/instruments/overnightindexedswap.hpp, ql/instruments/makeois.hpp, ql/instruments/capfloor.hpp (CapFloor, Cap, Floor), ql/instruments/swaption.hpp, ql/instruments/bonds/fixedratebond.hpp, ql/instruments/bonds/zerocouponbond.hpp, ql/instruments/bonds/floatingratebond.hpp
+    processes and models: ql/processes/blackscholesprocess.hpp (GeneralizedBlackScholesProcess, BlackScholesMertonProcess, BlackScholesProcess), ql/processes/hestonprocess.hpp, ql/models/equity/hestonmodel.hpp
+    engines: ql/pricingengines/vanilla/analyticeuropeanengine.hpp, analytichestonengine.hpp, binomialengine.hpp, fdblackscholesvanillaengine.hpp (all under ql/pricingengines/vanilla/), ql/pricingengines/swap/discountingswapengine.hpp, ql/pricingengines/bond/discountingbondengine.hpp, ql/pricingengines/capfloor/blackcapfloorengine.hpp, ql/pricingengines/capfloor/bacheliercapfloorengine.hpp, ql/pricingengines/swaption/blackswaptionengine.hpp, ql/pricingengines/cliquet/analyticcliquetengine.hpp, ql/pricingengines/blackformula.hpp (blackFormula), ql/pricingengines/blackcalculator.hpp, ql/pricingengines/bacheliercalculator.hpp
+    For a class not listed, use the header path shown in the diff or in the upstream tests above.
+- Smart pointers: QuantLib here uses Boost pointers. Use ext::shared_ptr and ext::make_shared for every QuantLib object, never std::shared_ptr or std::make_shared.
+- Do not use helpers from QuantLib's test suite (flatRate, flatVol, the fixtures, "utilities.hpp"): they are not in the library. Build curves and volatilities directly, e.g. ext::make_shared<FlatForward>(today, 0.03, Actual365Fixed()) and ext::make_shared<BlackConstantVol>(today, TARGET(), 0.20, Actual365Fixed()).
+- Always set the evaluation date first, e.g. Settings::instance().evaluationDate() = Date(15, January, 2026); never depend on today's date, which makes output change from day to day.
+- Print numbers with fixed precision (std::fixed << std::setprecision(10)) and dates with operator<<. std::setprecision needs #include <iomanip>; include every standard header you use (<iostream>, <iomanip>, <vector>, <string>, ...), since QuantLib headers do not pull them in reliably.
+- Format: real line breaks in the code, each #include on its own line. Write comments as /* ... */, never //.
+- Prefer analytic and lattice/finite-difference pricing engines. Do not use Monte Carlo engines (slow, and their output depends on seeds and thread counts).
+- Wrap calls that may fail in try/catch (std::exception& e) and print e.what() instead of crashing.
+
+[user]
+# Pull request #3011: Handle deterministic asset ratio in the European Margrabe engine
+
+## Description
+`AnalyticEuropeanMargrabeEngine` divides by the standard deviation of the asset ratio, $\sigma^2 = \sigma_1^2 + \sigma_2^2 - 2\rho\sigma_1\sigma_2$, without handling the case where it vanishes:
+
+- with perfect correlation and equal volatilities, rounding can make the variance slightly negative (about -7e-18 for 20% volatilities and a 180-day expiry), so `std::sqrt` returns NaN and the NPV and all Greeks are NaN;
+- with zero volatilities, the NPV is finite but both gammas are NaN, since `nd1/(s1*stdDev)` becomes 0/0.
+
+This PR clamps the variance at zero and, when the standard deviation is below `QL_EPSILON`, treats the ratio as deterministic: the option is worth its discounted intrinsic value $D \cdot \max(Q_1F_1 - Q_2F_2, 0)$, with $N(d_{1,2})$ set to 1, 0, or 1/2 at the money (the same convention as `BlackCalculator`) and zero gammas. The non-degenerate path is unchanged.
+
+| Case | Before | After |
+|---|---|---|
+| ρ = 1, σ₁ = σ₂ = 20%, 180 days | NPV = NaN | 9.35733 (= $S_1 e^{-q_1T} - S_2 e^{-q_2T}$) |
+| σ₁ = σ₂ = 0, in the money | gammas NaN | gammas 0 |
+
+**Tests:** added `testEuroExchangeDeterministicRatio` to `MargrabeOptionTests`, covering both cases above plus an out-of-the-money zero-volatility case. It fails on master and passes with this change; the existing Margrabe and basket option tests still pass.
+
+`AnalyticAmericanMargrabeEngine` computes the same combined variance; I'm happy to apply the clamp there too, here or in a separate PR.
+
+## Commit message
+
+
+## Discussion before merge
+- coveralls: [![Coverage Status](https://coveralls.io/builds/82944319/badge)](https://coveralls.io/builds/82944319)
+
+coverage: 79.718% (+0.05%) from 79.664% — **csarushan1729:fix-margrabe-deterministic-ratio** into **lballabio:master**
+- lballabio: I would compare the variance with QL_EPSILON, instead of the stddev.
+- csarushan1729: Done 👍, both checks now compare the variance with QL_EPSILON.
+
+## Changed functions (from changes.py)
+- QuantLib::AnalyticEuropeanMargrabeEngine::calculate() (public)
+
+## Declarations in the changed headers (after the change, comments removed)
+### ql/pricingengines/exotic/analyticeuropeanmargrabeengine.hpp
+```cpp
+#ifndef quantlib_analytic_european_margrabe_engine_hpp
+#define quantlib_analytic_european_margrabe_engine_hpp
+#include <ql/instruments/margrabeoption.hpp>
+#include <ql/processes/blackscholesprocess.hpp>
+namespace QuantLib {
+    class AnalyticEuropeanMargrabeEngine : public MargrabeOption::engine {
+      public:
+        AnalyticEuropeanMargrabeEngine(ext::shared_ptr<GeneralizedBlackScholesProcess> process1,
+                                       ext::shared_ptr<GeneralizedBlackScholesProcess> process2,
+                                       Real correlation);
+        void calculate() const override;
+      private:
+        ext::shared_ptr<GeneralizedBlackScholesProcess> process1_;
+        ext::shared_ptr<GeneralizedBlackScholesProcess> process2_;
+        Real rho_;
+    };
+}
+#endif
+```
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/ql/pricingengines/exotic/analyticeuropeanmargrabeengine.cpp b/ql/pricingengines/exotic/analyticeuropeanmargrabeengine.cpp
+index f52284743..795071842 100644
+--- a/ql/pricingengines/exotic/analyticeuropeanmargrabeengine.cpp
++++ b/ql/pricingengines/exotic/analyticeuropeanmargrabeengine.cpp
+@@ -18,6 +18,7 @@
+ */
+ 
+ #include <ql/exercise.hpp>
++#include <ql/math/comparison.hpp>
+ #include <ql/pricingengines/exotic/analyticeuropeanmargrabeengine.hpp>
+ #include <ql/instruments/payoffs.hpp>
+ #include <ql/math/distributions/normaldistribution.hpp>
+@@ -73,18 +74,29 @@ namespace QuantLib {
+ 
+         Real stdDev1 = std::sqrt(variance1);
+         Real stdDev2 = std::sqrt(variance2);
+-        Real variance = variance1 + variance2 - 2*rho_*stdDev1*stdDev2;
++        // with perfect correlation and equal volatilities, rounding can make
++        // the variance of the ratio slightly negative
++        Real variance =
++            std::max(Real(0.0), variance1 + variance2 - 2*rho_*stdDev1*stdDev2);
+         Real stdDev = std::sqrt(variance);
+-        Real d1 = (std::log((quantity1*forward1)/(quantity2*forward2))
+-                   + 0.5*variance) / stdDev;
+-        Real d2 = d1 - stdDev;
+         Real Nd1, Nd2, nd1, nd2;
+-        CumulativeNormalDistribution cum;
+-        NormalDistribution norm;
+-        Nd1 = cum(d1);
+-        Nd2 = cum(d2);
+-        nd1 = norm(d1);
+-        nd2 = norm(d2);
++        if (variance >= QL_EPSILON) {
++            Real d1 = (std::log((quantity1*forward1)/(quantity2*forward2))
++                       + 0.5*variance) / stdDev;
++            Real d2 = d1 - stdDev;
++            CumulativeNormalDistribution cum;
++            NormalDistribution norm;
++            Nd1 = cum(d1);
++            Nd2 = cum(d2);
++            nd1 = norm(d1);
++            nd2 = norm(d2);
++        } else {
++            // the ratio of the two assets is deterministic, so the option
++            // is worth its discounted intrinsic value
++            Real f1 = quantity1*forward1, f2 = quantity2*forward2;
++            Nd1 = Nd2 = close(f1, f2) ? 0.5 : (f1 > f2 ? 1.0 : 0.0);
++            nd1 = nd2 = 0.0;
++        }
+         DayCounter rfdc  = process1_->riskFreeRate()->dayCounter();
+         Time t = rfdc.yearFraction(process1_->riskFreeRate()->referenceDate(),
+                                   arguments_.exercise->lastDate());
+@@ -98,8 +110,12 @@ namespace QuantLib {
+         // Greeks
+         results_.delta1 = riskFreeDiscount*(quantity1*forward1*Nd1)/s1;
+         results_.delta2 = -riskFreeDiscount*(quantity2*forward2*Nd2)/s2;
+-        results_.gamma1 = (riskFreeDiscount*(quantity1*forward1*nd1)/s1)/(s1*stdDev);
+-        results_.gamma2 = (-riskFreeDiscount*(quantity2*forward2*nd2)/s2)/(-s2*stdDev);
++        if (variance >= QL_EPSILON) {
++            results_.gamma1 = (riskFreeDiscount*(quantity1*forward1*nd1)/s1)/(s1*stdDev);
++            results_.gamma2 = (-riskFreeDiscount*(quantity2*forward2*nd2)/s2)/(-s2*stdDev);
++        } else {
++            results_.gamma1 = results_.gamma2 = 0.0;
++        }
+         Real vega       = riskFreeDiscount*(quantity1*forward1*nd1)*sqt;
+         results_.theta  = -((stdDev*vega/sqt)/(2*t)-(q1*s1*results_.delta1)-(q2*s2*results_.delta2));
+         results_.rho    = 0.0;
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit 846aa9cc0 that use the changed code.
+// Names searched (test lines using each): calculate (5)
+
+// ---- test-suite/garch.cpp:169-183  (uses: calculate)
+BOOST_AUTO_TEST_CASE(testCalculation) {
+    BOOST_TEST_MESSAGE("Testing GARCH model calculation...");
+
+    Date d(7, July, 1962);
+    TimeSeries<Volatility> ts;
+    Garch11 garch(0.2, 0.3, 0.4);
+
+    Volatility r = 0.1;
+    for (std::size_t i = 0; i < 10; ++i, d += 1) {
+        ts[d] = r;
+    }
+
+    TimeSeries<Volatility> tsout = garch.calculate(ts);
+    std::for_each(tsout.cbegin(), tsout.cend(), check_ts);
+}
+
+// ---- test-suite/hestonmodel.cpp:3027-3044  (uses: calculate)
+BOOST_AUTO_TEST_CASE(testHestonEngineIntegration) {
+    BOOST_TEST_MESSAGE("Testing Heston engine integration signature...");
+
+    auto square = [](Real x) -> Real { return x * x; };
+
+    const AnalyticHestonEngine::Integration integration =
+        AnalyticHestonEngine::Integration::gaussLobatto(1e-12, 1e-12);
+
+    const Real c1 = integration.calculate(1.0, square, Real(1.0));
+
+    HestonIntegrationMaxBoundTestFct testFct(1.0);
+    const Real c2 = integration.calculate(1.0, square, testFct);
+
+    if (testFct.getCallCounter() == 0 ||
+            std::fabs(c1 - 1/3.) > 1e-10 || std::fabs(c2 - 1/3.) > 1e-10) {
+        BOOST_ERROR("failed to test Heston engine integration signature");
+    }
+}
+
+// ---- test-suite/volatilitymodels.cpp:35-50  (uses: calculate)
+BOOST_AUTO_TEST_CASE(testConstruction) {
+
+    BOOST_TEST_MESSAGE("Testing volatility model construction...");
+
+    TimeSeries<Real> ts;
+    ts[Date(25, March, 2005)] = 1.2;
+    ts[Date(29, March, 2005)] = 2.3;
+    ts[Date(15, March, 2005)] = 0.3;
+
+    SimpleLocalEstimator sle(1/360.0);
+    TimeSeries<Volatility> locale = sle.calculate(ts);
+
+    ConstantEstimator ce(1);
+    TimeSeries<Volatility> sv = ce.calculate(locale);
+    sv.begin();
+}
+
+# Programs to repair
+
+## gen_16.cpp (compile)
+Intent: Verify AnalyticEuropeanMargrabeEngine computes properly with different volatilities for each asset.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_16.cpp:39:57: error: no matching function for call to ‘QuantLib::MargrabeOption::MargrabeOption(boost::shared_ptr<QuantLib::PercentageStrikePayoff>&, boost::shared_ptr<QuantLib::EuropeanExercise>&, double, double)’
+from errors.hpp:29,
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::FlatForward::FlatForward(double, QuantLib::Actual360)’
+```
+Source:
+```cpp
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual360.hpp>
+#include <ql/instruments/margrabeoption.hpp>
+#include <ql/instruments/payoffs.hpp>
+#include <ql/exercise.hpp>
+#include <ql/pricingengines/exotic/analyticeuropeanmargrabeengine.hpp>
+#include <ql/processes/blackscholesprocess.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/termstructures/volatility/equityfx/blackconstantvol.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date maturity = Date(15, July, 2026);
+
+        auto spot1 = ext::make_shared<SimpleQuote>(100.0);
+        auto qRate1 = ext::make_shared<FlatForward>(0.01, Actual360());
+        auto vol1 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), NullCalendar(), 0.15, Actual360());
+        auto proc1 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot1), Handle<YieldTermStructure>(qRate1), Handle<BlackVolTermStructure>(vol1));
+
+        auto spot2 = ext::make_shared<SimpleQuote>(100.0);
+        auto qRate2 = ext::make_shared<FlatForward>(0.01, Actual360());
+        auto vol2 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), NullCalendar(), 0.35, Actual360());
+        auto proc2 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot2), Handle<YieldTermStructure>(qRate2), Handle<BlackVolTermStructure>(vol2));
+
+        auto payoff = ext::make_shared<PercentageStrikePayoff>(Option::Call, 1.0);
+        auto exercise = ext::make_shared<EuropeanExercise>(maturity);
+        MargrabeOption option(payoff, exercise, 1.0, 1.0);
+
+        auto engine = ext::make_shared<AnalyticEuropeanMargrabeEngine>(proc1, proc2, 0.4);
+        option.setPricingEngine(engine);
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "NPV: " << option.NPV() << std::endl;
+        std::cout << "Delta1: " << option.delta1() << std::endl;
+        std::cout << "Delta2: " << option.delta2() << std::endl;
+        std::cout << "Gamma1: " << option.gamma1() << std::endl;
+        std::cout << "Gamma2: " << option.gamma2() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_17.cpp (compile)
+Intent: Verify AnalyticEuropeanMargrabeEngine handles variance exactly around QL_EPSILON threshold behavior.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_17.cpp:39:57: error: no matching function for call to ‘QuantLib::MargrabeOption::MargrabeOption(boost::shared_ptr<QuantLib::PercentageStrikePayoff>&, boost::shared_ptr<QuantLib::EuropeanExercise>&, double, double)’
+from errors.hpp:29,
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::FlatForward::FlatForward(double, QuantLib::Actual360)’
+```
+Source:
+```cpp
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual360.hpp>
+#include <ql/instruments/margrabeoption.hpp>
+#include <ql/instruments/payoffs.hpp>
+#include <ql/exercise.hpp>
+#include <ql/pricingengines/exotic/analyticeuropeanmargrabeengine.hpp>
+#include <ql/processes/blackscholesprocess.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/termstructures/volatility/equityfx/blackconstantvol.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date maturity = Date(15, July, 2026);
+
+        auto spot1 = ext::make_shared<SimpleQuote>(100.0);
+        auto qRate1 = ext::make_shared<FlatForward>(0.0, Actual360());
+        auto vol1 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), NullCalendar(), 1e-8, Actual360());
+        auto proc1 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot1), Handle<YieldTermStructure>(qRate1), Handle<BlackVolTermStructure>(vol1));
+
+        auto spot2 = ext::make_shared<SimpleQuote>(100.0);
+        auto qRate2 = ext::make_shared<FlatForward>(0.0, Actual360());
+        auto vol2 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), NullCalendar(), 1e-8, Actual360());
+        auto proc2 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot2), Handle<YieldTermStructure>(qRate2), Handle<BlackVolTermStructure>(vol2));
+
+        auto payoff = ext::make_shared<PercentageStrikePayoff>(Option::Call, 1.0);
+        auto exercise = ext::make_shared<EuropeanExercise>(maturity);
+        MargrabeOption option(payoff, exercise, 1.0, 1.0);
+
+        auto engine = ext::make_shared<AnalyticEuropeanMargrabeEngine>(proc1, proc2, 1.0);
+        option.setPricingEngine(engine);
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "NPV: " << option.NPV() << std::endl;
+        std::cout << "Gamma1: " << option.gamma1() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_18.cpp (compile)
+Intent: Verify AnalyticEuropeanMargrabeEngine computes intrinsic value correctly under zero volatility when spots differ substantially.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_18.cpp:39:57: error: no matching function for call to ‘QuantLib::MargrabeOption::MargrabeOption(boost::shared_ptr<QuantLib::PercentageStrikePayoff>&, boost::shared_ptr<QuantLib::EuropeanExercise>&, double, double)’
+from errors.hpp:29,
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::FlatForward::FlatForward(double, QuantLib::Actual360)’
+```
+Source:
+```cpp
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual360.hpp>
+#include <ql/instruments/margrabeoption.hpp>
+#include <ql/instruments/payoffs.hpp>
+#include <ql/exercise.hpp>
+#include <ql/pricingengines/exotic/analyticeuropeanmargrabeengine.hpp>
+#include <ql/processes/blackscholesprocess.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/termstructures/volatility/equityfx/blackconstantvol.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date maturity = Date(15, July, 2026);
+
+        auto spot1 = ext::make_shared<SimpleQuote>(150.0);
+        auto qRate1 = ext::make_shared<FlatForward>(0.0, Actual360());
+        auto vol1 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), NullCalendar(), 0.0, Actual360());
+        auto proc1 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot1), Handle<YieldTermStructure>(qRate1), Handle<BlackVolTermStructure>(vol1));
+
+        auto spot2 = ext::make_shared<SimpleQuote>(100.0);
+        auto qRate2 = ext::make_shared<FlatForward>(0.0, Actual360());
+        auto vol2 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), NullCalendar(), 0.0, Actual360());
+        auto proc2 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot2), Handle<YieldTermStructure>(qRate2), Handle<BlackVolTermStructure>(vol2));
+
+        auto payoff = ext::make_shared<PercentageStrikePayoff>(Option::Call, 1.0);
+        auto exercise = ext::make_shared<EuropeanExercise>(maturity);
+        MargrabeOption option(payoff, exercise, 1.0, 1.0);
+
+        auto engine = ext::make_shared<AnalyticEuropeanMargrabeEngine>(proc1, proc2, 0.5);
+        option.setPricingEngine(engine);
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "NPV: " << option.NPV() << std::endl;
+        std::cout << "Delta1: " << option.delta1() << std::endl;
+        std::cout << "Delta2: " << option.delta2() << std::endl;
+        std::cout << "Gamma1: " << option.gamma1() << std::endl;
+        std::cout << "Gamma2: " << option.gamma2() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_19.cpp (compile)
+Intent: Verify AnalyticEuropeanMargrabeEngine correctly discounts intrinsic value when interest rates are non-zero under zero volatility.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_19.cpp:39:57: error: no matching function for call to ‘QuantLib::MargrabeOption::MargrabeOption(boost::shared_ptr<QuantLib::PercentageStrikePayoff>&, boost::shared_ptr<QuantLib::EuropeanExercise>&, double, double)’
+from errors.hpp:29,
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::FlatForward::FlatForward(double, QuantLib::Actual360)’
+```
+Source:
+```cpp
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual360.hpp>
+#include <ql/instruments/margrabeoption.hpp>
+#include <ql/instruments/payoffs.hpp>
+#include <ql/exercise.hpp>
+#include <ql/pricingengines/exotic/analyticeuropeanmargrabeengine.hpp>
+#include <ql/processes/blackscholesprocess.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/termstructures/volatility/equityfx/blackconstantvol.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date maturity = Date(15, January, 2027);
+
+        auto spot1 = ext::make_shared<SimpleQuote>(120.0);
+        auto qRate1 = ext::make_shared<FlatForward>(0.05, Actual360());
+        auto vol1 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), NullCalendar(), 0.0, Actual360());
+        auto proc1 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot1), Handle<YieldTermStructure>(qRate1), Handle<BlackVolTermStructure>(vol1));
+
+        auto spot2 = ext::make_shared<SimpleQuote>(100.0);
+        auto qRate2 = ext::make_shared<FlatForward>(0.03, Actual360());
+        auto vol2 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), NullCalendar(), 0.0, Actual360());
+        auto proc2 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot2), Handle<YieldTermStructure>(qRate2), Handle<BlackVolTermStructure>(vol2));
+
+        auto payoff = ext::make_shared<PercentageStrikePayoff>(Option::Call, 1.0);
+        auto exercise = ext::make_shared<EuropeanExercise>(maturity);
+        MargrabeOption option(payoff, exercise, 1.0, 1.0);
+
+        auto engine = ext::make_shared<AnalyticEuropeanMargrabeEngine>(proc1, proc2, 0.0);
+        option.setPricingEngine(engine);
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "NPV: " << option.NPV() << std::endl;
+        std::cout << "Delta1: " << option.delta1() << std::endl;
+        std::cout << "Delta2: " << option.delta2() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_20.cpp (compile)
+Intent: Verify AnalyticEuropeanMargrabeEngine handles large positive variance correctly when correlation is negative and volatilities are equal.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_20.cpp:39:57: error: no matching function for call to ‘QuantLib::MargrabeOption::MargrabeOption(boost::shared_ptr<QuantLib::PercentageStrikePayoff>&, boost::shared_ptr<QuantLib::EuropeanExercise>&, double, double)’
+from errors.hpp:29,
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::FlatForward::FlatForward(double, QuantLib::Actual360)’
+```
+Source:
+```cpp
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual360.hpp>
+#include <ql/instruments/margrabeoption.hpp>
+#include <ql/instruments/payoffs.hpp>
+#include <ql/exercise.hpp>
+#include <ql/pricingengines/exotic/analyticeuropeanmargrabeengine.hpp>
+#include <ql/processes/blackscholesprocess.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/termstructures/volatility/equityfx/blackconstantvol.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date maturity = Date(15, July, 2026);
+
+        auto spot1 = ext::make_shared<SimpleQuote>(100.0);
+        auto qRate1 = ext::make_shared<FlatForward>(0.02, Actual360());
+        auto vol1 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), NullCalendar(), 0.25, Actual360());
+        auto proc1 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot1), Handle<YieldTermStructure>(qRate1), Handle<BlackVolTermStructure>(vol1));
+
+        auto spot2 = ext::make_shared<SimpleQuote>(100.0);
+        auto qRate2 = ext::make_shared<FlatForward>(0.02, Actual360());
+        auto vol2 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), NullCalendar(), 0.25, Actual360());
+        auto proc2 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot2), Handle<YieldTermStructure>(qRate2), Handle<BlackVolTermStructure>(vol2));
+
+        auto payoff = ext::make_shared<PercentageStrikePayoff>(Option::Call, 1.0);
+        auto exercise = ext::make_shared<EuropeanExercise>(maturity);
+        MargrabeOption option(payoff, exercise, 1.0, 1.0);
+
+        auto engine = ext::make_shared<AnalyticEuropeanMargrabeEngine>(proc1, proc2, -1.0);
+        option.setPricingEngine(engine);
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "NPV: " << option.NPV() << std::endl;
+        std::cout << "Delta1: " << option.delta1() << std::endl;
+        std::cout << "Delta2: " << option.delta2() << std::endl;
+        std::cout << "Gamma1: " << option.gamma1() << std::endl;
+        std::cout << "Gamma2: " << option.gamma2() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_21.cpp (compile)
+Intent: Verify AnalyticEuropeanMargrabeEngine executes variance clamping branch when variance is slightly negative due to high positive correlation and equal volatilities.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_21.cpp:35:156: error: ‘BlackVolatilityStructure’ was not declared in this scope
+gen_21.cpp:35:180: error: template argument 1 is invalid
+gen_21.cpp:42:48: error: ‘PercentageStrikePayoff’ was not declared in this scope
+gen_21.cpp:42:71: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Option::Type, double)’
+from errors.hpp:29,
+gen_21.cpp:42:71: error: template argument 1 is invalid
+```
+Source:
+```cpp
+#include <ql/settings.hpp>
+#include <ql/quote.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/calendars/target.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/termstructures/volatility/equityfx/blackconstantvol.hpp>
+#include <ql/processes/blackscholesprocess.hpp>
+#include <ql/instruments/margrabeoption.hpp>
+#include <ql/pricingengines/exotic/analyticeuropeanmargrabeengine.hpp>
+#include <ql/exercise.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date maturity(15, July, 2026);
+
+        auto spot1 = ext::make_shared<SimpleQuote>(100.0);
+        auto qTS1 = ext::make_shared<FlatForward>(Date(15, January, 2026), 0.01, Actual365Fixed());
+        auto rTS = ext::make_shared<FlatForward>(Date(15, January, 2026), 0.03, Actual365Fixed());
+        auto vol1 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), TARGET(), 0.20, Actual365Fixed());
+
+        auto spot2 = ext::make_shared<SimpleQuote>(100.0);
+        auto qTS2 = ext::make_shared<FlatForward>(Date(15, January, 2026), 0.01, Actual365Fixed());
+        auto vol2 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), TARGET(), 0.20, Actual365Fixed());
+
+        auto proc1 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot1), Handle<YieldTermStructure>(qTS1), Handle<YieldTermStructure>(rTS), Handle<BlackVolatilityStructure>(vol1));
+        auto proc2 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot2), Handle<YieldTermStructure>(qTS2), Handle<YieldTermStructure>(rTS), Handle<BlackVolatilityStructure>(vol2));
+
+        Real rho = 1.0;
+        AnalyticEuropeanMargrabeEngine engine(proc1, proc2, rho);
+
+        ext::shared_ptr<Exercise> exercise = ext::make_shared<EuropeanExercise>(maturity);
+        MargrabeOption option(ext::make_shared<PercentageStrikePayoff>(Option::Call, 1.0), 1.0, 1.0, exercise);
+        option.setPricingEngine(ext::make_shared<AnalyticEuropeanMargrabeEngine>(proc1, proc2, rho));
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "NPV: " << option.NPV() << std::endl;
+        std::cout << "Delta1: " << option.delta1() << std::endl;
+        std::cout << "Delta2: " << option.delta2() << std::endl;
+        std::cout << "Gamma1: " << option.gamma1() << std::endl;
+        std::cout << "Gamma2: " << option.gamma2() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_22.cpp (compile)
+Intent: Verify AnalyticEuropeanMargrabeEngine deterministic case with strictly in-the-money asset ratio when volatility is zero.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_22.cpp:35:156: error: ‘BlackVolatilityStructure’ was not declared in this scope
+gen_22.cpp:35:180: error: template argument 1 is invalid
+gen_22.cpp:40:48: error: ‘PercentageStrikePayoff’ was not declared in this scope
+gen_22.cpp:40:71: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Option::Type, double)’
+from errors.hpp:29,
+gen_22.cpp:40:71: error: template argument 1 is invalid
+```
+Source:
+```cpp
+#include <ql/settings.hpp>
+#include <ql/quote.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/calendars/target.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/termstructures/volatility/equityfx/blackconstantvol.hpp>
+#include <ql/processes/blackscholesprocess.hpp>
+#include <ql/instruments/margrabeoption.hpp>
+#include <ql/pricingengines/exotic/analyticeuropeanmargrabeengine.hpp>
+#include <ql/exercise.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date maturity(15, July, 2026);
+
+        auto spot1 = ext::make_shared<SimpleQuote>(120.0);
+        auto qTS1 = ext::make_shared<FlatForward>(Date(15, January, 2026), 0.0, Actual365Fixed());
+        auto rTS = ext::make_shared<FlatForward>(Date(15, January, 2026), 0.05, Actual365Fixed());
+        auto vol1 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), TARGET(), 0.0, Actual365Fixed());
+
+        auto spot2 = ext::make_shared<SimpleQuote>(100.0);
+        auto qTS2 = ext::make_shared<FlatForward>(Date(15, January, 2026), 0.0, Actual365Fixed());
+        auto vol2 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), TARGET(), 0.0, Actual365Fixed());
+
+        auto proc1 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot1), Handle<YieldTermStructure>(qTS1), Handle<YieldTermStructure>(rTS), Handle<BlackVolatilityStructure>(vol1));
+        auto proc2 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot2), Handle<YieldTermStructure>(qTS2), Handle<YieldTermStructure>(rTS), Handle<BlackVolatilityStructure>(vol2));
+
+        AnalyticEuropeanMargrabeEngine engine(proc1, proc2, 0.0);
+        ext::shared_ptr<Exercise> exercise = ext::make_shared<EuropeanExercise>(maturity);
+        MargrabeOption option(ext::make_shared<PercentageStrikePayoff>(Option::Call, 1.0), 1.0, 1.0, exercise);
+        option.setPricingEngine(ext::make_shared<AnalyticEuropeanMargrabeEngine>(proc1, proc2, 0.0));
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "NPV: " << option.NPV() << std::endl;
+        std::cout << "Delta1: " << option.delta1() << std::endl;
+        std::cout << "Delta2: " << option.delta2() << std::endl;
+        std::cout << "Gamma1: " << option.gamma1() << std::endl;
+        std::cout << "Gamma2: " << option.gamma2() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_23.cpp (compile)
+Intent: Verify AnalyticEuropeanMargrabeEngine deterministic case with at-the-money asset ratio when volatility is zero.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_23.cpp:35:156: error: ‘BlackVolatilityStructure’ was not declared in this scope
+gen_23.cpp:35:180: error: template argument 1 is invalid
+gen_23.cpp:39:48: error: ‘PercentageStrikePayoff’ was not declared in this scope
+gen_23.cpp:39:71: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Option::Type, double)’
+from errors.hpp:29,
+gen_23.cpp:39:71: error: template argument 1 is invalid
+```
+Source:
+```cpp
+#include <ql/settings.hpp>
+#include <ql/quote.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/calendars/target.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/termstructures/volatility/equityfx/blackconstantvol.hpp>
+#include <ql/processes/blackscholesprocess.hpp>
+#include <ql/instruments/margrabeoption.hpp>
+#include <ql/pricingengines/exotic/analyticeuropeanmargrabeengine.hpp>
+#include <ql/exercise.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date maturity(15, July, 2026);
+
+        auto spot1 = ext::make_shared<SimpleQuote>(100.0);
+        auto qTS1 = ext::make_shared<FlatForward>(Date(15, January, 2026), 0.0, Actual365Fixed());
+        auto rTS = ext::make_shared<FlatForward>(Date(15, January, 2026), 0.05, Actual365Fixed());
+        auto vol1 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), TARGET(), 0.0, Actual365Fixed());
+
+        auto spot2 = ext::make_shared<SimpleQuote>(100.0);
+        auto qTS2 = ext::make_shared<FlatForward>(Date(15, January, 2026), 0.0, Actual365Fixed());
+        auto vol2 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), TARGET(), 0.0, Actual365Fixed());
+
+        auto proc1 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot1), Handle<YieldTermStructure>(qTS1), Handle<YieldTermStructure>(rTS), Handle<BlackVolatilityStructure>(vol1));
+        auto proc2 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot2), Handle<YieldTermStructure>(qTS2), Handle<YieldTermStructure>(rTS), Handle<BlackVolatilityStructure>(vol2));
+
+        ext::shared_ptr<Exercise> exercise = ext::make_shared<EuropeanExercise>(maturity);
+        MargrabeOption option(ext::make_shared<PercentageStrikePayoff>(Option::Call, 1.0), 1.0, 1.0, exercise);
+        option.setPricingEngine(ext::make_shared<AnalyticEuropeanMargrabeEngine>(proc1, proc2, 0.0));
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "NPV: " << option.NPV() << std::endl;
+        std::cout << "Delta1: " << option.delta1() << std::endl;
+        std::cout << "Delta2: " << option.delta2() << std::endl;
+        std::cout << "Gamma1: " << option.gamma1() << std::endl;
+        std::cout << "Gamma2: " << option.gamma2() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_24.cpp (compile)
+Intent: Verify AnalyticEuropeanMargrabeEngine deterministic case with out-of-the-money asset ratio when volatility is zero.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_24.cpp:35:156: error: ‘BlackVolatilityStructure’ was not declared in this scope
+gen_24.cpp:35:180: error: template argument 1 is invalid
+gen_24.cpp:39:48: error: ‘PercentageStrikePayoff’ was not declared in this scope
+gen_24.cpp:39:71: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Option::Type, double)’
+from errors.hpp:29,
+gen_24.cpp:39:71: error: template argument 1 is invalid
+```
+Source:
+```cpp
+#include <ql/settings.hpp>
+#include <ql/quote.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/calendars/target.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/termstructures/volatility/equityfx/blackconstantvol.hpp>
+#include <ql/processes/blackscholesprocess.hpp>
+#include <ql/instruments/margrabeoption.hpp>
+#include <ql/pricingengines/exotic/analyticeuropeanmargrabeengine.hpp>
+#include <ql/exercise.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date maturity(15, July, 2026);
+
+        auto spot1 = ext::make_shared<SimpleQuote>(80.0);
+        auto qTS1 = ext::make_shared<FlatForward>(Date(15, January, 2026), 0.0, Actual365Fixed());
+        auto rTS = ext::make_shared<FlatForward>(Date(15, January, 2026), 0.05, Actual365Fixed());
+        auto vol1 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), TARGET(), 0.0, Actual365Fixed());
+
+        auto spot2 = ext::make_shared<SimpleQuote>(100.0);
+        auto qTS2 = ext::make_shared<FlatForward>(Date(15, January, 2026), 0.0, Actual365Fixed());
+        auto vol2 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), TARGET(), 0.0, Actual365Fixed());
+
+        auto proc1 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot1), Handle<YieldTermStructure>(qTS1), Handle<YieldTermStructure>(rTS), Handle<BlackVolatilityStructure>(vol1));
+        auto proc2 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot2), Handle<YieldTermStructure>(qTS2), Handle<YieldTermStructure>(rTS), Handle<BlackVolatilityStructure>(vol2));
+
+        ext::shared_ptr<Exercise> exercise = ext::make_shared<EuropeanExercise>(maturity);
+        MargrabeOption option(ext::make_shared<PercentageStrikePayoff>(Option::Call, 1.0), 1.0, 1.0, exercise);
+        option.setPricingEngine(ext::make_shared<AnalyticEuropeanMargrabeEngine>(proc1, proc2, 0.0));
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "NPV: " << option.NPV() << std::endl;
+        std::cout << "Delta1: " << option.delta1() << std::endl;
+        std::cout << "Delta2: " << option.delta2() << std::endl;
+        std::cout << "Gamma1: " << option.gamma1() << std::endl;
+        std::cout << "Gamma2: " << option.gamma2() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_25.cpp (compile)
+Intent: Verify AnalyticEuropeanMargrabeEngine with variance just below QL_EPSILON to fully test the conditional else block execution paths.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_25.cpp:35:156: error: ‘BlackVolatilityStructure’ was not declared in this scope
+gen_25.cpp:35:180: error: template argument 1 is invalid
+gen_25.cpp:39:48: error: ‘PercentageStrikePayoff’ was not declared in this scope
+gen_25.cpp:39:71: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Option::Type, double)’
+from errors.hpp:29,
+gen_25.cpp:39:71: error: template argument 1 is invalid
+```
+Source:
+```cpp
+#include <ql/settings.hpp>
+#include <ql/quote.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/calendars/target.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/termstructures/volatility/equityfx/blackconstantvol.hpp>
+#include <ql/processes/blackscholesprocess.hpp>
+#include <ql/instruments/margrabeoption.hpp>
+#include <ql/pricingengines/exotic/analyticeuropeanmargrabeengine.hpp>
+#include <ql/exercise.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date maturity(15, July, 2026);
+
+        auto spot1 = ext::make_shared<SimpleQuote>(100.0);
+        auto qTS1 = ext::make_shared<FlatForward>(Date(15, January, 2026), 0.0, Actual365Fixed());
+        auto rTS = ext::make_shared<FlatForward>(Date(15, January, 2026), 0.05, Actual365Fixed());
+        auto vol1 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), TARGET(), 1e-10, Actual365Fixed());
+
+        auto spot2 = ext::make_shared<SimpleQuote>(100.0);
+        auto qTS2 = ext::make_shared<FlatForward>(Date(15, January, 2026), 0.0, Actual365Fixed());
+        auto vol2 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), TARGET(), 1e-10, Actual365Fixed());
+
+        auto proc1 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot1), Handle<YieldTermStructure>(qTS1), Handle<YieldTermStructure>(rTS), Handle<BlackVolatilityStructure>(vol1));
+        auto proc2 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot2), Handle<YieldTermStructure>(qTS2), Handle<YieldTermStructure>(rTS), Handle<BlackVolatilityStructure>(vol2));
+
+        ext::shared_ptr<Exercise> exercise = ext::make_shared<EuropeanExercise>(maturity);
+        MargrabeOption option(ext::make_shared<PercentageStrikePayoff>(Option::Call, 1.0), 1.0, 1.0, exercise);
+        option.setPricingEngine(ext::make_shared<AnalyticEuropeanMargrabeEngine>(proc1, proc2, 1.0));
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "NPV: " << option.NPV() << std::endl;
+        std::cout << "Delta1: " << option.delta1() << std::endl;
+        std::cout << "Delta2: " << option.delta2() << std::endl;
+        std::cout << "Gamma1: " << option.gamma1() << std::endl;
+        std::cout << "Gamma2: " << option.gamma2() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_26.cpp (compile)
+Intent: Verify AnalyticEuropeanMargrabeEngine handles perfect correlation and equal volatilities without returning NaN values.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_26.cpp:39:57: error: no matching function for call to ‘QuantLib::MargrabeOption::MargrabeOption(boost::shared_ptr<QuantLib::PercentageStrikePayoff>&, double, double, boost::shared_ptr<QuantLib::EuropeanExercise>&)’
+```
+Source:
+```cpp
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual360.hpp>
+#include <ql/instruments/margrabeoption.hpp>
+#include <ql/instruments/payoffs.hpp>
+#include <ql/exercise.hpp>
+#include <ql/pricingengines/exotic/analyticeuropeanmargrabeengine.hpp>
+#include <ql/processes/blackscholesprocess.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/termstructures/volatility/equityfx/blackconstantvol.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date maturity = Date(14, July, 2026);
+
+        auto spot1 = ext::make_shared<SimpleQuote>(100.0);
+        auto qRate1 = ext::make_shared<FlatForward>(Date(15, January, 2026), 0.01, Actual360());
+        auto vol1 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), NullCalendar(), 0.20, Actual360());
+        auto proc1 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot1), Handle<YieldTermStructure>(qRate1), Handle<BlackVolTermStructure>(vol1));
+
+        auto spot2 = ext::make_shared<SimpleQuote>(90.0);
+        auto qRate2 = ext::make_shared<FlatForward>(Date(15, January, 2026), 0.02, Actual360());
+        auto vol2 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), NullCalendar(), 0.20, Actual360());
+        auto proc2 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot2), Handle<YieldTermStructure>(qRate2), Handle<BlackVolTermStructure>(vol2));
+
+        auto payoff = ext::make_shared<PercentageStrikePayoff>(Option::Call, 1.0);
+        auto exercise = ext::make_shared<EuropeanExercise>(maturity);
+        MargrabeOption option(payoff, 1.0, 1.0, exercise);
+
+        auto engine = ext::make_shared<AnalyticEuropeanMargrabeEngine>(proc1, proc2, 1.0);
+        option.setPricingEngine(engine);
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "NPV: " << option.NPV() << std::endl;
+        std::cout << "Delta1: " << option.delta1() << std::endl;
+        std::cout << "Delta2: " << option.delta2() << std::endl;
+        std::cout << "Gamma1: " << option.gamma1() << std::endl;
+        std::cout << "Gamma2: " << option.gamma2() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_27.cpp (compile)
+Intent: Verify AnalyticEuropeanMargrabeEngine produces finite gammas instead of NaN when volatilities are zero and option is in the money.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_27.cpp:39:57: error: no matching function for call to ‘QuantLib::MargrabeOption::MargrabeOption(boost::shared_ptr<QuantLib::PercentageStrikePayoff>&, double, double, boost::shared_ptr<QuantLib::EuropeanExercise>&)’
+```
+Source:
+```cpp
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual360.hpp>
+#include <ql/instruments/margrabeoption.hpp>
+#include <ql/instruments/payoffs.hpp>
+#include <ql/exercise.hpp>
+#include <ql/pricingengines/exotic/analyticeuropeanmargrabeengine.hpp>
+#include <ql/processes/blackscholesprocess.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/termstructures/volatility/equityfx/blackconstantvol.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date maturity = Date(15, July, 2026);
+
+        auto spot1 = ext::make_shared<SimpleQuote>(120.0);
+        auto qRate1 = ext::make_shared<FlatForward>(Date(15, January, 2026), 0.0, Actual360());
+        auto vol1 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), NullCalendar(), 0.0, Actual360());
+        auto proc1 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot1), Handle<YieldTermStructure>(qRate1), Handle<BlackVolTermStructure>(vol1));
+
+        auto spot2 = ext::make_shared<SimpleQuote>(100.0);
+        auto qRate2 = ext::make_shared<FlatForward>(Date(15, January, 2026), 0.0, Actual360());
+        auto vol2 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), NullCalendar(), 0.0, Actual360());
+        auto proc2 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot2), Handle<YieldTermStructure>(qRate2), Handle<BlackVolTermStructure>(vol2));
+
+        auto payoff = ext::make_shared<PercentageStrikePayoff>(Option::Call, 1.0);
+        auto exercise = ext::make_shared<EuropeanExercise>(maturity);
+        MargrabeOption option(payoff, 1.0, 1.0, exercise);
+
+        auto engine = ext::make_shared<AnalyticEuropeanMargrabeEngine>(proc1, proc2, 0.5);
+        option.setPricingEngine(engine);
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "NPV: " << option.NPV() << std::endl;
+        std::cout << "Gamma1: " << option.gamma1() << std::endl;
+        std::cout << "Gamma2: " << option.gamma2() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_28.cpp (compile)
+Intent: Verify AnalyticEuropeanMargrabeEngine correctly prices out-of-the-money options with zero volatility.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_28.cpp:39:57: error: no matching function for call to ‘QuantLib::MargrabeOption::MargrabeOption(boost::shared_ptr<QuantLib::PercentageStrikePayoff>&, double, double, boost::shared_ptr<QuantLib::EuropeanExercise>&)’
+```
+Source:
+```cpp
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual360.hpp>
+#include <ql/instruments/margrabeoption.hpp>
+#include <ql/instruments/payoffs.hpp>
+#include <ql/exercise.hpp>
+#include <ql/pricingengines/exotic/analyticeuropeanmargrabeengine.hpp>
+#include <ql/processes/blackscholesprocess.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/termstructures/volatility/equityfx/blackconstantvol.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date maturity = Date(15, July, 2026);
+
+        auto spot1 = ext::make_shared<SimpleQuote>(80.0);
+        auto qRate1 = ext::make_shared<FlatForward>(Date(15, January, 2026), 0.0, Actual360());
+        auto vol1 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), NullCalendar(), 0.0, Actual360());
+        auto proc1 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot1), Handle<YieldTermStructure>(qRate1), Handle<BlackVolTermStructure>(vol1));
+
+        auto spot2 = ext::make_shared<SimpleQuote>(100.0);
+        auto qRate2 = ext::make_shared<FlatForward>(Date(15, January, 2026), 0.0, Actual360());
+        auto vol2 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), NullCalendar(), 0.0, Actual360());
+        auto proc2 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot2), Handle<YieldTermStructure>(qRate2), Handle<BlackVolTermStructure>(vol2));
+
+        auto payoff = ext::make_shared<PercentageStrikePayoff>(Option::Call, 1.0);
+        auto exercise = ext::make_shared<EuropeanExercise>(maturity);
+        MargrabeOption option(payoff, 1.0, 1.0, exercise);
+
+        auto engine = ext::make_shared<AnalyticEuropeanMargrabeEngine>(proc1, proc2, 0.0);
+        option.setPricingEngine(engine);
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "NPV: " << option.NPV() << std::endl;
+        std::cout << "Delta1: " << option.delta1() << std::endl;
+        std::cout << "Delta2: " << option.delta2() << std::endl;
+        std::cout << "Gamma1: " << option.gamma1() << std::endl;
+        std::cout << "Gamma2: " << option.gamma2() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_29.cpp (compile)
+Intent: Verify AnalyticEuropeanMargrabeEngine sets Nd1 and Nd2 to 0.5 when at the money and volatility is zero.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_29.cpp:39:57: error: no matching function for call to ‘QuantLib::MargrabeOption::MargrabeOption(boost::shared_ptr<QuantLib::PercentageStrikePayoff>&, double, double, boost::shared_ptr<QuantLib::EuropeanExercise>&)’
+```
+Source:
+```cpp
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual360.hpp>
+#include <ql/instruments/margrabeoption.hpp>
+#include <ql/instruments/payoffs.hpp>
+#include <ql/exercise.hpp>
+#include <ql/pricingengines/exotic/analyticeuropeanmargrabeengine.hpp>
+#include <ql/processes/blackscholesprocess.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/termstructures/volatility/equityfx/blackconstantvol.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date maturity = Date(15, July, 2026);
+
+        auto spot1 = ext::make_shared<SimpleQuote>(100.0);
+        auto qRate1 = ext::make_shared<FlatForward>(Date(15, January, 2026), 0.0, Actual360());
+        auto vol1 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), NullCalendar(), 0.0, Actual360());
+        auto proc1 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot1), Handle<YieldTermStructure>(qRate1), Handle<BlackVolTermStructure>(vol1));
+
+        auto spot2 = ext::make_shared<SimpleQuote>(100.0);
+        auto qRate2 = ext::make_shared<FlatForward>(Date(15, January, 2026), 0.0, Actual360());
+        auto vol2 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), NullCalendar(), 0.0, Actual360());
+        auto proc2 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot2), Handle<YieldTermStructure>(qRate2), Handle<BlackVolTermStructure>(vol2));
+
+        auto payoff = ext::make_shared<PercentageStrikePayoff>(Option::Call, 1.0);
+        auto exercise = ext::make_shared<EuropeanExercise>(maturity);
+        MargrabeOption option(payoff, 1.0, 1.0, exercise);
+
+        auto engine = ext::make_shared<AnalyticEuropeanMargrabeEngine>(proc1, proc2, 0.0);
+        option.setPricingEngine(engine);
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "NPV: " << option.NPV() << std::endl;
+        std::cout << "Delta1: " << option.delta1() << std::endl;
+        std::cout << "Delta2: " << option.delta2() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_30.cpp (compile)
+Intent: Verify AnalyticEuropeanMargrabeEngine computes non-degenerate options correctly under standard positive variance conditions.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_30.cpp:39:57: error: no matching function for call to ‘QuantLib::MargrabeOption::MargrabeOption(boost::shared_ptr<QuantLib::PercentageStrikePayoff>&, double, double, boost::shared_ptr<QuantLib::EuropeanExercise>&)’
+```
+Source:
+```cpp
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual360.hpp>
+#include <ql/instruments/margrabeoption.hpp>
+#include <ql/instruments/payoffs.hpp>
+#include <ql/exercise.hpp>
+#include <ql/pricingengines/exotic/analyticeuropeanmargrabeengine.hpp>
+#include <ql/processes/blackscholesprocess.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/termstructures/volatility/equityfx/blackconstantvol.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date maturity = Date(15, July, 2026);
+
+        auto spot1 = ext::make_shared<SimpleQuote>(100.0);
+        auto qRate1 = ext::make_shared<FlatForward>(Date(15, January, 2026), 0.03, Actual360());
+        auto vol1 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), NullCalendar(), 0.30, Actual360());
+        auto proc1 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot1), Handle<YieldTermStructure>(qRate1), Handle<BlackVolTermStructure>(vol1));
+
+        auto spot2 = ext::make_shared<SimpleQuote>(95.0);
+        auto qRate2 = ext::make_shared<FlatForward>(Date(15, January, 2026), 0.01, Actual360());
+        auto vol2 = ext::make_shared<BlackConstantVol>(Date(15, January, 2026), NullCalendar(), 0.25, Actual360());
+        auto proc2 = ext::make_shared<BlackScholesProcess>(Handle<Quote>(spot2), Handle<YieldTermStructure>(qRate2), Handle<BlackVolTermStructure>(vol2));
+
+        auto payoff = ext::make_shared<PercentageStrikePayoff>(Option::Call, 1.0);
+        auto exercise = ext::make_shared<EuropeanExercise>(maturity);
+        MargrabeOption option(payoff, 1.0, 1.0, exercise);
+
+        auto engine = ext::make_shared<AnalyticEuropeanMargrabeEngine>(proc1, proc2, 0.5);
+        option.setPricingEngine(engine);
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "NPV: " << option.NPV() << std::endl;
+        std::cout << "Delta1: " << option.delta1() << std::endl;
+        std::cout << "Delta2: " << option.delta2() << std::endl;
+        std::cout << "Gamma1: " << option.gamma1() << std::endl;
+        std::cout << "Gamma2: " << option.gamma2() << std::endl;
+        std::cout << "Theta: " << option.theta() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

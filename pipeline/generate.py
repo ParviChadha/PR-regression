@@ -28,9 +28,11 @@ generated programs can be well aimed and still never reach the change (for examp
 opening '[' are rejected identically by both versions), which looks like "no difference" but is really "not tested".
 """
 import argparse
+import difflib
 import hashlib
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -41,7 +43,8 @@ sys.path.insert(0, str(ROOT))
 from pipeline.common import VARIANTS, Target, git, pr_std, read_jsonl, tests_dir as variant_dir, write_text  # noqa: E402
 import llm  # noqa: E402
 
-CAP = {"body": 4000, "comment": 1200, "comments": 6, "issue": 2000, "issues": 3, "diff": 24000, "context": 8000}
+CAP = {"body": 4000, "comment": 1200, "comments": 6, "issue": 2000, "issues": 3, "diff": 24000, "context": 8000,
+       "declarations": 12000}
 
 SYSTEM = """You write test programs that probe a C++ library for behavioral changes made by one pull request.
 Each program is compiled and run twice, once against the library before the change and once after, and the two
@@ -163,6 +166,8 @@ def pr_section(t, rec, gh, variant="main"):
         out += [f"- {c.get('user', {}).get('login', '?')}: {clip(c.get('body', ''), CAP['comment'])}" for c in kept[:CAP["comments"]]]
     out += extra_header_lines(t, rec)
     out += ["", f"## Changed functions (from {src})"] + [f"- {f}" for f in funcs] if funcs else []
+    if variant == "main":
+        out += declarations(t, rec)
     out += ["", "## Diff of the library source (before -> after)", "```diff", source_diff(t, rec), "```"]
     ctx = t.data / "context" / f"{rec['pr']}.txt"
     if variant == "main" and ctx.is_file():
@@ -250,16 +255,53 @@ def unflatten(code):
     return "".join(out)
 
 
+class BadReply(ValueError):
+    """A reply that is not the expected JSON."""
+
+
+RETRIES = 2  # extra requests when a reply has no usable program (Flash-Lite sometimes loops until MAX_TOKENS or drops newlines)
+
+
+INCLUDE = re.compile(r'#[ \t]*include[ \t]*(<[^>\n]*>|"[^"\n]*")')
+
+
+def relayout(code):
+    """Flash-Lite sometimes drops EVERY line break (no real newline and no literal backslash-n either), so the whole
+    program is one line: `#include <a>#include <b>int main() {...}`. The preprocessor then ignores everything after the
+    first #include, and the program fails to link ("undefined reference to main"). Put each #include on a line of its
+    own; the rest may stay on one line, since C++ does not need line breaks. Code with a real newline is unchanged."""
+    s = code.strip()
+    if "\n" in s or not s.startswith("#"):
+        return code
+    out = INCLUDE.sub(lambda m: "\n" + m.group(0) + "\n", s)
+    return "\n".join(line.strip() for line in out.split("\n") if line.strip()) + "\n"
+
+
+def clean_code(raw):
+    """Model text of one program -> source, or None when unusable: no main(), or a program that arrived on one line
+    and has a `//` comment, which would swallow the rest of that line (cannot be repaired without guessing)."""
+    code = re.sub(r"^```[a-z+]*\n|\n```\s*$", "", (raw or "").strip())
+    one_line = "\n" not in code.strip()
+    code = relayout(unflatten(code)).strip() + "\n"
+    if not re.search(r"\bint\s+main\s*\(", code):
+        return None
+    if one_line and "\n" in code.strip():   # it was relaid out: check the code part for // comments
+        body = re.sub(r'"(\\.|[^"\\])*"', '""', "\n".join(l for l in code.splitlines() if not l.startswith("#")))
+        if "//" in body:
+            return None
+    return code
+
+
 def parse_tests(text):
-    """-> (programs, number of items dropped as unusable)."""
+    """-> (programs, number of items dropped as unusable). Raises BadReply when the text is not the expected JSON."""
     try:
         items = json.loads(text)["tests"]
     except (ValueError, KeyError, TypeError):
-        die(f"model did not return the expected JSON: {text[:300]!r}")
+        raise BadReply(f"model did not return the expected JSON: {text[:300]!r}") from None
     progs, dropped, seen = [], 0, set()
     for it in items:
-        code = unflatten(re.sub(r"^```[a-z+]*\n|\n```\s*$", "", (it.get("code") or "").strip())).strip() + "\n"
-        if not re.search(r"\bint\s+main\s*\(", code) or code in seen:
+        code = clean_code(it.get("code"))
+        if code is None or code in seen:
             dropped += 1
             continue
         seen.add(code)
@@ -268,13 +310,124 @@ def parse_tests(text):
     return progs, dropped
 
 
-def write_tests(tests_dir, progs, start, model, pr, round_no):
+def request_tests(prompt, system, args):
+    """One generation/refine request -> (response, programs, dropped, retries). A reply that is not the expected JSON or
+    holds no usable program is requested again with force=True (which also replaces the bad reply in the cache, so a
+    later run does not hit it), at most RETRIES more times; then the stage fails as before."""
+    force = args.force
+    for attempt in range(RETRIES + 1):
+        r = llm.call(prompt, system=system, schema=SCHEMA, model=args.model, force=force)
+        try:
+            progs, dropped = parse_tests(r["text"])
+            why = "the model returned no usable program"
+        except BadReply as e:
+            progs, dropped, why = [], 0, str(e)
+        if progs:
+            return r, progs, dropped, attempt
+        more = attempt < RETRIES
+        print(f"generate.py: {why[:200]} (finish_reason {r.get('finish_reason')}; attempt {attempt + 1} of {RETRIES + 1}"
+              f"{', asking again' if more else ''})", file=sys.stderr)
+        force = True
+    die(why)
+
+
+HEADER_EXT = (".h", ".hpp", ".hh", ".hxx", ".ipp", ".tcc")
+_HEADERS = {}
+
+
+def library_headers(t, rec):
+    """Header paths a generated program can #include (relative to the target's include_dirs, under main_source), at
+    the PR's old and new commits together. Empty when the upstream clone is unavailable."""
+    key = (t.name, rec["sha_old"], rec["sha_new"])
+    if key not in _HEADERS:
+        roots = [d.strip("/").removeprefix("./").strip(".") for d in (t.get("include_dirs") or [])]
+        src = tuple(x.rstrip("/") + "/" for x in (t.get("main_source") or []))
+        out = set()
+        try:
+            for sha in (rec["sha_old"], rec["sha_new"]):
+                for path in git(t.repo, "ls-tree", "-r", "--name-only", sha).splitlines():
+                    if not path.endswith(HEADER_EXT) or (src and not path.startswith(src)):
+                        continue
+                    for r in roots:
+                        if not r:
+                            out.add(path)
+                        elif path.startswith(r + "/"):
+                            out.add(path[len(r) + 1:])
+        except (RuntimeError, OSError):
+            out = set()
+        _HEADERS[key] = out
+    return _HEADERS[key]
+
+
+INCLUDE_LINE = re.compile(r'^([ \t]*#[ \t]*include[ \t]*)([<"])([^>"\n]+)[>"]', re.M)
+
+
+def repair_includes(code, headers):
+    """-> (code, number of includes changed). The model often invents library header paths (QuantLib:
+    ql/time/month.hpp, .../onefactmodels/hullwhite.hpp), and one missing header stops compilation before any real
+    error shows. An #include of the library (its first path component is a top-level library directory) that names no
+    existing header is pointed at the existing header with the same file name (the closest path if several), or
+    removed when there is none. Standard and other headers are not touched."""
+    if not headers:
+        return code, 0
+    tops = {h.split("/", 1)[0] for h in headers if "/" in h}
+    by_base = {}
+    for h in headers:
+        by_base.setdefault(h.rsplit("/", 1)[-1], []).append(h)
+    n = 0
+
+    def fix(m):
+        nonlocal n
+        inc = m.group(3).strip()
+        if inc in headers or "/" not in inc or inc.split("/", 1)[0] not in tops:
+            return m.group(0)
+        n += 1
+        cands = by_base.get(inc.rsplit("/", 1)[-1])
+        if cands:
+            best = max(sorted(cands), key=lambda c: difflib.SequenceMatcher(None, c, inc).ratio())
+            return f"{m.group(1)}<{best}> /* was <{inc}>: no such header */"
+        return f"/* removed #include <{inc}>: no such header in the library */"
+    return INCLUDE_LINE.sub(fix, code), n
+
+
+def declarations(t, rec):
+    """Prompt section with the new version of the headers that declare the changed code (target.toml
+    `prompt_declarations = true`), comments removed: the constructors and signatures a program needs to reach the
+    change (DiffTestGen's access information). For a changed .cpp, its header with the same name."""
+    if not t.get("prompt_declarations"):
+        return []
+    files = []
+    for f in rec.get("main_files", []):
+        stem = f.rsplit(".", 1)[0]
+        for h in ([f] if f.endswith(HEADER_EXT) else [stem + e for e in HEADER_EXT]):
+            if h not in files and exists_at(t.repo, rec["sha_new"], h):
+                files.append(h)
+                break
+    if not files:
+        return []
+    per = max(CAP["declarations"] // len(files), 2000)
+    out = ["", "## Declarations in the changed headers (after the change, comments removed)"]
+    for h in files:
+        text = git(t.repo, "show", f"{rec['sha_new']}:{h}")
+        text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+        text = "\n".join(l.rstrip() for l in re.sub(r"//[^\n]*", "", text).splitlines() if l.strip())
+        out += [f"### {h}", "```cpp", clip(text, per), "```"]
+    return out
+
+
+def exists_at(repo, sha, path):
+    return subprocess.run(["git", "-C", str(repo), "cat-file", "-e", f"{sha}:{path}"], capture_output=True).returncode == 0
+
+
+def write_tests(tests_dir, progs, start, model, pr, round_no, headers=None):
     entries = []
     for i, p in enumerate(progs, start):
         fname = f"gen_{i:02d}.cpp"
         header = f"// generated by {model} for PR #{pr} (round {round_no}): {p['name']}\n// intent: {p['intent']}\n"
-        write_text(tests_dir / fname, header + p["code"])
-        entries.append({"file": fname, "name": p["name"], "intent": p["intent"], "round": round_no})
+        code, fixed = repair_includes(p["code"], headers)
+        write_text(tests_dir / fname, header + code)
+        entries.append({"file": fname, "name": p["name"], "intent": p["intent"], "round": round_no,
+                        **({"includes_fixed": fixed} if fixed else {})})
     return entries
 
 
@@ -304,14 +457,12 @@ def generate(t, pr, args, tests_dir=None):
     if args.dry_run:
         print(f"dry run: prompt written to {tests_dir / 'generate.prompt.txt'}")
         return None
-    r = llm.call(prompt, system=system, schema=SCHEMA, model=args.model, force=args.force)
-    progs, dropped = parse_tests(r["text"])
-    if not progs:
-        die("the model returned no usable program")
-    entries = write_tests(tests_dir, progs, 1, r["model"], pr, 0)
+    r, progs, dropped, retries = request_tests(prompt, system, args)
+    entries = write_tests(tests_dir, progs, 1, r["model"], pr, 0, library_headers(t, rec))
     remove_stale(tests_dir, {e["file"] for e in entries})
     manifest = {"target": t.name, "pr": pr, "model": r["model"], "prompt_sha256": hashlib.sha256(
         (system + prompt).encode()).hexdigest(), "n_requested": args.n, "std": pr_std(t, pr), "dropped": dropped,
+        **({"retries": retries} if retries else {}),
         **({"variant": variant} if variant != "main" else {}),
         "usage": r.get("usage"), "tests": entries}
     save_manifest(tests_dir, manifest)
@@ -324,10 +475,12 @@ def make_refine(t, rec, gh, args, tests_dir, manifest):
     """The `refine` callable for coverage_loop.loop: one request for --refine-n programs aimed at uncovered lines."""
     def refine(context, remaining, tests_dir_):
         system, prompt = build_refine_prompt(t, rec, gh, manifest["tests"], context, args.refine_n)
-        r = llm.call(prompt, system=system, schema=SCHEMA, model=args.model, force=args.force)
-        progs, dropped = parse_tests(r["text"])
+        r, progs, dropped, retries = request_tests(prompt, system, args)
+        if retries:
+            manifest["retries"] = manifest.get("retries", 0) + retries
         rounds = 1 + max((e["round"] for e in manifest["tests"]), default=0)
-        entries = write_tests(Path(tests_dir_), progs, 1 + len(manifest["tests"]), r["model"], rec["pr"], rounds)
+        entries = write_tests(Path(tests_dir_), progs, 1 + len(manifest["tests"]), r["model"], rec["pr"], rounds,
+                              library_headers(t, rec))
         manifest["tests"] += entries
         save_manifest(Path(tests_dir_), manifest)
         print(f"refine round {rounds}: wrote {len(entries)} programs ({'cache' if r['cached'] else 'API'}; {dropped} dropped)")

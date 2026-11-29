@@ -129,9 +129,9 @@ def parse_fixes(text, wanted):
     out = {}
     for it in items:
         f = (it.get("file") or "").strip()
-        code = strip_header(generate.unflatten(re.sub(r"^```[a-z+]*\n|\n```\s*$", "", (it.get("code") or "").strip())).strip() + "\n")
-        if f in wanted and f not in out and re.search(r"\bint\s+main\s*\(", code):
-            out[f] = code
+        code = generate.clean_code(it.get("code"))
+        if code is not None and f in wanted and f not in out:
+            out[f] = strip_header(code)
     return out
 
 
@@ -182,7 +182,8 @@ def fix_round(t, rec, gh, env, tests_dir, manifest, results, args, round_no):
     start = 1 + max(int(re.search(r"\d+", e["file"]).group()) for e in manifest["tests"])
     progs = [{"name": f"{it['name']}_fixed", "intent": it["intent"], "code": fixed[it["file"]]}
              for it in items if it["file"] in fixed]
-    entries = generate.write_tests(Path(tests_dir), progs, start, r["model"], rec["pr"], round_no)
+    entries = generate.write_tests(Path(tests_dir), progs, start, r["model"], rec["pr"], round_no,
+                                   generate.library_headers(t, rec))
     new_items = [it for it in items if it["file"] in fixed]
     for e, it in zip(entries, new_items):
         e["fixes"], e["kind"] = it["file"], it["kind"]

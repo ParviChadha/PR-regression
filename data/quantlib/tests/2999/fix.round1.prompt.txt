@@ -1,0 +1,1014 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include only the specific QuantLib headers you use, not <ql/quantlib.hpp> (the umbrella header takes about 12 s to compile per program, a specific header under 1 s). Use namespace QuantLib. The library is linked for you.
+- Use exactly the header paths below; do not guess paths. Every class needs its own header (Settings, SimpleQuote and the term-structure classes are not pulled in by other headers). Header for each class:
+    ql/qldefines.hpp (Real, Rate, Size, Integer), ql/settings.hpp (Settings), ql/handle.hpp (Handle, RelinkableHandle), ql/quote.hpp (Quote), ql/quotes/simplequote.hpp (SimpleQuote), ql/interestrate.hpp (InterestRate), ql/compounding.hpp (Compounding), ql/money.hpp (Money), ql/exercise.hpp (EuropeanExercise, AmericanExercise, BermudanExercise), ql/math/array.hpp (Array), ql/math/matrix.hpp (Matrix)
+    time: ql/time/date.hpp (Date, Month), ql/time/period.hpp (Period), ql/time/weekday.hpp (Weekday), ql/time/frequency.hpp (Frequency), ql/time/businessdayconvention.hpp, ql/time/dategenerationrule.hpp, ql/time/schedule.hpp (Schedule, MakeSchedule), ql/time/calendars/<name>.hpp (target.hpp: TARGET, unitedstates.hpp, unitedkingdom.hpp, nullcalendar.hpp, ...), ql/time/daycounters/actual360.hpp, actual365fixed.hpp, actualactual.hpp, thirty360.hpp
+    currencies: ql/currencies/europe.hpp (EURCurrency, GBPCurrency, ...), ql/currencies/america.hpp (USDCurrency, ...)
+    yield curves: ql/termstructures/yieldtermstructure.hpp (YieldTermStructure), ql/termstructures/yield/flatforward.hpp (FlatForward), ql/termstructures/yield/zerocurve.hpp (ZeroCurve, InterpolatedZeroCurve), ql/termstructures/yield/discountcurve.hpp (DiscountCurve, InterpolatedDiscountCurve), ql/termstructures/yield/piecewiseyieldcurve.hpp (PiecewiseYieldCurve) with ql/termstructures/yield/bootstraptraits.hpp (Discount, ZeroYield, ForwardRate), ql/termstructures/yield/ratehelpers.hpp (DepositRateHelper, FraRateHelper, SwapRateHelper), ql/termstructures/yield/oisratehelper.hpp (OISRateHelper), ql/termstructures/yield/bondhelpers.hpp, ql/termstructures/yield/fittedbonddiscountcurve.hpp, ql/termstructures/yield/nonlinearfittingmethods.hpp (NelsonSiegelFitting, SvenssonFitting)
+    volatility: ql/termstructures/volatility/equityfx/blackconstantvol.hpp (BlackConstantVol), ql/termstructures/volatility/equityfx/blackvariancesurface.hpp, ql/termstructures/volatility/optionlet/constantoptionletvol.hpp (ConstantOptionletVolatility), ql/termstructures/volatility/capfloor/constantcapfloortermvol.hpp, ql/termstructures/volatility/swaption/swaptionconstantvol.hpp (ConstantSwaptionVolatility)
+    inflation: ql/indexes/inflationindex.hpp (ZeroInflationIndex, YoYInflationIndex), ql/indexes/inflation/euhicp.hpp (EUHICP), ql/indexes/inflation/ukrpi.hpp (UKRPI), ql/indexes/inflation/uscpi.hpp (USCPI), ql/termstructures/inflationtermstructure.hpp, ql/termstructures/inflation/interpolatedzeroinflationcurve.hpp, ql/termstructures/inflation/inflationhelpers.hpp, ql/instruments/inflationcapfloor.hpp (YoYInflationCapFloor), ql/instruments/cpiswap.hpp, ql/instruments/zerocouponinflationswap.hpp
+    indexes: ql/indexes/ibor/euribor.hpp (Euribor, Euribor3M, Euribor6M), ql/indexes/ibor/sofr.hpp (the class is Sofr, not SOFR), ql/indexes/ibor/estr.hpp (Estr), ql/indexes/ibor/eonia.hpp (Eonia), ql/indexes/ibor/fedfunds.hpp (FedFunds)
+    cash flows: ql/cashflows/cashflows.hpp (CashFlows), ql/cashflows/fixedratecoupon.hpp (FixedRateCoupon, FixedRateLeg), ql/cashflows/iborcoupon.hpp (IborCoupon, IborLeg), ql/cashflows/overnightindexedcoupon.hpp (OvernightIndexedCoupon, OvernightLeg), ql/cashflows/overnightindexedcouponpricer.hpp
+    instruments: ql/instruments/payoffs.hpp (PlainVanillaPayoff, PercentageStrikePayoff, ...), ql/instruments/vanillaoption.hpp, ql/instruments/europeanoption.hpp, ql/instruments/cliquetoption.hpp, ql/instruments/vanillaswap.hpp, ql/instruments/makevanillaswap.hpp, ql/instruments/overnightindexedswap.hpp, ql/instruments/makeois.hpp, ql/instruments/capfloor.hpp (CapFloor, Cap, Floor), ql/instruments/swaption.hpp, ql/instruments/bonds/fixedratebond.hpp, ql/instruments/bonds/zerocouponbond.hpp, ql/instruments/bonds/floatingratebond.hpp
+    processes and models: ql/processes/blackscholesprocess.hpp (GeneralizedBlackScholesProcess, BlackScholesMertonProcess, BlackScholesProcess), ql/processes/hestonprocess.hpp, ql/models/equity/hestonmodel.hpp
+    engines: ql/pricingengines/vanilla/analyticeuropeanengine.hpp, analytichestonengine.hpp, binomialengine.hpp, fdblackscholesvanillaengine.hpp (all under ql/pricingengines/vanilla/), ql/pricingengines/swap/discountingswapengine.hpp, ql/pricingengines/bond/discountingbondengine.hpp, ql/pricingengines/capfloor/blackcapfloorengine.hpp, ql/pricingengines/capfloor/bacheliercapfloorengine.hpp, ql/pricingengines/swaption/blackswaptionengine.hpp, ql/pricingengines/cliquet/analyticcliquetengine.hpp, ql/pricingengines/blackformula.hpp (blackFormula), ql/pricingengines/blackcalculator.hpp, ql/pricingengines/bacheliercalculator.hpp
+    For a class not listed, use the header path shown in the diff or in the upstream tests above.
+- Smart pointers: QuantLib here uses Boost pointers. Use ext::shared_ptr and ext::make_shared for every QuantLib object, never std::shared_ptr or std::make_shared.
+- Do not use helpers from QuantLib's test suite (flatRate, flatVol, the fixtures, "utilities.hpp"): they are not in the library. Build curves and volatilities directly, e.g. ext::make_shared<FlatForward>(today, 0.03, Actual365Fixed()) and ext::make_shared<BlackConstantVol>(today, TARGET(), 0.20, Actual365Fixed()).
+- Always set the evaluation date first, e.g. Settings::instance().evaluationDate() = Date(15, January, 2026); never depend on today's date, which makes output change from day to day.
+- Print numbers with fixed precision (std::fixed << std::setprecision(10)) and dates with operator<<. std::setprecision needs #include <iomanip>; include every standard header you use (<iostream>, <iomanip>, <vector>, <string>, ...), since QuantLib headers do not pull them in reliably.
+- Format: real line breaks in the code, each #include on its own line. Write comments as /* ... */, never //.
+- Prefer analytic and lattice/finite-difference pricing engines. Do not use Monte Carlo engines (slow, and their output depends on seeds and thread counts).
+- Wrap calls that may fail in try/catch (std::exception& e) and print e.what() instead of crashing.
+
+[user]
+# Pull request #2999: Allow non-zero spreads in `Gaussian1dCapFloorEngine`
+
+## Description
+## Summary
+
+`CapFloor::setupArguments()` pre-adjusts `capRates`/`floorRates` to `(strike-spread)/gearing` before any pricing engine sees them — the analytic, Black and Bachelier cap/floor engines all rely on this pre-adjustment and place no restriction on the spread. `Gaussian1dCapFloorEngine` alone rejected every non-zero spread outright:
+
+```cpp
+for (Real spread : arguments_.spreads)
+    QL_REQUIRE(spread == 0.0, "Non zero spreads (" << spread << ") are not allowed.");
+```
+
+even though its own calculation (`max(forward - capRate, 0) * gearing * nominal * accrual`, in both the deterministic and stochastic branches) uses the exact same pre-adjusted-strike pattern as the other engines and is already algebraically correct for any spread: substituting the pre-adjusted strike gives `max(gearing*forward + spread - K, 0) * nominal * accrual`, the correct capped-coupon payoff. The check was simply unnecessary and blocked valid inputs that every sibling engine already supports.
+
+## Fix
+
+Removed the restriction; left a comment explaining why it's safe to remove (the pre-adjustment already generalizes the payoff).
+
+## Test
+
+Added `testCapFloorNonZeroSpreadConsistency` to `test-suite/gsr.cpp`: prices a capped floating leg with a non-zero spread via `Gaussian1dCapFloorEngine` and checks it agrees with the mathematically equivalent zero-spread cap at a shifted strike. Confirmed it fails with the old check (throws `Non zero spreads (0.001) are not allowed.`) and passes with the fix. Full `GsrTests` and `MarkovFunctionalTests` suites (the latter being the only other test consumer of this engine) pass with no regressions.
+
+🤖 Co-worked with [Claude Code](https://claude.com/claude-code)
+
+## Commit message
+
+
+## Discussion before merge
+- coveralls: [![Coverage Status](https://coveralls.io/builds/83002286/badge)](https://coveralls.io/builds/83002286)
+
+coverage: 80.01% (+0.3%) from 79.664% — **leafyoung:fix-gaussian1dcapfloorengine-nonzero-spread** into **lballabio:master**
+- Copilot: The fourth `Gsr` argument is mean reversion; with `50.0`, all forwards on this integration grid stay below the adjusted strike, so both cap NPVs are zero. The equality therefore passes even if the spread adjustment is ignored. Use a smaller mean reversion and require a positive reference NPV before comparing the prices.
+- leafyoung: Good catch, fixed in 020c8fdbd — lowered mean reversion to 0.01 and the strike to 0.01 (in-the-money against the 2% flat forward), and added a BOOST_REQUIRE that the reference NPV is non-trivially positive before comparing. Reference NPV is now ~0.061 rather than 0.
+
+_🤖 Addressed by [Claude Code](https://claude.com/claude-code)_
+- lballabio: The comment without the QL_REQUIRE is kind of puzzling :)
+I'd just remove it.
+- leafyoung: Yes, removed.
+
+## Changed functions (from changes.py)
+- QuantLib::Gaussian1dCapFloorEngine::calculate() (public)
+
+## Declarations in the changed headers (after the change, comments removed)
+### ql/pricingengines/capfloor/gaussian1dcapfloorengine.hpp
+```cpp
+#ifndef quantlib_pricers_gaussian1d_capfloor_hpp
+#define quantlib_pricers_gaussian1d_capfloor_hpp
+#include <ql/instruments/capfloor.hpp>
+#include <ql/models/shortrate/onefactormodels/gaussian1dmodel.hpp>
+#include <ql/pricingengines/genericmodelengine.hpp>
+#include <utility>
+namespace QuantLib {
+    class Gaussian1dCapFloorEngine
+        : public GenericModelEngine<Gaussian1dModel, CapFloor::arguments,
+                                    CapFloor::results> {
+      public:
+        Gaussian1dCapFloorEngine(
+            const ext::shared_ptr<Gaussian1dModel>& model,
+            const int integrationPoints = 64,
+            const Real stddevs = 7.0,
+            const bool extrapolatePayoff = true,
+            const bool flatPayoffExtrapolation = false,
+            Handle<YieldTermStructure> discountCurve = Handle<YieldTermStructure>())
+        : GenericModelEngine<Gaussian1dModel, CapFloor::arguments, CapFloor::results>(model),
+          integrationPoints_(integrationPoints), stddevs_(stddevs),
+          extrapolatePayoff_(extrapolatePayoff), flatPayoffExtrapolation_(flatPayoffExtrapolation),
+          discountCurve_(std::move(discountCurve)) {}
+        void calculate() const override;
+      private:
+        const int integrationPoints_;
+        const Real stddevs_;
+        const bool extrapolatePayoff_, flatPayoffExtrapolation_;
+        const Handle<YieldTermStructure> discountCurve_;
+    };
+}
+#endif
+```
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/ql/pricingengines/capfloor/gaussian1dcapfloorengine.cpp b/ql/pricingengines/capfloor/gaussian1dcapfloorengine.cpp
+index aee9697a1..cadf4beb9 100644
+--- a/ql/pricingengines/capfloor/gaussian1dcapfloorengine.cpp
++++ b/ql/pricingengines/capfloor/gaussian1dcapfloorengine.cpp
+@@ -25,9 +25,6 @@ namespace QuantLib {
+ 
+     void Gaussian1dCapFloorEngine::calculate() const {
+ 
+-        for (Real spread : arguments_.spreads)
+-            QL_REQUIRE(spread == 0.0, "Non zero spreads (" << spread << ") are not allowed.");
+-
+         Size optionlets = arguments_.startDates.size();
+         std::vector<Real> values(optionlets, 0.0);
+         std::vector<Real> forwards(optionlets, 0.0);
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit c06a9ff80 that use the changed code.
+// Names searched (test lines using each): calculate (6)
+
+// ---- test-suite/basketoption.cpp:3087-3100  (uses: calculate)
+    const Real basketNpv = basketOption.NPV();
+    BOOST_REQUIRE(basketNpv > 1.0);
+
+    // Now drive the same engine instance directly, bypassing BasketOption's
+    // constructor-level BasketPayoff requirement, with a plain (non-basket)
+    // payoff -- exactly the misuse the sibling N-dim engine's own guard
+    // exists to catch.
+    auto* arguments = dynamic_cast<Option::arguments*>(engine->getArguments());
+    BOOST_REQUIRE(arguments != nullptr);
+    arguments->payoff = ext::make_shared<PlainVanillaPayoff>(Option::Call, 100.0);
+    arguments->exercise = exercise;
+
+    BOOST_CHECK_THROW(engine->calculate(), Error);
+}
+
+// ---- test-suite/garch.cpp:169-183  (uses: calculate)
+BOOST_AUTO_TEST_CASE(testCalculation) {
+    BOOST_TEST_MESSAGE("Testing GARCH model calculation...");
+
+    Date d(7, July, 1962);
+    TimeSeries<Volatility> ts;
+    Garch11 garch(0.2, 0.3, 0.4);
+
+    Volatility r = 0.1;
+    for (std::size_t i = 0; i < 10; ++i, d += 1) {
+        ts[d] = r;
+    }
+
+    TimeSeries<Volatility> tsout = garch.calculate(ts);
+    std::for_each(tsout.cbegin(), tsout.cend(), check_ts);
+}
+
+// ---- test-suite/hestonmodel.cpp:3027-3044  (uses: calculate)
+BOOST_AUTO_TEST_CASE(testHestonEngineIntegration) {
+    BOOST_TEST_MESSAGE("Testing Heston engine integration signature...");
+
+    auto square = [](Real x) -> Real { return x * x; };
+
+    const AnalyticHestonEngine::Integration integration =
+        AnalyticHestonEngine::Integration::gaussLobatto(1e-12, 1e-12);
+
+    const Real c1 = integration.calculate(1.0, square, Real(1.0));
+
+    HestonIntegrationMaxBoundTestFct testFct(1.0);
+    const Real c2 = integration.calculate(1.0, square, testFct);
+
+    if (testFct.getCallCounter() == 0 ||
+            std::fabs(c1 - 1/3.) > 1e-10 || std::fabs(c2 - 1/3.) > 1e-10) {
+        BOOST_ERROR("failed to test Heston engine integration signature");
+    }
+}
+
+// ---- test-suite/volatilitymodels.cpp:35-50  (uses: calculate)
+BOOST_AUTO_TEST_CASE(testConstruction) {
+
+    BOOST_TEST_MESSAGE("Testing volatility model construction...");
+
+    TimeSeries<Real> ts;
+    ts[Date(25, March, 2005)] = 1.2;
+    ts[Date(29, March, 2005)] = 2.3;
+    ts[Date(15, March, 2005)] = 0.3;
+
+    SimpleLocalEstimator sle(1/360.0);
+    TimeSeries<Volatility> locale = sle.calculate(ts);
+
+    ConstantEstimator ce(1);
+    TimeSeries<Volatility> sv = ce.calculate(locale);
+    sv.begin();
+}
+
+# Programs to repair
+
+## gen_01.cpp (compile)
+Intent: Verify that Gaussian1dCapFloorEngine successfully prices a Cap with a non-zero spread without throwing an exception.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_01.cpp:28:39: error: ‘Euribor6M’ was not declared in this scope
+gen_01.cpp:28:49: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Handle<QuantLib::YieldTermStructure>&)’
+from errors.hpp:29,
+gen_01.cpp:28:49: error: template argument 1 is invalid
+gen_01.cpp:28:49: error: template argument 1 is invalid
+gen_01.cpp:28:49: error: template argument 1 is invalid
+```
+Source:
+```cpp
+#include <iostream>
+#include <iomanip>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/calendars/target.hpp>
+#include <ql/time/daycounters/actual360.hpp>
+#include <ql/time/schedule.hpp>
+/* removed #include <ql/indexes/ibor/euribor6m.hpp>: no such header in the library */
+#include <ql/instruments/capfloor.hpp>
+#include <ql/models/shortrate/onefactormodels/gsr.hpp>
+#include <ql/pricingengines/capfloor/gaussian1dcapfloorengine.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/handle.hpp>
+#include <ql/qldefines.hpp>
+using namespace QuantLib;
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date today = Settings::instance().evaluationDate();
+        DayCounter dc = Actual360();
+        Handle<YieldTermStructure> termStructure(ext::make_shared<FlatForward>(today, 0.02, dc));
+        auto model = ext::make_shared<Gsr>(termStructure, std::vector<Date>(), std::vector<Real>(), 0.01, 0.0);
+        auto index = ext::make_shared<Euribor6M>(termStructure);
+        Schedule schedule(today, today + Period(1, Years), Period(6, Months), TARGET(), ModifiedFollowing, ModifiedFollowing, DateGeneration::Backward, false);
+        std::vector<Real> spreads = { 0.005 };
+        CapFloor cap(CapFloor::Cap, schedule, index, 0.03, dc, spreads);
+        cap.setPricingEngine(ext::make_shared<Gaussian1dCapFloorEngine>(model));
+        std::cout << std::fixed << std::setprecision(10) << cap.NPV() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_02.cpp (compile)
+Intent: Verify that Gaussian1dCapFloorEngine successfully prices a Floor with a non-zero spread.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_02.cpp:28:39: error: ‘Euribor3M’ was not declared in this scope
+gen_02.cpp:28:49: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Handle<QuantLib::YieldTermStructure>&)’
+from errors.hpp:29,
+gen_02.cpp:28:49: error: template argument 1 is invalid
+gen_02.cpp:28:49: error: template argument 1 is invalid
+gen_02.cpp:28:49: error: template argument 1 is invalid
+```
+Source:
+```cpp
+#include <iostream>
+#include <iomanip>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/calendars/target.hpp>
+#include <ql/time/daycounters/actual360.hpp>
+#include <ql/time/schedule.hpp>
+/* removed #include <ql/indexes/ibor/euribor3m.hpp>: no such header in the library */
+#include <ql/instruments/capfloor.hpp>
+#include <ql/models/shortrate/onefactormodels/gsr.hpp>
+#include <ql/pricingengines/capfloor/gaussian1dcapfloorengine.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/handle.hpp>
+#include <ql/qldefines.hpp>
+using namespace QuantLib;
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date today = Settings::instance().evaluationDate();
+        DayCounter dc = Actual360();
+        Handle<YieldTermStructure> termStructure(ext::make_shared<FlatForward>(today, 0.02, dc));
+        auto model = ext::make_shared<Gsr>(termStructure);
+        auto index = ext::make_shared<Euribor3M>(termStructure);
+        Schedule schedule(today, today + Period(1, Years), Period(3, Months), TARGET(), ModifiedFollowing, ModifiedFollowing, DateGeneration::Backward, false);
+        std::vector<Real> spreads = { -0.0025 };
+        CapFloor floor(CapFloor::Floor, schedule, index, 0.015, dc, spreads);
+        floor.setPricingEngine(ext::make_shared<Gaussian1dCapFloorEngine>(model));
+        std::cout << std::fixed << std::setprecision(10) << floor.NPV() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_03.cpp (compile)
+Intent: Verify Gaussian1dCapFloorEngine handles multiple distinct non-zero spreads across caplets correctly.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_03.cpp:28:39: error: ‘Euribor6M’ was not declared in this scope
+gen_03.cpp:28:49: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Handle<QuantLib::YieldTermStructure>&)’
+from errors.hpp:29,
+gen_03.cpp:28:49: error: template argument 1 is invalid
+gen_03.cpp:28:49: error: template argument 1 is invalid
+gen_03.cpp:28:49: error: template argument 1 is invalid
+```
+Source:
+```cpp
+#include <iostream>
+#include <iomanip>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/calendars/target.hpp>
+#include <ql/time/daycounters/actual360.hpp>
+#include <ql/time/schedule.hpp>
+/* removed #include <ql/indexes/ibor/euribor6m.hpp>: no such header in the library */
+#include <ql/instruments/capfloor.hpp>
+#include <ql/models/shortrate/onefactormodels/gsr.hpp>
+#include <ql/pricingengines/capfloor/gaussian1dcapfloorengine.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/handle.hpp>
+#include <ql/qldefines.hpp>
+using namespace QuantLib;
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date today = Settings::instance().evaluationDate();
+        DayCounter dc = Actual360();
+        Handle<YieldTermStructure> termStructure(ext::make_shared<FlatForward>(today, 0.025, dc));
+        auto model = ext::make_shared<Gsr>(termStructure);
+        auto index = ext::make_shared<Euribor6M>(termStructure);
+        Schedule schedule(today, today + Period(2, Years), Period(6, Months), TARGET(), ModifiedFollowing, ModifiedFollowing, DateGeneration::Backward, false);
+        std::vector<Real> spreads = { 0.001, 0.002, 0.003, 0.004 };
+        CapFloor cap(CapFloor::Cap, schedule, index, std::vector<Rate>(4, 0.03), dc, spreads);
+        cap.setPricingEngine(ext::make_shared<Gaussian1dCapFloorEngine>(model));
+        std::cout << std::fixed << std::setprecision(10) << cap.NPV() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_04.cpp (compile)
+Intent: Verify that zero spread cap pricing continues to function identically.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_04.cpp:28:39: error: ‘Euribor6M’ was not declared in this scope
+gen_04.cpp:28:49: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Handle<QuantLib::YieldTermStructure>&)’
+from errors.hpp:29,
+gen_04.cpp:28:49: error: template argument 1 is invalid
+gen_04.cpp:28:49: error: template argument 1 is invalid
+gen_04.cpp:28:49: error: template argument 1 is invalid
+```
+Source:
+```cpp
+#include <iostream>
+#include <iomanip>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/calendars/target.hpp>
+#include <ql/time/daycounters/actual360.hpp>
+#include <ql/time/schedule.hpp>
+/* removed #include <ql/indexes/ibor/euribor6m.hpp>: no such header in the library */
+#include <ql/instruments/capfloor.hpp>
+#include <ql/models/shortrate/onefactormodels/gsr.hpp>
+#include <ql/pricingengines/capfloor/gaussian1dcapfloorengine.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/handle.hpp>
+#include <ql/qldefines.hpp>
+using namespace QuantLib;
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date today = Settings::instance().evaluationDate();
+        DayCounter dc = Actual360();
+        Handle<YieldTermStructure> termStructure(ext::make_shared<FlatForward>(today, 0.02, dc));
+        auto model = ext::make_shared<Gsr>(termStructure);
+        auto index = ext::make_shared<Euribor6M>(termStructure);
+        Schedule schedule(today, today + Period(1, Years), Period(6, Months), TARGET(), ModifiedFollowing, ModifiedFollowing, DateGeneration::Backward, false);
+        std::vector<Real> spreads = { 0.0 };
+        CapFloor cap(CapFloor::Cap, schedule, index, 0.03, dc, spreads);
+        cap.setPricingEngine(ext::make_shared<Gaussian1dCapFloorEngine>(model));
+        std::cout << std::fixed << std::setprecision(10) << cap.NPV() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_05.cpp (compile)
+Intent: Verify Gaussian1dCapFloorEngine handles negative spreads on caps properly.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_05.cpp:28:39: error: ‘Euribor6M’ was not declared in this scope
+gen_05.cpp:28:49: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Handle<QuantLib::YieldTermStructure>&)’
+from errors.hpp:29,
+gen_05.cpp:28:49: error: template argument 1 is invalid
+gen_05.cpp:28:49: error: template argument 1 is invalid
+gen_05.cpp:28:49: error: template argument 1 is invalid
+```
+Source:
+```cpp
+#include <iostream>
+#include <iomanip>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/calendars/target.hpp>
+#include <ql/time/daycounters/actual360.hpp>
+#include <ql/time/schedule.hpp>
+/* removed #include <ql/indexes/ibor/euribor6m.hpp>: no such header in the library */
+#include <ql/instruments/capfloor.hpp>
+#include <ql/models/shortrate/onefactormodels/gsr.hpp>
+#include <ql/pricingengines/capfloor/gaussian1dcapfloorengine.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/handle.hpp>
+#include <ql/qldefines.hpp>
+using namespace QuantLib;
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date today = Settings::instance().evaluationDate();
+        DayCounter dc = Actual360();
+        Handle<YieldTermStructure> termStructure(ext::make_shared<FlatForward>(today, 0.02, dc));
+        auto model = ext::make_shared<Gsr>(termStructure);
+        auto index = ext::make_shared<Euribor6M>(termStructure);
+        Schedule schedule(today, today + Period(1, Years), Period(6, Months), TARGET(), ModifiedFollowing, ModifiedFollowing, DateGeneration::Backward, false);
+        std::vector<Real> spreads = { -0.0015 };
+        CapFloor cap(CapFloor::Cap, schedule, index, 0.03, dc, spreads);
+        cap.setPricingEngine(ext::make_shared<Gaussian1dCapFloorEngine>(model));
+        std::cout << std::fixed << std::setprecision(10) << cap.NPV() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_06.cpp (compile)
+Intent: Verify Gaussian1dCapFloorEngine prices a floor with a positive spread.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_06.cpp:28:39: error: ‘Euribor6M’ was not declared in this scope
+gen_06.cpp:28:49: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Handle<QuantLib::YieldTermStructure>&)’
+from errors.hpp:29,
+gen_06.cpp:28:49: error: template argument 1 is invalid
+gen_06.cpp:28:49: error: template argument 1 is invalid
+gen_06.cpp:28:49: error: template argument 1 is invalid
+```
+Source:
+```cpp
+#include <iostream>
+#include <iomanip>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/calendars/target.hpp>
+#include <ql/time/daycounters/actual360.hpp>
+#include <ql/time/schedule.hpp>
+/* removed #include <ql/indexes/ibor/euribor6m.hpp>: no such header in the library */
+#include <ql/instruments/capfloor.hpp>
+#include <ql/models/shortrate/onefactormodels/gsr.hpp>
+#include <ql/pricingengines/capfloor/gaussian1dcapfloorengine.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/handle.hpp>
+#include <ql/qldefines.hpp>
+using namespace QuantLib;
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date today = Settings::instance().evaluationDate();
+        DayCounter dc = Actual360();
+        Handle<YieldTermStructure> termStructure(ext::make_shared<FlatForward>(today, 0.02, dc));
+        auto model = ext::make_shared<Gsr>(termStructure);
+        auto index = ext::make_shared<Euribor6M>(termStructure);
+        Schedule schedule(today, today + Period(1, Years), Period(6, Months), TARGET(), ModifiedFollowing, ModifiedFollowing, DateGeneration::Backward, false);
+        std::vector<Real> spreads = { 0.0025 };
+        CapFloor floor(CapFloor::Floor, schedule, index, 0.015, dc, spreads);
+        floor.setPricingEngine(ext::make_shared<Gaussian1dCapFloorEngine>(model));
+        std::cout << std::fixed << std::setprecision(10) << floor.NPV() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_07.cpp (compile)
+Intent: Verify engine behavior with unusually large non-zero spreads.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_07.cpp:28:39: error: ‘Euribor6M’ was not declared in this scope
+gen_07.cpp:28:49: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Handle<QuantLib::YieldTermStructure>&)’
+from errors.hpp:29,
+gen_07.cpp:28:49: error: template argument 1 is invalid
+gen_07.cpp:28:49: error: template argument 1 is invalid
+gen_07.cpp:28:49: error: template argument 1 is invalid
+```
+Source:
+```cpp
+#include <iostream>
+#include <iomanip>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/calendars/target.hpp>
+#include <ql/time/daycounters/actual360.hpp>
+#include <ql/time/schedule.hpp>
+/* removed #include <ql/indexes/ibor/euribor6m.hpp>: no such header in the library */
+#include <ql/instruments/capfloor.hpp>
+#include <ql/models/shortrate/onefactormodels/gsr.hpp>
+#include <ql/pricingengines/capfloor/gaussian1dcapfloorengine.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/handle.hpp>
+#include <ql/qldefines.hpp>
+using namespace QuantLib;
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date today = Settings::instance().evaluationDate();
+        DayCounter dc = Actual360();
+        Handle<YieldTermStructure> termStructure(ext::make_shared<FlatForward>(today, 0.02, dc));
+        auto model = ext::make_shared<Gsr>(termStructure);
+        auto index = ext::make_shared<Euribor6M>(termStructure);
+        Schedule schedule(today, today + Period(1, Years), Period(6, Months), TARGET(), ModifiedFollowing, ModifiedFollowing, DateGeneration::Backward, false);
+        std::vector<Real> spreads = { 0.05 };
+        CapFloor cap(CapFloor::Cap, schedule, index, 0.03, dc, spreads);
+        cap.setPricingEngine(ext::make_shared<Gaussian1dCapFloorEngine>(model));
+        std::cout << std::fixed << std::setprecision(10) << cap.NPV() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_08.cpp (compile)
+Intent: Verify pricing of a collar (combination of cap and floor) with non-zero spreads using Gaussian1dCapFloorEngine.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_08.cpp:28:39: error: ‘Euribor6M’ was not declared in this scope
+gen_08.cpp:28:49: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Handle<QuantLib::YieldTermStructure>&)’
+from errors.hpp:29,
+gen_08.cpp:28:49: error: template argument 1 is invalid
+gen_08.cpp:28:49: error: template argument 1 is invalid
+gen_08.cpp:28:49: error: template argument 1 is invalid
+```
+Source:
+```cpp
+#include <iostream>
+#include <iomanip>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/calendars/target.hpp>
+#include <ql/time/daycounters/actual360.hpp>
+#include <ql/time/schedule.hpp>
+/* removed #include <ql/indexes/ibor/euribor6m.hpp>: no such header in the library */
+#include <ql/instruments/capfloor.hpp>
+#include <ql/models/shortrate/onefactormodels/gsr.hpp>
+#include <ql/pricingengines/capfloor/gaussian1dcapfloorengine.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/handle.hpp>
+#include <ql/qldefines.hpp>
+using namespace QuantLib;
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date today = Settings::instance().evaluationDate();
+        DayCounter dc = Actual360();
+        Handle<YieldTermStructure> termStructure(ext::make_shared<FlatForward>(today, 0.02, dc));
+        auto model = ext::make_shared<Gsr>(termStructure);
+        auto index = ext::make_shared<Euribor6M>(termStructure);
+        Schedule schedule(today, today + Period(1, Years), Period(6, Months), TARGET(), ModifiedFollowing, ModifiedFollowing, DateGeneration::Backward, false);
+        std::vector<Real> spreads = { 0.002 };
+        Collar collar(schedule, index, std::vector<Real>(2, 0.04), std::vector<Real>(2, 0.01), dc, spreads, spreads);
+        collar.setPricingEngine(ext::make_shared<Gaussian1dCapFloorEngine>(model));
+        std::cout << std::fixed << std::setprecision(10) << collar.NPV() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_09.cpp (compile)
+Intent: Verify Gaussian1dCapFloorEngine with non-zero spreads respects custom integration points configuration.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_09.cpp:28:39: error: ‘Euribor6M’ was not declared in this scope
+gen_09.cpp:28:49: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Handle<QuantLib::YieldTermStructure>&)’
+from errors.hpp:29,
+gen_09.cpp:28:49: error: template argument 1 is invalid
+gen_09.cpp:28:49: error: template argument 1 is invalid
+gen_09.cpp:28:49: error: template argument 1 is invalid
+```
+Source:
+```cpp
+#include <iostream>
+#include <iomanip>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/calendars/target.hpp>
+#include <ql/time/daycounters/actual360.hpp>
+#include <ql/time/schedule.hpp>
+/* removed #include <ql/indexes/ibor/euribor6m.hpp>: no such header in the library */
+#include <ql/instruments/capfloor.hpp>
+#include <ql/models/shortrate/onefactormodels/gsr.hpp>
+#include <ql/pricingengines/capfloor/gaussian1dcapfloorengine.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/handle.hpp>
+#include <ql/qldefines.hpp>
+using namespace QuantLib;
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date today = Settings::instance().evaluationDate();
+        DayCounter dc = Actual360();
+        Handle<YieldTermStructure> termStructure(ext::make_shared<FlatForward>(today, 0.02, dc));
+        auto model = ext::make_shared<Gsr>(termStructure);
+        auto index = ext::make_shared<Euribor6M>(termStructure);
+        Schedule schedule(today, today + Period(1, Years), Period(6, Months), TARGET(), ModifiedFollowing, ModifiedFollowing, DateGeneration::Backward, false);
+        std::vector<Real> spreads = { 0.003 };
+        CapFloor cap(CapFloor::Cap, schedule, index, 0.03, dc, spreads);
+        cap.setPricingEngine(ext::make_shared<Gaussian1dCapFloorEngine>(model, 32, 5.0));
+        std::cout << std::fixed << std::setprecision(10) << cap.NPV() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_10.cpp (compile)
+Intent: Verify Gaussian1dCapFloorEngine with non-zero spreads and extrapolation flags enabled.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_10.cpp:28:39: error: ‘Euribor6M’ was not declared in this scope
+gen_10.cpp:28:49: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Handle<QuantLib::YieldTermStructure>&)’
+from errors.hpp:29,
+gen_10.cpp:28:49: error: template argument 1 is invalid
+gen_10.cpp:28:49: error: template argument 1 is invalid
+gen_10.cpp:28:49: error: template argument 1 is invalid
+```
+Source:
+```cpp
+#include <iostream>
+#include <iomanip>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/calendars/target.hpp>
+#include <ql/time/daycounters/actual360.hpp>
+#include <ql/time/schedule.hpp>
+/* removed #include <ql/indexes/ibor/euribor6m.hpp>: no such header in the library */
+#include <ql/instruments/capfloor.hpp>
+#include <ql/models/shortrate/onefactormodels/gsr.hpp>
+#include <ql/pricingengines/capfloor/gaussian1dcapfloorengine.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/handle.hpp>
+#include <ql/qldefines.hpp>
+using namespace QuantLib;
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date today = Settings::instance().evaluationDate();
+        DayCounter dc = Actual360();
+        Handle<YieldTermStructure> termStructure(ext::make_shared<FlatForward>(today, 0.02, dc));
+        auto model = ext::make_shared<Gsr>(termStructure);
+        auto index = ext::make_shared<Euribor6M>(termStructure);
+        Schedule schedule(today, today + Period(1, Years), Period(6, Months), TARGET(), ModifiedFollowing, ModifiedFollowing, DateGeneration::Backward, false);
+        std::vector<Real> spreads = { 0.0015 };
+        CapFloor cap(CapFloor::Cap, schedule, index, 0.03, dc, spreads);
+        cap.setPricingEngine(ext::make_shared<Gaussian1dCapFloorEngine>(model, 64, 7.0, true, true));
+        std::cout << std::fixed << std::setprecision(10) << cap.NPV() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_11.cpp (compile)
+Intent: Verify Gaussian1dCapFloorEngine with non-zero spreads and an explicit discount curve handle.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_11.cpp:28:39: error: ‘Euribor6M’ was not declared in this scope
+gen_11.cpp:28:49: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Handle<QuantLib::YieldTermStructure>&)’
+from errors.hpp:29,
+gen_11.cpp:28:49: error: template argument 1 is invalid
+gen_11.cpp:28:49: error: template argument 1 is invalid
+gen_11.cpp:28:49: error: template argument 1 is invalid
+```
+Source:
+```cpp
+#include <iostream>
+#include <iomanip>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/calendars/target.hpp>
+#include <ql/time/daycounters/actual360.hpp>
+#include <ql/time/schedule.hpp>
+/* removed #include <ql/indexes/ibor/euribor6m.hpp>: no such header in the library */
+#include <ql/instruments/capfloor.hpp>
+#include <ql/models/shortrate/onefactormodels/gsr.hpp>
+#include <ql/pricingengines/capfloor/gaussian1dcapfloorengine.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/handle.hpp>
+#include <ql/qldefines.hpp>
+using namespace QuantLib;
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date today = Settings::instance().evaluationDate();
+        DayCounter dc = Actual360();
+        Handle<YieldTermStructure> termStructure(ext::make_shared<FlatForward>(today, 0.02, dc));
+        auto model = ext::make_shared<Gsr>(termStructure);
+        auto index = ext::make_shared<Euribor6M>(termStructure);
+        Schedule schedule(today, today + Period(1, Years), Period(6, Months), TARGET(), ModifiedFollowing, ModifiedFollowing, DateGeneration::Backward, false);
+        std::vector<Real> spreads = { 0.002 };
+        CapFloor cap(CapFloor::Cap, schedule, index, 0.03, dc, spreads);
+        cap.setPricingEngine(ext::make_shared<Gaussian1dCapFloorEngine>(model, 64, 7.0, true, false, termStructure));
+        std::cout << std::fixed << std::setprecision(10) << cap.NPV() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_12.cpp (compile)
+Intent: Verify multi-year cap with non-zero spread pricing via Gaussian1dCapFloorEngine.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_12.cpp:28:39: error: ‘Euribor6M’ was not declared in this scope
+gen_12.cpp:28:49: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Handle<QuantLib::YieldTermStructure>&)’
+from errors.hpp:29,
+gen_12.cpp:28:49: error: template argument 1 is invalid
+gen_12.cpp:28:49: error: template argument 1 is invalid
+gen_12.cpp:28:49: error: template argument 1 is invalid
+```
+Source:
+```cpp
+#include <iostream>
+#include <iomanip>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/calendars/target.hpp>
+#include <ql/time/daycounters/actual360.hpp>
+#include <ql/time/schedule.hpp>
+/* removed #include <ql/indexes/ibor/euribor6m.hpp>: no such header in the library */
+#include <ql/instruments/capfloor.hpp>
+#include <ql/models/shortrate/onefactormodels/gsr.hpp>
+#include <ql/pricingengines/capfloor/gaussian1dcapfloorengine.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/handle.hpp>
+#include <ql/qldefines.hpp>
+using namespace QuantLib;
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date today = Settings::instance().evaluationDate();
+        DayCounter dc = Actual360();
+        Handle<YieldTermStructure> termStructure(ext::make_shared<FlatForward>(today, 0.025, dc));
+        auto model = ext::make_shared<Gsr>(termStructure);
+        auto index = ext::make_shared<Euribor6M>(termStructure);
+        Schedule schedule(today, today + Period(5, Years), Period(6, Months), TARGET(), ModifiedFollowing, ModifiedFollowing, DateGeneration::Backward, false);
+        std::vector<Real> spreads = { 0.001 };
+        CapFloor cap(CapFloor::Cap, schedule, index, 0.035, dc, spreads);
+        cap.setPricingEngine(ext::make_shared<Gaussian1dCapFloorEngine>(model));
+        std::cout << std::fixed << std::setprecision(10) << cap.NPV() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_13.cpp (compile)
+Intent: Verify at-the-money cap with non-zero spread pricing.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_13.cpp:29:39: error: ‘Euribor6M’ was not declared in this scope
+gen_13.cpp:29:49: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Handle<QuantLib::YieldTermStructure>&)’
+from errors.hpp:29,
+gen_13.cpp:29:49: error: template argument 1 is invalid
+gen_13.cpp:29:49: error: template argument 1 is invalid
+gen_13.cpp:29:49: error: template argument 1 is invalid
+```
+Source:
+```cpp
+#include <iostream>
+#include <iomanip>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/calendars/target.hpp>
+#include <ql/time/daycounters/actual360.hpp>
+#include <ql/time/schedule.hpp>
+/* removed #include <ql/indexes/ibor/euribor6m.hpp>: no such header in the library */
+#include <ql/instruments/capfloor.hpp>
+#include <ql/models/shortrate/onefactormodels/gsr.hpp>
+#include <ql/pricingengines/capfloor/gaussian1dcapfloorengine.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/handle.hpp>
+#include <ql/qldefines.hpp>
+using namespace QuantLib;
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date today = Settings::instance().evaluationDate();
+        DayCounter dc = Actual360();
+        Rate forwardRate = 0.02;
+        Handle<YieldTermStructure> termStructure(ext::make_shared<FlatForward>(today, forwardRate, dc));
+        auto model = ext::make_shared<Gsr>(termStructure);
+        auto index = ext::make_shared<Euribor6M>(termStructure);
+        Schedule schedule(today, today + Period(1, Years), Period(6, Months), TARGET(), ModifiedFollowing, ModifiedFollowing, DateGeneration::Backward, false);
+        std::vector<Real> spreads = { 0.005 };
+        CapFloor cap(CapFloor::Cap, schedule, index, forwardRate, dc, spreads);
+        cap.setPricingEngine(ext::make_shared<Gaussian1dCapFloorEngine>(model));
+        std::cout << std::fixed << std::setprecision(10) << cap.NPV() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_14.cpp (compile)
+Intent: Verify in-the-money floor with non-zero spread pricing.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_14.cpp:28:39: error: ‘Euribor6M’ was not declared in this scope
+gen_14.cpp:28:49: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Handle<QuantLib::YieldTermStructure>&)’
+from errors.hpp:29,
+gen_14.cpp:28:49: error: template argument 1 is invalid
+gen_14.cpp:28:49: error: template argument 1 is invalid
+gen_14.cpp:28:49: error: template argument 1 is invalid
+```
+Source:
+```cpp
+#include <iostream>
+#include <iomanip>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/calendars/target.hpp>
+#include <ql/time/daycounters/actual360.hpp>
+#include <ql/time/schedule.hpp>
+/* removed #include <ql/indexes/ibor/euribor6m.hpp>: no such header in the library */
+#include <ql/instruments/capfloor.hpp>
+#include <ql/models/shortrate/onefactormodels/gsr.hpp>
+#include <ql/pricingengines/capfloor/gaussian1dcapfloorengine.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/handle.hpp>
+#include <ql/qldefines.hpp>
+using namespace QuantLib;
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date today = Settings::instance().evaluationDate();
+        DayCounter dc = Actual360();
+        Handle<YieldTermStructure> termStructure(ext::make_shared<FlatForward>(today, 0.02, dc));
+        auto model = ext::make_shared<Gsr>(termStructure);
+        auto index = ext::make_shared<Euribor6M>(termStructure);
+        Schedule schedule(today, today + Period(1, Years), Period(6, Months), TARGET(), ModifiedFollowing, ModifiedFollowing, DateGeneration::Backward, false);
+        std::vector<Real> spreads = { 0.01 };
+        CapFloor floor(CapFloor::Floor, schedule, index, 0.04, dc, spreads);
+        floor.setPricingEngine(ext::make_shared<Gaussian1dCapFloorEngine>(model));
+        std::cout << std::fixed << std::setprecision(10) << floor.NPV() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_15.cpp (compile)
+Intent: Verify out-of-the-money cap with non-zero spread pricing.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_15.cpp:28:39: error: ‘Euribor6M’ was not declared in this scope
+gen_15.cpp:28:49: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Handle<QuantLib::YieldTermStructure>&)’
+from errors.hpp:29,
+gen_15.cpp:28:49: error: template argument 1 is invalid
+gen_15.cpp:28:49: error: template argument 1 is invalid
+gen_15.cpp:28:49: error: template argument 1 is invalid
+```
+Source:
+```cpp
+#include <iostream>
+#include <iomanip>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/weekday.hpp>
+#include <ql/time/frequency.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/calendars/target.hpp>
+#include <ql/time/daycounters/actual360.hpp>
+#include <ql/time/schedule.hpp>
+/* removed #include <ql/indexes/ibor/euribor6m.hpp>: no such header in the library */
+#include <ql/instruments/capfloor.hpp>
+#include <ql/models/shortrate/onefactormodels/gsr.hpp>
+#include <ql/pricingengines/capfloor/gaussian1dcapfloorengine.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/handle.hpp>
+#include <ql/qldefines.hpp>
+using namespace QuantLib;
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2026);
+        Date today = Settings::instance().evaluationDate();
+        DayCounter dc = Actual360();
+        Handle<YieldTermStructure> termStructure(ext::make_shared<FlatForward>(today, 0.01, dc));
+        auto model = ext::make_shared<Gsr>(termStructure);
+        auto index = ext::make_shared<Euribor6M>(termStructure);
+        Schedule schedule(today, today + Period(1, Years), Period(6, Months), TARGET(), ModifiedFollowing, ModifiedFollowing, DateGeneration::Backward, false);
+        std::vector<Real> spreads = { -0.005 };
+        CapFloor cap(CapFloor::Cap, schedule, index, 0.05, dc, spreads);
+        cap.setPricingEngine(ext::make_shared<Gaussian1dCapFloorEngine>(model));
+        std::cout << std::fixed << std::setprecision(10) << cap.NPV() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

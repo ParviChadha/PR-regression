@@ -112,7 +112,9 @@ def collect_pr(tests_dir):
            "deterministic": len(det), "compiled_both_in_use": len(both_ok), "status": status,
            "differing": status.get("output_diff", 0) + status.get("compile_diff", 0),
            "repairs": sum(1 for e in entries if e.get("fixes")),
-           "llm_calls_est": 1 + len(fix_rounds) + len(refine_rounds) + (1 if cls and cls.get("model") else 0),
+           "includes_fixed": sum(e.get("includes_fixed", 0) for e in entries),
+           "llm_calls_est": 1 + len(fix_rounds) + len(refine_rounds) + (1 if cls and cls.get("model") else 0)
+                            + manifest.get("retries", 0),
            "wall_seconds": res_doc.get("wall_seconds"), "std": res_doc.get("std", "c++17"),
            "classification": None, "coverage": None}
     if cls:
@@ -156,7 +158,7 @@ def summarize(prs, seeded):
         "compile_success": {
             "raw_new": pct(sum_("raw_compile_new"), sum_("generated")), "raw_both": pct(sum_("raw_compile_both"), sum_("generated")),
             "final_new": pct(sum_("final_compile_new"), sum_("in_use")), "final_both": pct(sum_("final_compile_both"), sum_("in_use"))},
-        "in_use": sum_("in_use"), "repairs": sum_("repairs"),
+        "in_use": sum_("in_use"), "repairs": sum_("repairs"), "includes_fixed": sum_("includes_fixed"),
         "deterministic": {"programs": sum_("deterministic"), "of_compiled_both": sum_("compiled_both_in_use"),
                           "pct": pct(sum_("deterministic"), sum_("compiled_both_in_use"))},
         "prs_with_difference": {"count": sum(1 for p in prs if p["differing"]), "pct": pct(sum(1 for p in prs if p["differing"]), len(prs))},
@@ -196,7 +198,7 @@ def labels_section(ev):
 def render(target, prs, s, ev=None, folder="tests", title=None):
     L = [f"# Report: {title or target}", "",
          f"{s['prs_checked']} PR(s) checked, {s['generated']} programs generated, {s['in_use']} in use "
-         f"({s['repairs']} repaired by fix.py). Numbers come only from the files on disk; see the module docstring of "
+         f"({s['repairs']} repaired by fix.py; {s['includes_fixed']} invented library #includes corrected before compiling). Numbers come only from the files on disk; see the module docstring of "
          f"pipeline/report.py for each definition.", "", "## Summary", "", "| Measure | Value |", "|---|---|",
          f"| PRs checked | {s['prs_checked']} |",
          f"| Compile success, as generated (new / both versions) | {fmt_pct(s['compile_success']['raw_new'])} / {fmt_pct(s['compile_success']['raw_both'])} |",

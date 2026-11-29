@@ -1,0 +1,1225 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include only the specific QuantLib headers you use, not <ql/quantlib.hpp> (the umbrella header takes about 12 s to compile per program, a specific header under 1 s). Use namespace QuantLib. The library is linked for you.
+- Use exactly the header paths below; do not guess paths. Every class needs its own header (Settings, SimpleQuote and the term-structure classes are not pulled in by other headers). Header for each class:
+    ql/qldefines.hpp (Real, Rate, Size, Integer), ql/settings.hpp (Settings), ql/handle.hpp (Handle, RelinkableHandle), ql/quote.hpp (Quote), ql/quotes/simplequote.hpp (SimpleQuote), ql/interestrate.hpp (InterestRate), ql/compounding.hpp (Compounding), ql/money.hpp (Money), ql/exercise.hpp (EuropeanExercise, AmericanExercise, BermudanExercise), ql/math/array.hpp (Array), ql/math/matrix.hpp (Matrix)
+    time: ql/time/date.hpp (Date, Month), ql/time/period.hpp (Period), ql/time/weekday.hpp (Weekday), ql/time/frequency.hpp (Frequency), ql/time/businessdayconvention.hpp, ql/time/dategenerationrule.hpp, ql/time/schedule.hpp (Schedule, MakeSchedule), ql/time/calendars/<name>.hpp (target.hpp: TARGET, unitedstates.hpp, unitedkingdom.hpp, nullcalendar.hpp, ...), ql/time/daycounters/actual360.hpp, actual365fixed.hpp, actualactual.hpp, thirty360.hpp
+    currencies: ql/currencies/europe.hpp (EURCurrency, GBPCurrency, ...), ql/currencies/america.hpp (USDCurrency, ...)
+    yield curves: ql/termstructures/yieldtermstructure.hpp (YieldTermStructure), ql/termstructures/yield/flatforward.hpp (FlatForward), ql/termstructures/yield/zerocurve.hpp (ZeroCurve, InterpolatedZeroCurve), ql/termstructures/yield/discountcurve.hpp (DiscountCurve, InterpolatedDiscountCurve), ql/termstructures/yield/piecewiseyieldcurve.hpp (PiecewiseYieldCurve) with ql/termstructures/yield/bootstraptraits.hpp (Discount, ZeroYield, ForwardRate), ql/termstructures/yield/ratehelpers.hpp (DepositRateHelper, FraRateHelper, SwapRateHelper), ql/termstructures/yield/oisratehelper.hpp (OISRateHelper), ql/termstructures/yield/bondhelpers.hpp, ql/termstructures/yield/fittedbonddiscountcurve.hpp, ql/termstructures/yield/nonlinearfittingmethods.hpp (NelsonSiegelFitting, SvenssonFitting)
+    volatility: ql/termstructures/volatility/equityfx/blackconstantvol.hpp (BlackConstantVol), ql/termstructures/volatility/equityfx/blackvariancesurface.hpp, ql/termstructures/volatility/optionlet/constantoptionletvol.hpp (ConstantOptionletVolatility), ql/termstructures/volatility/capfloor/constantcapfloortermvol.hpp, ql/termstructures/volatility/swaption/swaptionconstantvol.hpp (ConstantSwaptionVolatility)
+    inflation: ql/indexes/inflationindex.hpp (ZeroInflationIndex, YoYInflationIndex), ql/indexes/inflation/euhicp.hpp (EUHICP), ql/indexes/inflation/ukrpi.hpp (UKRPI), ql/indexes/inflation/uscpi.hpp (USCPI), ql/termstructures/inflationtermstructure.hpp, ql/termstructures/inflation/interpolatedzeroinflationcurve.hpp, ql/termstructures/inflation/inflationhelpers.hpp, ql/instruments/inflationcapfloor.hpp (YoYInflationCapFloor), ql/instruments/cpiswap.hpp, ql/instruments/zerocouponinflationswap.hpp
+    indexes: ql/indexes/ibor/euribor.hpp (Euribor, Euribor3M, Euribor6M), ql/indexes/ibor/sofr.hpp (the class is Sofr, not SOFR), ql/indexes/ibor/estr.hpp (Estr), ql/indexes/ibor/eonia.hpp (Eonia), ql/indexes/ibor/fedfunds.hpp (FedFunds)
+    cash flows: ql/cashflows/cashflows.hpp (CashFlows), ql/cashflows/fixedratecoupon.hpp (FixedRateCoupon, FixedRateLeg), ql/cashflows/iborcoupon.hpp (IborCoupon, IborLeg), ql/cashflows/overnightindexedcoupon.hpp (OvernightIndexedCoupon, OvernightLeg), ql/cashflows/overnightindexedcouponpricer.hpp
+    instruments: ql/instruments/payoffs.hpp (PlainVanillaPayoff, PercentageStrikePayoff, ...), ql/instruments/vanillaoption.hpp, ql/instruments/europeanoption.hpp, ql/instruments/cliquetoption.hpp, ql/instruments/vanillaswap.hpp, ql/instruments/makevanillaswap.hpp, ql/instruments/overnightindexedswap.hpp, ql/instruments/makeois.hpp, ql/instruments/capfloor.hpp (CapFloor, Cap, Floor), ql/instruments/swaption.hpp, ql/instruments/bonds/fixedratebond.hpp, ql/instruments/bonds/zerocouponbond.hpp, ql/instruments/bonds/floatingratebond.hpp
+    processes and models: ql/processes/blackscholesprocess.hpp (GeneralizedBlackScholesProcess, BlackScholesMertonProcess, BlackScholesProcess), ql/processes/hestonprocess.hpp, ql/models/equity/hestonmodel.hpp
+    engines: ql/pricingengines/vanilla/analyticeuropeanengine.hpp, analytichestonengine.hpp, binomialengine.hpp, fdblackscholesvanillaengine.hpp (all under ql/pricingengines/vanilla/), ql/pricingengines/swap/discountingswapengine.hpp, ql/pricingengines/bond/discountingbondengine.hpp, ql/pricingengines/capfloor/blackcapfloorengine.hpp, ql/pricingengines/capfloor/bacheliercapfloorengine.hpp, ql/pricingengines/swaption/blackswaptionengine.hpp, ql/pricingengines/cliquet/analyticcliquetengine.hpp, ql/pricingengines/blackformula.hpp (blackFormula), ql/pricingengines/blackcalculator.hpp, ql/pricingengines/bacheliercalculator.hpp
+    For a class not listed, use the header path shown in the diff or in the upstream tests above.
+- Smart pointers: QuantLib here uses Boost pointers. Use ext::shared_ptr and ext::make_shared for every QuantLib object, never std::shared_ptr or std::make_shared.
+- Do not use helpers from QuantLib's test suite (flatRate, flatVol, the fixtures, "utilities.hpp"): they are not in the library. Build curves and volatilities directly, e.g. ext::make_shared<FlatForward>(today, 0.03, Actual365Fixed()) and ext::make_shared<BlackConstantVol>(today, TARGET(), 0.20, Actual365Fixed()).
+- Always set the evaluation date first, e.g. Settings::instance().evaluationDate() = Date(15, January, 2026); never depend on today's date, which makes output change from day to day.
+- Print numbers with fixed precision (std::fixed << std::setprecision(10)) and dates with operator<<. std::setprecision needs #include <iomanip>; include every standard header you use (<iostream>, <iomanip>, <vector>, <string>, ...), since QuantLib headers do not pull them in reliably.
+- Format: real line breaks in the code, each #include on its own line. Write comments as /* ... */, never //.
+- Prefer analytic and lattice/finite-difference pricing engines. Do not use Monte Carlo engines (slow, and their output depends on seeds and thread counts).
+- Wrap calls that may fail in try/catch (std::exception& e) and print e.what() instead of crashing.
+
+[user]
+# Pull request #3052: Restore shared pricer state in capped YoY inflation coupons
+
+## Description
+Fixes #3041.
+
+The underlying rate can be cached while a shared pricer has since been initialized for another coupon. The capped/floored coupon then asks that pricer for an optionlet adjustment using the wrong coupon's fixing and other state.
+
+Reinitialize the pricer with the underlying coupon, or with the direct coupon when there is no underlying wrapper, before computing caplet or floorlet rates. Unrestricted coupons do not perform the extra initialization.
+
+The regression uses two known historical fixings and checks the capped/floored rates against the contractual payoff. It covers both constructors, positive and negative gearing, a nonzero spread, caps, floors, collars and an unrestricted control, with interleaved repeated calls. On the unfixed implementation a coupon capped at 3% can return 5% after another coupon is priced.
+
+Validation on macOS arm64, AppleClang 21, Boost 1.92, C++17, Boost shared pointers, with warnings treated as errors:
+- Test-only negative control against unchanged production code: the new test fails 24 numerical checks.
+- With the fix: the new test passes all 97 assertions, and InflationCapFlooredCouponTests passes all 3 test cases.
+- Full unfiltered test suite: 1715 test cases and 619834 assertions pass, with no skipped test cases.
+- git diff --check and tools/check_test_messages.py pass.
+
+## Commit message
+
+
+## Linked issue #3041: QuantLib’s capped/floored year-on-year coupon eventual bug
+QuantLib possible bug found: QuantLib’s capped/floored year-on-year coupon never resets its shared pricer, so a leg’s value depends on the order the coupons are priced in. The test reference resets the pricer for each coupon. Maybe somebody more knowledgeable than me can check this out.
+
+## Discussion before merge
+- boring-cyborg[bot]: Thanks for opening this pull request!  It might take a while before we look at it, so don't worry if there seems to be no feedback.  We'll get to it.
+- CLAassistant: [![CLA assistant check](https://cla-assistant.io/pull/badge/signed)](https://cla-assistant.io/lballabio/QuantLib?pullRequest=3052) <br/>All committers have signed the CLA.
+- coveralls: [![Coverage Status](https://coveralls.io/builds/83026258/badge)](https://coveralls.io/builds/83026258)
+
+coverage: 79.777% (+0.03%) from 79.744% — **Kiril1Shevtsov:fix/yoy-shared-pricer-3041** into **lballabio:master**
+
+## Changed functions (from changes.py)
+- QuantLib::CappedFlooredYoYInflationCoupon::rate() (public)
+
+## Declarations in the changed headers (after the change, comments removed)
+### ql/cashflows/capflooredinflationcoupon.hpp
+```cpp
+#ifndef quantlib_capfloored_inflation_coupon_hpp
+#define quantlib_capfloored_inflation_coupon_hpp
+#include <ql/cashflows/yoyinflationcoupon.hpp>
+namespace QuantLib {
+    class CappedFlooredYoYInflationCoupon : public YoYInflationCoupon {
+      public:
+        CappedFlooredYoYInflationCoupon(
+                const ext::shared_ptr<YoYInflationCoupon>& underlying,
+                Rate cap = Null<Rate>(),
+                Rate floor = Null<Rate>());
+        CappedFlooredYoYInflationCoupon(const Date& paymentDate,
+                                        Real nominal,
+                                        const Date& startDate,
+                                        const Date& endDate,
+                                        Natural fixingDays,
+                                        const ext::shared_ptr<YoYInflationIndex>& index,
+                                        const Period& observationLag,
+                                        const CPI::InterpolationType interpolation,
+                                        const DayCounter& dayCounter,
+                                        Real gearing = 1.0,
+                                        Spread spread = 0.0,
+                                        const Rate cap = Null<Rate>(),
+                                        const Rate floor = Null<Rate>(),
+                                        const Date& refPeriodStart = Date(),
+                                        const Date& refPeriodEnd = Date())
+        : YoYInflationCoupon(paymentDate, nominal, startDate, endDate,
+                             fixingDays, index, observationLag, interpolation,
+                             dayCounter, gearing, spread,
+                             refPeriodStart, refPeriodEnd),
+          isFloored_(false), isCapped_(false) {
+            setCommon(cap, floor);
+        }
+        Rate rate() const override;
+        Rate cap() const;
+        Rate floor() const;
+        Rate effectiveCap() const;
+        Rate effectiveFloor() const;
+        void update() override;
+        void accept(AcyclicVisitor& v) override;
+        Rate underlyingRate() const;
+        bool isCapped() const { return isCapped_; }
+        bool isFloored() const { return isFloored_; }
+        void setPricer(const ext::shared_ptr<YoYInflationCouponPricer>&);
+      protected:
+        ext::shared_ptr<YoYInflationCoupon> underlying_;
+        bool isFloored_, isCapped_;
+        Rate cap_, floor_;
+      private:
+        void setCommon(Rate cap, Rate floor);
+    };
+}
+#endif
+```
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/ql/cashflows/capflooredinflationcoupon.cpp b/ql/cashflows/capflooredinflationcoupon.cpp
+index 37c80bb29..5ccd04578 100644
+--- a/ql/cashflows/capflooredinflationcoupon.cpp
++++ b/ql/cashflows/capflooredinflationcoupon.cpp
+@@ -96,6 +96,12 @@ namespace QuantLib {
+ 
+         if (isFloored_ || isCapped_) {
+             QL_REQUIRE(couponPricer, "pricer not set");
++            // The underlying rate might be cached while a shared pricer has
++            // since been initialized for a different coupon.
++            if (underlying_ != nullptr)
++                couponPricer->initialize(*underlying_);
++            else
++                couponPricer->initialize(*this);
+         }
+ 
+         Rate floorletRate = isFloored_ ? couponPricer->floorletRate(effectiveFloor()) : 0.0;
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit be3716bc3 that use the changed code.
+// Names searched (test lines using each): rate (145)
+
+// ---- test-suite/basisswapratehelpers.cpp:1059-1096  (uses: rate)
+BOOST_AUTO_TEST_CASE(testOvernightOvernightTelescopicValueDatesWithSimpleAveraging) {
+    BOOST_TEST_MESSAGE("Testing telescopic value dates with simple overnight averaging...");
+
+    auto calendar = UnitedStates(UnitedStates::GovernmentBond);
+    Handle<YieldTermStructure> forecastCurve(flatRate(0.01, Actual365Fixed()));
+    auto baseIndex = ext::make_shared<FedFunds>(forecastCurve);
+    auto otherIndex = ext::make_shared<Sofr>();
+
+    auto makeHelper = [&](bool telescopicValueDates) {
+        return ext::make_shared<OvernightOvernightBasisSwapRateHelper>(
+            Handle<Quote>(ext::make_shared<SimpleQuote>(0.0010)), 1 * Years, 2,
+            calendar, Following, false, baseIndex, otherIndex,
+            Handle<YieldTermStructure>(), false, 0, Annual, RateAveraging::Simple,
+            RateAveraging::Compound, telescopicValueDates);
+    };
+
+    auto fullScheduleHelper = makeHelper(false);
+    auto telescopicHelper = makeHelper(true);
+
+    auto fullSimpleCoupon = ext::dynamic_pointer_cast<OvernightIndexedCoupon>(
+        fullScheduleHelper->swap()->leg(0).front());
+    auto telescopicSimpleCoupon = ext::dynamic_pointer_cast<OvernightIndexedCoupon>(
+        telescopicHelper->swap()->leg(0).front());
+    auto fullCompoundedCoupon = ext::dynamic_pointer_cast<OvernightIndexedCoupon>(
+        fullScheduleHelper->swap()->leg(1).front());
+    auto telescopicCompoundedCoupon = ext::dynamic_pointer_cast<OvernightIndexedCoupon>(
+        telescopicHelper->swap()->leg(1).front());
+
+    BOOST_REQUIRE(fullSimpleCoupon);
+    BOOST_REQUIRE(telescopicSimpleCoupon);
+    BOOST_REQUIRE(fullCompoundedCoupon);
+    BOOST_REQUIRE(telescopicCompoundedCoupon);
+    BOOST_CHECK_EQUAL(telescopicSimpleCoupon->valueDates().size(),
+                      fullSimpleCoupon->valueDates().size());
+    BOOST_CHECK_LT(telescopicCompoundedCoupon->valueDates().size(),
+                   fullCompoundedCoupon->valueDates().size());
+    QL_CHECK_SMALL(telescopicSimpleCoupon->rate() - fullSimpleCoupon->rate(), 1.0e-14);
+}
+
+// ---- test-suite/exchangerate.cpp:35-65  (uses: rate)
+BOOST_AUTO_TEST_CASE(testDirect) {
+
+    BOOST_TEST_MESSAGE("Testing direct exchange rates...");
+
+    Currency EUR = EURCurrency(), USD = USDCurrency();
+
+    ExchangeRate eur_usd = ExchangeRate(EUR, USD, 1.2042);
+
+    Money m1 = 50000.0 * EUR;
+    Money m2 = 100000.0 * USD;
+
+    Money::Settings::instance().conversionType() = Money::NoConversion;
+
+    Money calculated = eur_usd.exchange(m1);
+    Money expected(m1.value()*eur_usd.rate(), USD);
+
+    if (!close(calculated,expected)) {
+        BOOST_FAIL("Wrong result: \n"
+                   << "    expected:   " << expected << "\n"
+                   << "    calculated: " << calculated);
+    }
+
+    calculated = eur_usd.exchange(m2);
+    expected = Money(m2.value()/eur_usd.rate(), EUR);
+
+    if (!close(calculated,expected)) {
+        BOOST_FAIL("Wrong result: \n"
+                   << "    expected:   " << expected << "\n"
+                   << "    calculated: " << calculated);
+    }
+}
+
+// ---- test-suite/exchangerate.cpp:67-100  (uses: rate)
+BOOST_AUTO_TEST_CASE(testDerived) {
+
+    BOOST_TEST_MESSAGE("Testing derived exchange rates...");
+
+    Currency EUR = EURCurrency(), USD = USDCurrency(), GBP = GBPCurrency();
+
+    ExchangeRate eur_usd = ExchangeRate(EUR, USD, 1.2042);
+    ExchangeRate eur_gbp = ExchangeRate(EUR, GBP, 0.6612);
+
+    ExchangeRate derived = ExchangeRate::chain(eur_usd, eur_gbp);
+
+    Money m1 = 50000.0 * GBP;
+    Money m2 = 100000.0 * USD;
+
+    Money::Settings::instance().conversionType() = Money::NoConversion;
+
+    Money calculated = derived.exchange(m1);
+    Money expected(m1.value()*eur_usd.rate()/eur_gbp.rate(), USD);
+
+    if (!close(calculated,expected)) {
+        BOOST_FAIL("Wrong result: \n"
+                   << "    expected:   " << expected << "\n"
+                   << "    calculated: " << calculated);
+    }
+
+    calculated = derived.exchange(m2);
+    expected = Money(m2.value()*eur_gbp.rate()/eur_usd.rate(), GBP);
+
+    if (!close(calculated,expected)) {
+        BOOST_FAIL("Wrong result: \n"
+                   << "    expected:   " << expected << "\n"
+                   << "    calculated: " << calculated);
+    }
+}
+
+// ---- test-suite/interestrates.cpp:121-145  (uses: rate)
+            BOOST_FAIL("\n  " << ir
+                       << std::setprecision(16)
+                       << "\n  1.0/compound_factor: " << 1.0/compoundf
+                       << "\n  discount_factor:     " << disc
+                       << "\n  error:               " << error);
+
+        // check that the equivalent InterestRate with *same* daycounter,
+        // compounding, and frequency is the *same* InterestRate
+        ir2 = ir.equivalentRate(ir.dayCounter(),
+                                ir.compounding(),
+                                ir.frequency(),
+                                d1, d2);
+        error = std::fabs(ir.rate()-ir2.rate());
+        if (error>1e-15)
+            BOOST_FAIL(std::setprecision(12)
+                       << "\n    original interest rate: " << ir
+                       << "\n  equivalent interest rate: " << ir2
+                       << "\n                rate error: " << error);
+        if (ir.dayCounter()!=ir2.dayCounter())
+            BOOST_FAIL("\n day counter error"
+                       << "\n original interest rate:   " << ir
+                       << "\n equivalent interest rate: " << ir2);
+        if (ir.compounding()!=ir2.compounding())
+            BOOST_FAIL("\n compounding error"
+                       << "\n original interest rate:   " << ir
+
+// ---- test-suite/bonds.cpp:1128-1152  (uses: rate)
+        Leg coupons = FixedRateLeg(schedule)
+            .withNotionals(faceAmount)
+            .withCouponRates(couponRates)
+            .withPaymentAdjustment(Following);
+
+        Bond bond(settlementDays,
+                  schedule.calendar(),
+                  issueDate,
+                  coupons);
+
+        Real cachedPrice = prices[bondIndex];
+        Real price = faceAmount *
+            (BondFunctions::cleanPrice(bond, yield.rate(), yield.dayCounter(),
+                                 yield.compounding(), yield.frequency(),
+                                 today) + bond.accruedAmount(today)) / 100.0;
+
+        if (std::fabs(price-cachedPrice) > tolerance) {
+            BOOST_ERROR("failed to reproduce Andima cached price:\n"
+                        << std::fixed
+                        << "    calculated: " << price << "\n"
+                        << "    expected:   " << cachedPrice << "\n"
+                        << "    error:      " << price-cachedPrice  << "\n"
+                        );
+        }
+    }
+
+# Programs to repair
+
+## gen_01.cpp (compile)
+Intent: Verify basic rate calculation of CappedFlooredYoYInflationCoupon using underlying coupon constructor.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_01.cpp:45:40: error: ‘YoYInflationCapFloorEngine’ was not declared in this scope
+gen_01.cpp:46:20: error: ‘YoYInflationCapFloorTermStructure’ was not declared in this scope
+gen_01.cpp:46:53: error: template argument 1 is invalid
+from errors.hpp:29,
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::UKRPI::UKRPI(bool)’
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::YoYInflationCoupon::YoYInflationCoupon(QuantLib::Date&, double, QuantLib::Date&, QuantLib::Date&, int, boost::shared_ptr<QuantLib::UKRPI>&, QuantLib::Period, QuantLib::CPI::InterpolationType, QuantLib::Actual365Fixed, d
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/schedule.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/indexes/inflationindex.hpp>
+#include <ql/indexes/inflation/ukrpi.hpp>
+#include <ql/cashflows/yoyinflationcoupon.hpp>
+#include <ql/cashflows/capflooredinflationcoupon.hpp>
+/* removed #include <ql/pricingengines/inflation/interpolatedyoystatecapfloorengine.hpp>: no such header in the library */
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/termstructures/inflation/interpolatedzeroinflationcurve.hpp>
+#include <ql/handle.hpp>
+#include <ql/quote.hpp>
+#include <ql/quotes/simplequote.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2024);
+        Date today = Settings::instance().evaluationDate();
+
+        auto index = ext::make_shared<UKRPI>(false);
+        Date start(15, January, 2023);
+        Date end(15, January, 2024);
+        Date payment(15, January, 2024);
+
+        auto underlying = ext::make_shared<YoYInflationCoupon>(
+            payment, 1000000.0, start, end, 0,
+            index, Period(2, Months), CPI::Flat,
+            Actual365Fixed(), 1.0, 0.0
+        );
+
+        auto capped = ext::make_shared<CappedFlooredYoYInflationCoupon>(
+            underlying, 0.05, 0.01
+        );
+
+        auto pricer = ext::make_shared<YoYInflationCapFloorEngine>(
+            Handle<YoYInflationCapFloorTermStructure>()
+        );
+        capped->setPricer(pricer);
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Rate: " << capped->rate() << std::endl;
+        std::cout << "Effective Cap: " << capped->effectiveCap() << std::endl;
+        std::cout << "Effective Floor: " << capped->effectiveFloor() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_02.cpp (compile)
+Intent: Verify rate calculation of CappedFlooredYoYInflationCoupon created via the direct constructor.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_02.cpp:34:40: error: ‘YoYInflationCapFloorEngine’ was not declared in this scope
+gen_02.cpp:35:20: error: ‘YoYInflationCapFloorTermStructure’ was not declared in this scope
+gen_02.cpp:35:53: error: template argument 1 is invalid
+from errors.hpp:29,
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::UKRPI::UKRPI(bool)’
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::CappedFlooredYoYInflationCoupon::CappedFlooredYoYInflationCoupon(QuantLib::Date&, double, QuantLib::Date&, QuantLib::Date&, int, boost::shared_ptr<QuantLib::UKRPI>&, QuantLib::Period, QuantLib::CPI::InterpolationType, Q
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/indexes/inflationindex.hpp>
+#include <ql/indexes/inflation/ukrpi.hpp>
+#include <ql/cashflows/capflooredinflationcoupon.hpp>
+/* removed #include <ql/pricingengines/inflation/interpolatedyoystatecapfloorengine.hpp>: no such header in the library */
+#include <ql/handle.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2024);
+        Date start(15, January, 2023);
+        Date end(15, January, 2024);
+        Date payment(15, January, 2024);
+        auto index = ext::make_shared<UKRPI>(false);
+
+        auto coupon = ext::make_shared<CappedFlooredYoYInflationCoupon>(
+            payment, 1000000.0, start, end, 0,
+            index, Period(2, Months), CPI::Flat,
+            Actual365Fixed(), 1.0, 0.0,
+            0.04, 0.005
+        );
+
+        auto pricer = ext::make_shared<YoYInflationCapFloorEngine>(
+            Handle<YoYInflationCapFloorTermStructure>()
+        );
+        coupon->setPricer(pricer);
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Direct Rate: " << coupon->rate() << std::endl;
+        std::cout << "Is Capped: " << coupon->isCapped() << std::endl;
+        std::cout << "Is Floored: " << coupon->isFloored() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_03.cpp (compile)
+Intent: Verify that alternating between two capped YoY coupons with a shared pricer correctly reinitializes state.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_03.cpp:37:40: error: ‘YoYInflationCapFloorEngine’ was not declared in this scope
+gen_03.cpp:38:20: error: ‘YoYInflationCapFloorTermStructure’ was not declared in this scope
+gen_03.cpp:38:53: error: template argument 1 is invalid
+from errors.hpp:29,
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::UKRPI::UKRPI(bool)’
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::YoYInflationCoupon::YoYInflationCoupon(QuantLib::Date, double, QuantLib::Date, QuantLib::Date, int, boost::shared_ptr<QuantLib::UKRPI>&, QuantLib::Period, QuantLib::CPI::InterpolationType, QuantLib::Actual365Fixed, doub
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/indexes/inflationindex.hpp>
+#include <ql/indexes/inflation/ukrpi.hpp>
+#include <ql/cashflows/yoyinflationcoupon.hpp>
+#include <ql/cashflows/capflooredinflationcoupon.hpp>
+/* removed #include <ql/pricingengines/inflation/interpolatedyoystatecapfloorengine.hpp>: no such header in the library */
+#include <ql/handle.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2024);
+        auto index = ext::make_shared<UKRPI>(false);
+        
+        auto und1 = ext::make_shared<YoYInflationCoupon>(
+            Date(15, January, 2024), 1000000.0, Date(15, January, 2023), Date(15, January, 2024), 0,
+            index, Period(2, Months), CPI::Flat, Actual365Fixed(), 1.0, 0.0
+        );
+        auto und2 = ext::make_shared<YoYInflationCoupon>(
+            Date(15, January, 2025), 1000000.0, Date(15, January, 2024), Date(15, January, 2025), 0,
+            index, Period(2, Months), CPI::Flat, Actual365Fixed(), 1.0, 0.0
+        );
+
+        auto c1 = ext::make_shared<CappedFlooredYoYInflationCoupon>(und1, 0.03, Null<Rate>());
+        auto c2 = ext::make_shared<CappedFlooredYoYInflationCoupon>(und2, 0.06, Null<Rate>());
+
+        auto pricer = ext::make_shared<YoYInflationCapFloorEngine>(
+            Handle<YoYInflationCapFloorTermStructure>()
+        );
+
+        c1->setPricer(pricer);
+        c2->setPricer(pricer);
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "C1 rate first: " << c1->rate() << std::endl;
+        std::cout << "C2 rate: " << c2->rate() << std::endl;
+        std::cout << "C1 rate second: " << c1->rate() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_06.cpp (compile)
+Intent: Test capped/floored YoY inflation coupon with negative gearing.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_06.cpp:29:40: error: ‘YoYInflationCapFloorEngine’ was not declared in this scope
+gen_06.cpp:30:20: error: ‘YoYInflationCapFloorTermStructure’ was not declared in this scope
+gen_06.cpp:30:53: error: template argument 1 is invalid
+from errors.hpp:29,
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::UKRPI::UKRPI(bool)’
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::CappedFlooredYoYInflationCoupon::CappedFlooredYoYInflationCoupon(QuantLib::Date, double, QuantLib::Date, QuantLib::Date, int, boost::shared_ptr<QuantLib::UKRPI>&, QuantLib::Period, QuantLib::CPI::InterpolationType, Quan
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/indexes/inflationindex.hpp>
+#include <ql/indexes/inflation/ukrpi.hpp>
+#include <ql/cashflows/capflooredinflationcoupon.hpp>
+/* removed #include <ql/pricingengines/inflation/interpolatedyoystatecapfloorengine.hpp>: no such header in the library */
+#include <ql/handle.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2024);
+        auto index = ext::make_shared<UKRPI>(false);
+        auto coupon = ext::make_shared<CappedFlooredYoYInflationCoupon>(
+            Date(15, January, 2024), 1000000.0, Date(15, January, 2023), Date(15, January, 2024), 0,
+            index, Period(2, Months), CPI::Flat,
+            Actual365Fixed(), -1.0, 0.0,
+            0.05, 0.01
+        );
+
+        auto pricer = ext::make_shared<YoYInflationCapFloorEngine>(
+            Handle<YoYInflationCapFloorTermStructure>()
+        );
+        coupon->setPricer(pricer);
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Negative Gearing Rate: " << coupon->rate() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_07.cpp (compile)
+Intent: Test capped/floored YoY inflation coupon acting as a collar (both cap and floor present).
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_07.cpp:29:40: error: ‘YoYInflationCapFloorEngine’ was not declared in this scope
+gen_07.cpp:30:20: error: ‘YoYInflationCapFloorTermStructure’ was not declared in this scope
+gen_07.cpp:30:53: error: template argument 1 is invalid
+from errors.hpp:29,
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::UKRPI::UKRPI(bool)’
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::CappedFlooredYoYInflationCoupon::CappedFlooredYoYInflationCoupon(QuantLib::Date, double, QuantLib::Date, QuantLib::Date, int, boost::shared_ptr<QuantLib::UKRPI>&, QuantLib::Period, QuantLib::CPI::InterpolationType, Quan
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/indexes/inflationindex.hpp>
+#include <ql/indexes/inflation/ukrpi.hpp>
+#include <ql/cashflows/capflooredinflationcoupon.hpp>
+/* removed #include <ql/pricingengines/inflation/interpolatedyoystatecapfloorengine.hpp>: no such header in the library */
+#include <ql/handle.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2024);
+        auto index = ext::make_shared<UKRPI>(false);
+        auto coupon = ext::make_shared<CappedFlooredYoYInflationCoupon>(
+            Date(15, January, 2024), 1000000.0, Date(15, January, 2023), Date(15, January, 2024), 0,
+            index, Period(2, Months), CPI::Flat,
+            Actual365Fixed(), 1.0, 0.0,
+            0.04, 0.01
+        );
+
+        auto pricer = ext::make_shared<YoYInflationCapFloorEngine>(
+            Handle<YoYInflationCapFloorTermStructure>()
+        );
+        coupon->setPricer(pricer);
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Collar Rate: " << coupon->rate() << std::endl;
+        std::cout << "Is Capped: " << coupon->isCapped() << std::endl;
+        std::cout << "Is Floored: " << coupon->isFloored() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_09.cpp (compile)
+Intent: Test accept() method with an acyclic visitor on CappedFlooredYoYInflationCoupon.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_09.cpp:39:22: error: cannot declare variable ‘v’ to be of abstract type ‘DummyVisitor’
+gen_09.cpp:40:24: error: cannot convert ‘DummyVisitor’ to ‘QuantLib::AcyclicVisitor&’
+from errors.hpp:29,
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::UKRPI::UKRPI(bool)’
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::CappedFlooredYoYInflationCoupon::CappedFlooredYoYInflationCoupon(QuantLib::Date, double, QuantLib::Date, QuantLib::Date, int, boost::shared_ptr<QuantLib::UKRPI>&, QuantLib::Period, QuantLib::CPI::InterpolationType, Quan
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/indexes/inflationindex.hpp>
+#include <ql/indexes/inflation/ukrpi.hpp>
+#include <ql/cashflows/capflooredinflationcoupon.hpp>
+#include <ql/cashflow.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+class DummyVisitor : public Visitor<CashFlow>,
+                     public Visitor<Coupon>,
+                     public Visitor<YoYInflationCoupon>,
+                     public Visitor<CappedFlooredYoYInflationCoupon> {
+public:
+    int visitedCount = 0;
+    void visit(CappedFlooredYoYInflationCoupon& c) override {
+        visitedCount++;
+    }
+};
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2024);
+        auto index = ext::make_shared<UKRPI>(false);
+        auto coupon = ext::make_shared<CappedFlooredYoYInflationCoupon>(
+            Date(15, January, 2024), 1000000.0, Date(15, January, 2023), Date(15, January, 2024), 0,
+            index, Period(2, Months), CPI::Flat,
+            Actual365Fixed(), 1.0, 0.0,
+            0.05, 0.01
+        );
+
+        DummyVisitor v;
+        coupon->accept(v);
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Visited count: " << v.visitedCount << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_10.cpp (compile)
+Intent: Test building a leg of capped/floored YoY inflation coupons.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_10.cpp:23:94: error: no match for ‘operator-’ (operand type is ‘QuantLib::NullCalendar’)
+gen_10.cpp:27:9: error: ‘YoYInflationLeg’ was not declared in this scope
+gen_10.cpp:28:9: error: ‘leg’ was not declared in this scope; did you mean ‘log’?
+from errors.hpp:29,
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::UKRPI::UKRPI(bool)’
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/schedule.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/indexes/inflationindex.hpp>
+#include <ql/indexes/inflation/ukrpi.hpp>
+#include <ql/cashflows/yoyinflationcoupon.hpp>
+#include <ql/cashflows/capflooredinflationcoupon.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2024);
+        auto index = ext::make_shared<UKRPI>(false);
+        Schedule schedule(Date(15, January, 2023), Date(15, January, 2026), Period(1, Years),-
+                          NullCalendar(), ModifiedFollowing, ModifiedFollowing,
+                          DateGeneration::Backward, false);
+
+        YoYInflationLeg leg(schedule, NullCalendar(), index, Period(2, Months));
+        leg.withNotionals(1000000.0)
+           .withPaymentDayCounter(Actual365Fixed())
+           .withCaps(0.04)
+           .withFloors(0.01);
+
+        Leg cashflows = leg();
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Leg size: " << cashflows.size() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_11.cpp (compile)
+Intent: Test capped/floored YoY inflation coupon with a nonzero spread.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_11.cpp:29:40: error: ‘YoYInflationCapFloorEngine’ was not declared in this scope
+gen_11.cpp:30:20: error: ‘YoYInflationCapFloorTermStructure’ was not declared in this scope
+gen_11.cpp:30:53: error: template argument 1 is invalid
+from errors.hpp:29,
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::UKRPI::UKRPI(bool)’
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::CappedFlooredYoYInflationCoupon::CappedFlooredYoYInflationCoupon(QuantLib::Date, double, QuantLib::Date, QuantLib::Date, int, boost::shared_ptr<QuantLib::UKRPI>&, QuantLib::Period, QuantLib::CPI::InterpolationType, Quan
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/indexes/inflationindex.hpp>
+#include <ql/indexes/inflation/ukrpi.hpp>
+#include <ql/cashflows/capflooredinflationcoupon.hpp>
+/* removed #include <ql/pricingengines/inflation/interpolatedyoystatecapfloorengine.hpp>: no such header in the library */
+#include <ql/handle.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2024);
+        auto index = ext::make_shared<UKRPI>(false);
+        auto coupon = ext::make_shared<CappedFlooredYoYInflationCoupon>(
+            Date(15, January, 2024), 1000000.0, Date(15, January, 2023), Date(15, January, 2024), 0,
+            index, Period(2, Months), CPI::Flat,
+            Actual365Fixed(), 1.0, 0.005,
+            0.05, 0.01
+        );
+
+        auto pricer = ext::make_shared<YoYInflationCapFloorEngine>(
+            Handle<YoYInflationCapFloorTermStructure>()
+        );
+        coupon->setPricer(pricer);
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Rate with spread: " << coupon->rate() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_13.cpp (compile)
+Intent: Test capped YoY inflation coupon with only a cap and no floor.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_13.cpp:29:40: error: ‘YoYInflationCapFloorEngine’ was not declared in this scope
+gen_13.cpp:30:20: error: ‘YoYInflationCapFloorTermStructure’ was not declared in this scope
+gen_13.cpp:30:53: error: template argument 1 is invalid
+from errors.hpp:29,
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::UKRPI::UKRPI(bool)’
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::CappedFlooredYoYInflationCoupon::CappedFlooredYoYInflationCoupon(QuantLib::Date, double, QuantLib::Date, QuantLib::Date, int, boost::shared_ptr<QuantLib::UKRPI>&, QuantLib::Period, QuantLib::CPI::InterpolationType, Quan
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/indexes/inflationindex.hpp>
+#include <ql/indexes/inflation/ukrpi.hpp>
+#include <ql/cashflows/capflooredinflationcoupon.hpp>
+/* removed #include <ql/pricingengines/inflation/interpolatedyoystatecapfloorengine.hpp>: no such header in the library */
+#include <ql/handle.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2024);
+        auto index = ext::make_shared<UKRPI>(false);
+        auto coupon = ext::make_shared<CappedFlooredYoYInflationCoupon>(
+            Date(15, January, 2024), 1000000.0, Date(15, January, 2023), Date(15, January, 2024), 0,
+            index, Period(2, Months), CPI::Flat,
+            Actual365Fixed(), 1.0, 0.0,
+            0.03, Null<Rate>()
+        );
+
+        auto pricer = ext::make_shared<YoYInflationCapFloorEngine>(
+            Handle<YoYInflationCapFloorTermStructure>()
+        );
+        coupon->setPricer(pricer);
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Capped-only Rate: " << coupon->rate() << std::endl;
+        std::cout << "Is Capped: " << coupon->isCapped() << std::endl;
+        std::cout << "Is Floored: " << coupon->isFloored() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_14.cpp (compile)
+Intent: Test floored YoY inflation coupon with only a floor and no cap.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_14.cpp:29:40: error: ‘YoYInflationCapFloorEngine’ was not declared in this scope
+gen_14.cpp:30:20: error: ‘YoYInflationCapFloorTermStructure’ was not declared in this scope
+gen_14.cpp:30:53: error: template argument 1 is invalid
+from errors.hpp:29,
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::UKRPI::UKRPI(bool)’
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::CappedFlooredYoYInflationCoupon::CappedFlooredYoYInflationCoupon(QuantLib::Date, double, QuantLib::Date, QuantLib::Date, int, boost::shared_ptr<QuantLib::UKRPI>&, QuantLib::Period, QuantLib::CPI::InterpolationType, Quan
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/indexes/inflationindex.hpp>
+#include <ql/indexes/inflation/ukrpi.hpp>
+#include <ql/cashflows/capflooredinflationcoupon.hpp>
+/* removed #include <ql/pricingengines/inflation/interpolatedyoystatecapfloorengine.hpp>: no such header in the library */
+#include <ql/handle.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2024);
+        auto index = ext::make_shared<UKRPI>(false);
+        auto coupon = ext::make_shared<CappedFlooredYoYInflationCoupon>(
+            Date(15, January, 2024), 1000000.0, Date(15, January, 2023), Date(15, January, 2024), 0,
+            index, Period(2, Months), CPI::Flat,
+            Actual365Fixed(), 1.0, 0.0,
+            Null<Rate>(), 0.01
+        );
+
+        auto pricer = ext::make_shared<YoYInflationCapFloorEngine>(
+            Handle<YoYInflationCapFloorTermStructure>()
+        );
+        coupon->setPricer(pricer);
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Floored-only Rate: " << coupon->rate() << std::endl;
+        std::cout << "Is Capped: " << coupon->isCapped() << std::endl;
+        std::cout << "Is Floored: " << coupon->isFloored() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_16.cpp (compile)
+Intent: Test amount() and date methods on CappedFlooredYoYInflationCoupon.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_16.cpp:29:40: error: ‘YoYInflationCapFloorEngine’ was not declared in this scope
+gen_16.cpp:30:20: error: ‘YoYInflationCapFloorTermStructure’ was not declared in this scope
+gen_16.cpp:30:53: error: template argument 1 is invalid
+from errors.hpp:29,
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::UKRPI::UKRPI(bool)’
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::CappedFlooredYoYInflationCoupon::CappedFlooredYoYInflationCoupon(QuantLib::Date, double, QuantLib::Date, QuantLib::Date, int, boost::shared_ptr<QuantLib::UKRPI>&, QuantLib::Period, QuantLib::CPI::InterpolationType, Quan
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/indexes/inflationindex.hpp>
+#include <ql/indexes/inflation/ukrpi.hpp>
+#include <ql/cashflows/capflooredinflationcoupon.hpp>
+/* removed #include <ql/pricingengines/inflation/interpolatedyoystatecapfloorengine.hpp>: no such header in the library */
+#include <ql/handle.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2024);
+        auto index = ext::make_shared<UKRPI>(false);
+        auto coupon = ext::make_shared<CappedFlooredYoYInflationCoupon>(
+            Date(15, January, 2024), 1000000.0, Date(15, January, 2023), Date(15, January, 2024), 0,
+            index, Period(2, Months), CPI::Flat,
+            Actual365Fixed(), 1.0, 0.0,
+            0.05, 0.01
+        );
+
+        auto pricer = ext::make_shared<YoYInflationCapFloorEngine>(
+            Handle<YoYInflationCapFloorTermStructure>()
+        );
+        coupon->setPricer(pricer);
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Amount: " << coupon->amount() << std::endl;
+        std::cout << "Date: " << coupon->date() << std::endl;
+        std::cout << "Accrual Start: " << coupon->accrualStartDate() << std::endl;
+        std::cout << "Accrual End: " << coupon->accrualEndDate() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_17.cpp (compile)
+Intent: Test capped YoY inflation coupon with different CPI interpolation types.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_17.cpp:29:40: error: ‘YoYInflationCapFloorEngine’ was not declared in this scope
+gen_17.cpp:30:20: error: ‘YoYInflationCapFloorTermStructure’ was not declared in this scope
+gen_17.cpp:30:53: error: template argument 1 is invalid
+from errors.hpp:29,
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::UKRPI::UKRPI(bool)’
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::CappedFlooredYoYInflationCoupon::CappedFlooredYoYInflationCoupon(QuantLib::Date, double, QuantLib::Date, QuantLib::Date, int, boost::shared_ptr<QuantLib::UKRPI>&, QuantLib::Period, QuantLib::CPI::InterpolationType, Quan
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/indexes/inflationindex.hpp>
+#include <ql/indexes/inflation/ukrpi.hpp>
+#include <ql/cashflows/capflooredinflationcoupon.hpp>
+/* removed #include <ql/pricingengines/inflation/interpolatedyoystatecapfloorengine.hpp>: no such header in the library */
+#include <ql/handle.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2024);
+        auto index = ext::make_shared<UKRPI>(false);
+        auto coupon = ext::make_shared<CappedFlooredYoYInflationCoupon>(
+            Date(15, January, 2024), 1000000.0, Date(15, January, 2023), Date(15, January, 2024), 0,
+            index, Period(2, Months), CPI::Linear,
+            Actual365Fixed(), 1.0, 0.0,
+            0.05, 0.01
+        );
+
+        auto pricer = ext::make_shared<YoYInflationCapFloorEngine>(
+            Handle<YoYInflationCapFloorTermStructure>()
+        );
+        coupon->setPricer(pricer);
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Linear Interpolation Rate: " << coupon->rate() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_19.cpp (compile)
+Intent: Verify pricing sequence across a leg of multiple capped YoY inflation coupons sharing a single pricer instance.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_19.cpp:38:40: error: ‘YoYInflationCapFloorEngine’ was not declared in this scope
+gen_19.cpp:39:20: error: ‘YoYInflationCapFloorTermStructure’ was not declared in this scope
+gen_19.cpp:39:53: error: template argument 1 is invalid
+from errors.hpp:29,
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::UKRPI::UKRPI(bool)’
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::CappedFlooredYoYInflationCoupon::CappedFlooredYoYInflationCoupon(QuantLib::Date, double, QuantLib::Date, QuantLib::Date, int, boost::shared_ptr<QuantLib::UKRPI>&, QuantLib::Period, QuantLib::CPI::InterpolationType, Quan
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/schedule.hpp>
+#include <ql/time/calendars/nullcalendar.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/indexes/inflationindex.hpp>
+#include <ql/indexes/inflation/ukrpi.hpp>
+#include <ql/cashflows/capflooredinflationcoupon.hpp>
+/* removed #include <ql/pricingengines/inflation/interpolatedyoystatecapfloorengine.hpp>: no such header in the library */
+#include <ql/handle.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2024);
+        auto index = ext::make_shared<UKRPI>(false);
+        
+        auto c1 = ext::make_shared<CappedFlooredYoYInflationCoupon>(
+            Date(15, January, 2024), 1000000.0, Date(15, January, 2023), Date(15, January, 2024), 0,
+            index, Period(2, Months), CPI::Flat, Actual365Fixed(), 1.0, 0.0, 0.03, 0.01
+        );
+        auto c2 = ext::make_shared<CappedFlooredYoYInflationCoupon>(
+            Date(15, January, 2025), 1000000.0, Date(15, January, 2024), Date(15, January, 2025), 0,
+            index, Period(2, Months), CPI::Flat, Actual365Fixed(), 1.0, 0.0, 0.04, 0.01
+        );
+        auto c3 = ext::make_shared<CappedFlooredYoYInflationCoupon>(
+            Date(15, January, 2026), 1000000.0, Date(15, January, 2025), Date(15, January, 2026), 0,
+            index, Period(2, Months), CPI::Flat, Actual365Fixed(), 1.0, 0.0, 0.05, 0.01
+        );
+
+        auto pricer = ext::make_shared<YoYInflationCapFloorEngine>(
+            Handle<YoYInflationCapFloorTermStructure>()
+        );
+
+        c1->setPricer(pricer);
+        c2->setPricer(pricer);
+        c3->setPricer(pricer);
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "C1: " << c1->rate() << std::endl;
+        std::cout << "C3: " << c3->rate() << std::endl;
+        std::cout << "C2: " << c2->rate() << std::endl;
+        std::cout << "C1 again: " << c1->rate() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_20.cpp (compile)
+Intent: Test capped YoY inflation coupon with zero nominal edge case.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_20.cpp:29:40: error: ‘YoYInflationCapFloorEngine’ was not declared in this scope
+gen_20.cpp:30:20: error: ‘YoYInflationCapFloorTermStructure’ was not declared in this scope
+gen_20.cpp:30:53: error: template argument 1 is invalid
+from errors.hpp:29,
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::UKRPI::UKRPI(bool)’
+make_shared_object.hpp:257:5: error: no matching function for call to ‘QuantLib::CappedFlooredYoYInflationCoupon::CappedFlooredYoYInflationCoupon(QuantLib::Date, double, QuantLib::Date, QuantLib::Date, int, boost::shared_ptr<QuantLib::UKRPI>&, QuantLib::Period, QuantLib::CPI::InterpolationType, Quan
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/indexes/inflationindex.hpp>
+#include <ql/indexes/inflation/ukrpi.hpp>
+#include <ql/cashflows/capflooredinflationcoupon.hpp>
+/* removed #include <ql/pricingengines/inflation/interpolatedyoystatecapfloorengine.hpp>: no such header in the library */
+#include <ql/handle.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, January, 2024);
+        auto index = ext::make_shared<UKRPI>(false);
+        auto coupon = ext::make_shared<CappedFlooredYoYInflationCoupon>(
+            Date(15, January, 2024), 0.0, Date(15, January, 2023), Date(15, January, 2024), 0,
+            index, Period(2, Months), CPI::Flat,
+            Actual365Fixed(), 1.0, 0.0,
+            0.05, 0.01
+        );
+
+        auto pricer = ext::make_shared<YoYInflationCapFloorEngine>(
+            Handle<YoYInflationCapFloorTermStructure>()
+        );
+        coupon->setPricer(pricer);
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Zero nominal amount: " << coupon->amount() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Error: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_21.cpp (compile)
+Intent: Test CappedFlooredYoYInflationCoupon constructed with an underlying coupon and priced using a shared pricer, hitting the underlying_ != nullptr branch.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_21.cpp:38:40: error: ‘YoYInflationCapFloorEngine’ was not declared in this scope
+gen_21.cpp:38:67: error: no matching function for call to ‘make_shared<<expression error> >(QuantLib::Handle<QuantLib::YoYInflationTermStructure>)’
+from errors.hpp:29,
+gen_21.cpp:38:67: error: template argument 1 is invalid
+gen_21.cpp:38:67: error: template argument 1 is invalid
+gen_21.cpp:38:67: error: template argument 1 is invalid
+```
+Source:
+```cpp
+#include <ql/qldefines.hpp>
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/period.hpp>
+#include <ql/time/calendars/target.hpp>
+#include <ql/time/daycounters/actual365fixed.hpp>
+#include <ql/cashflows/yoyinflationcoupon.hpp>
+#include <ql/cashflows/capflooredinflationcoupon.hpp>
+#include <ql/indexes/inflationindex.hpp>
+#include <ql/indexes/inflation/ukrpi.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/termstructures/inflation/interpolatedzeroinflationcurve.hpp>
+/* removed #include <ql/pricingengines/inflation/yoyinflationcapfloorengines.hpp>: no such header in the library */
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        Settings::instance().evaluationDate() = Date(15, May, 2026);
+        Date startDate(15, May, 2025);
+        Date endDate(15, May, 2026);
+        Date paymentDate(17, May, 2026);
+
+        auto index = ext::make_shared<UKRPI>(false);
+        auto dayCounter = Actual365Fixed();
+
+        auto underlying = ext::make_shared<YoYInflationCoupon>(
+            paymentDate, 1000000.0, startDate, endDate, 0,
+            index, Period(2, Months), CPI::Flat, dayCounter, 1.0, 0.0);
+
+        auto cappedCoupon = ext::make_shared<CappedFlooredYoYInflationCoupon>(
+            underlying, 0.04, 0.01);
+
+        auto pricer = ext::make_shared<YoYInflationCapFloorEngine>(
+            Handle<YoYInflationTermStructure>());
+        cappedCoupon->setPricer(pricer);
+
+        std::cout << std::fixed << std::setprecision(10)
+                  << "Rate: " << cappedCoupon->rate() << std::endl;
+    } catch (std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

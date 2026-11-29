@@ -1,0 +1,857 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include only the specific QuantLib headers you use, not <ql/quantlib.hpp> (the umbrella header takes about 12 s to compile per program, a specific header under 1 s). Use namespace QuantLib. The library is linked for you.
+- Use exactly the header paths below; do not guess paths. Every class needs its own header (Settings, SimpleQuote and the term-structure classes are not pulled in by other headers). Header for each class:
+    ql/qldefines.hpp (Real, Rate, Size, Integer), ql/settings.hpp (Settings), ql/handle.hpp (Handle, RelinkableHandle), ql/quote.hpp (Quote), ql/quotes/simplequote.hpp (SimpleQuote), ql/interestrate.hpp (InterestRate), ql/compounding.hpp (Compounding), ql/money.hpp (Money), ql/exercise.hpp (EuropeanExercise, AmericanExercise, BermudanExercise), ql/math/array.hpp (Array), ql/math/matrix.hpp (Matrix)
+    time: ql/time/date.hpp (Date, Month), ql/time/period.hpp (Period), ql/time/weekday.hpp (Weekday), ql/time/frequency.hpp (Frequency), ql/time/businessdayconvention.hpp, ql/time/dategenerationrule.hpp, ql/time/schedule.hpp (Schedule, MakeSchedule), ql/time/calendars/<name>.hpp (target.hpp: TARGET, unitedstates.hpp, unitedkingdom.hpp, nullcalendar.hpp, ...), ql/time/daycounters/actual360.hpp, actual365fixed.hpp, actualactual.hpp, thirty360.hpp
+    currencies: ql/currencies/europe.hpp (EURCurrency, GBPCurrency, ...), ql/currencies/america.hpp (USDCurrency, ...)
+    yield curves: ql/termstructures/yieldtermstructure.hpp (YieldTermStructure), ql/termstructures/yield/flatforward.hpp (FlatForward), ql/termstructures/yield/zerocurve.hpp (ZeroCurve, InterpolatedZeroCurve), ql/termstructures/yield/discountcurve.hpp (DiscountCurve, InterpolatedDiscountCurve), ql/termstructures/yield/piecewiseyieldcurve.hpp (PiecewiseYieldCurve) with ql/termstructures/yield/bootstraptraits.hpp (Discount, ZeroYield, ForwardRate), ql/termstructures/yield/ratehelpers.hpp (DepositRateHelper, FraRateHelper, SwapRateHelper), ql/termstructures/yield/oisratehelper.hpp (OISRateHelper), ql/termstructures/yield/bondhelpers.hpp, ql/termstructures/yield/fittedbonddiscountcurve.hpp, ql/termstructures/yield/nonlinearfittingmethods.hpp (NelsonSiegelFitting, SvenssonFitting)
+    volatility: ql/termstructures/volatility/equityfx/blackconstantvol.hpp (BlackConstantVol), ql/termstructures/volatility/equityfx/blackvariancesurface.hpp, ql/termstructures/volatility/optionlet/constantoptionletvol.hpp (ConstantOptionletVolatility), ql/termstructures/volatility/capfloor/constantcapfloortermvol.hpp, ql/termstructures/volatility/swaption/swaptionconstantvol.hpp (ConstantSwaptionVolatility)
+    inflation: ql/indexes/inflationindex.hpp (ZeroInflationIndex, YoYInflationIndex), ql/indexes/inflation/euhicp.hpp (EUHICP), ql/indexes/inflation/ukrpi.hpp (UKRPI), ql/indexes/inflation/uscpi.hpp (USCPI), ql/termstructures/inflationtermstructure.hpp, ql/termstructures/inflation/interpolatedzeroinflationcurve.hpp, ql/termstructures/inflation/inflationhelpers.hpp, ql/instruments/inflationcapfloor.hpp (YoYInflationCapFloor), ql/instruments/cpiswap.hpp, ql/instruments/zerocouponinflationswap.hpp
+    indexes: ql/indexes/ibor/euribor.hpp (Euribor, Euribor3M, Euribor6M), ql/indexes/ibor/sofr.hpp (the class is Sofr, not SOFR), ql/indexes/ibor/estr.hpp (Estr), ql/indexes/ibor/eonia.hpp (Eonia), ql/indexes/ibor/fedfunds.hpp (FedFunds)
+    cash flows: ql/cashflows/cashflows.hpp (CashFlows), ql/cashflows/fixedratecoupon.hpp (FixedRateCoupon, FixedRateLeg), ql/cashflows/iborcoupon.hpp (IborCoupon, IborLeg), ql/cashflows/overnightindexedcoupon.hpp (OvernightIndexedCoupon, OvernightLeg), ql/cashflows/overnightindexedcouponpricer.hpp
+    instruments: ql/instruments/payoffs.hpp (PlainVanillaPayoff, PercentageStrikePayoff, ...), ql/instruments/vanillaoption.hpp, ql/instruments/europeanoption.hpp, ql/instruments/cliquetoption.hpp, ql/instruments/vanillaswap.hpp, ql/instruments/makevanillaswap.hpp, ql/instruments/overnightindexedswap.hpp, ql/instruments/makeois.hpp, ql/instruments/capfloor.hpp (CapFloor, Cap, Floor), ql/instruments/swaption.hpp, ql/instruments/bonds/fixedratebond.hpp, ql/instruments/bonds/zerocouponbond.hpp, ql/instruments/bonds/floatingratebond.hpp
+    processes and models: ql/processes/blackscholesprocess.hpp (GeneralizedBlackScholesProcess, BlackScholesMertonProcess, BlackScholesProcess), ql/processes/hestonprocess.hpp, ql/models/equity/hestonmodel.hpp
+    engines: ql/pricingengines/vanilla/analyticeuropeanengine.hpp, analytichestonengine.hpp, binomialengine.hpp, fdblackscholesvanillaengine.hpp (all under ql/pricingengines/vanilla/), ql/pricingengines/swap/discountingswapengine.hpp, ql/pricingengines/bond/discountingbondengine.hpp, ql/pricingengines/capfloor/blackcapfloorengine.hpp, ql/pricingengines/capfloor/bacheliercapfloorengine.hpp, ql/pricingengines/swaption/blackswaptionengine.hpp, ql/pricingengines/cliquet/analyticcliquetengine.hpp, ql/pricingengines/blackformula.hpp (blackFormula), ql/pricingengines/blackcalculator.hpp, ql/pricingengines/bacheliercalculator.hpp
+    For a class not listed, use the header path shown in the diff or in the upstream tests above.
+- Smart pointers: QuantLib here uses Boost pointers. Use ext::shared_ptr and ext::make_shared for every QuantLib object, never std::shared_ptr or std::make_shared.
+- Do not use helpers from QuantLib's test suite (flatRate, flatVol, the fixtures, "utilities.hpp"): they are not in the library. Build curves and volatilities directly, e.g. ext::make_shared<FlatForward>(today, 0.03, Actual365Fixed()) and ext::make_shared<BlackConstantVol>(today, TARGET(), 0.20, Actual365Fixed()).
+- Always set the evaluation date first, e.g. Settings::instance().evaluationDate() = Date(15, January, 2026); never depend on today's date, which makes output change from day to day.
+- Print numbers with fixed precision (std::fixed << std::setprecision(10)) and dates with operator<<. std::setprecision needs #include <iomanip>; include every standard header you use (<iostream>, <iomanip>, <vector>, <string>, ...), since QuantLib headers do not pull them in reliably.
+- Format: real line breaks in the code, each #include on its own line. Write comments as /* ... */, never //.
+- Prefer analytic and lattice/finite-difference pricing engines. Do not use Monte Carlo engines (slow, and their output depends on seeds and thread counts).
+- Wrap calls that may fail in try/catch (std::exception& e) and print e.what() instead of crashing.
+
+[user]
+# Pull request #3064: Optimize historical fixing lookup in overnight coupon pricers
+
+## Description
+## Summary
+
+This change reduces repeated historical fixing lookups in the overnight coupon pricers.
+
+The historical-fixing loops in `CompoundingOvernightIndexedCouponPricer::compute()` and `ArithmeticAveragedOvernightIndexedCouponPricer::averageRate()` process fixing dates in chronological order. Previously, each fixing date was looked up independently in the ordered `TimeSeries` container.
+
+The implementation performs an initial `lower_bound()` lookup and then advances through the historical fixing series using a forward iterator.
+
+## Implementation
+
+- Add a const `TimeSeries::lower_bound()` accessor for containers that support ordered lookup.
+- Constrain the accessor using SFINAE so it is unavailable for containers without `lower_bound()`, preserving compatibility with unordered `TimeSeries` containers.
+- Replace repeated historical map lookups in both overnight coupon pricers with ordered iterator traversal.
+- Preserve the existing missing-fixing error handling through `QL_REQUIRE`.
+- Leave today's fixing and forecast-fixing paths unchanged.
+
+## Tests
+
+Added tests covering:
+
+- `TimeSeries::lower_bound()` for empty, before-first, exact-match, between-entry, and after-last lookups.
+- Compile-time availability for ordered containers and unavailability for unordered containers.
+- Historical arithmetic-averaged overnight coupon rates.
+- Missing historical fixings in both compounded and arithmetic-averaged overnight coupons.
+
+Validation performed:
+
+- `TimeSeriesTests`: 7 test cases passed.
+- `OvernightIndexedCouponTests`: 47 test cases passed.
+- `OvernightIndexedSwapTests`: 25 test cases passed.
+- Total: 79 targeted test cases passed.
+- `git diff --check`: passed.
+
+## Performance
+
+A local synthetic microbenchmark compared the baseline and modified implementations across:
+
+- Historical periods of 1, 5, and 20 years.
+- Coupon workloads containing 21, 126, and 231 observations.
+- Both compounded and arithmetic-averaged overnight coupons.
+
+Each measurement used 21 repetitions, with 100 valuations per sample after warm-up. Two runs were performed with the execution order reversed.
+
+The modified implementation was faster in every tested workload. Observed median speedups ranged from approximately 1.2x to 4.1x, depending on the workload. Baseline and modified implementations produced identical output checksums.
+
+These measurements concern historical coupon-pricer calculations and should not be interpreted as end-to-end OIS swap or portfolio valuation speedups.
+
+## Scope
+
+This is an incremental optimization of historical fixing lookup. It does not introduce a compounded-fixing cache or eliminate the per-fixing traversal and compounding work proposed in the original issue.
+
+Refs #1653
+
+## Commit message
+
+
+## Discussion before merge
+- boring-cyborg[bot]: Thanks for opening this pull request!  It might take a while before we look at it, so don't worry if there seems to be no feedback.  We'll get to it.
+- CLAassistant: [![CLA assistant check](https://cla-assistant.io/pull/badge/signed)](https://cla-assistant.io/lballabio/QuantLib?pullRequest=3064) <br/>All committers have signed the CLA.
+- coveralls: [![Coverage Status](https://coveralls.io/builds/83079022/badge)](https://coveralls.io/builds/83079022)
+
+coverage: 79.753% (+0.009%) from 79.744% — **akshatsinghrajawat:issue-1653-iterator-optimization** into **lballabio:master**
+
+## Changed functions (from changes.py)
+- QuantLib::CompoundingOvernightIndexedCouponPricer::compute(const Date &) (private); reached from the public API through: QuantLib::CompoundingOvernightIndexedCouponPricer::averageRate(const Date &), QuantLib::CompoundingOvernightIndexedCouponPricer::effectiveIndexFixing(), QuantLib::CompoundingOvernightIndexedCouponPricer::effectiveSpread(), QuantLib::CompoundingOvernightIndexedCouponPricer::swapletRate()
+- QuantLib::ArithmeticAveragedOvernightIndexedCouponPricer::averageRate(const Date &) (public)
+- QuantLib::TimeSeries::lower_bound(const Date &) (public)
+- QuantLib::TimeSeries (public)
+- QuantLib::TimeSeries::rend() (public)
+
+## Declarations in the changed headers (after the change, comments removed)
+### ql/cashflows/overnightindexedcouponpricer.hpp
+```cpp
+#ifndef quantlib_overnight_indexed_coupon_pricer_hpp
+#define quantlib_overnight_indexed_coupon_pricer_hpp
+#include <ql/cashflows/couponpricer.hpp>
+#include <ql/cashflows/floatingratecoupon.hpp>
+#include <ql/cashflows/overnightindexedcoupon.hpp>
+#include <utility>
+namespace QuantLib {
+    class OptionletVolatilityStructure;
+    class OvernightIndexedCouponPricer : public FloatingRateCouponPricer {
+      using FloatingRateCouponPricer::capletRate;
+      using FloatingRateCouponPricer::floorletRate;
+      public:
+        explicit OvernightIndexedCouponPricer(
+          Handle<OptionletVolatilityStructure> v = Handle<OptionletVolatilityStructure>(),
+          bool effectiveVolatilityInput = false);
+        void initialize(const FloatingRateCoupon& coupon) override;
+        void setCapletVolatility(
+                            const Handle<OptionletVolatilityStructure>& v =
+                                    Handle<OptionletVolatilityStructure>()) {
+            unregisterWith(capletVol_);
+            capletVol_ = v;
+            registerWith(capletVol_);
+            update();
+        }
+        const Handle<OptionletVolatilityStructure>& capletVolatility() const {
+            return capletVol_;
+        }
+        void setEffectiveVolatilityInput(const bool effectiveVolatilityInput) {
+            effectiveVolatilityInput_ = effectiveVolatilityInput;
+        }
+        bool effectiveVolatilityInput() const;
+        virtual Real effectiveCapletVolatility() const;
+        virtual Real effectiveFloorletVolatility() const;
+        virtual Rate capletRate(Rate effectiveCap, bool dailyCapFloor) const = 0;
+        virtual Rate floorletRate(Rate effectiveCap, bool dailyCapFloor) const = 0;
+        virtual Rate averageRate(const Date& date) const = 0;
+      protected:
+        const OvernightIndexedCoupon* coupon_ = nullptr;
+        Handle<OptionletVolatilityStructure> capletVol_;
+        bool effectiveVolatilityInput_ = false;
+        mutable Real effectiveCapletVolatility_ = Null<Real>();
+        mutable Real effectiveFloorletVolatility_ = Null<Real>();
+    };
+    class CompoundingOvernightIndexedCouponPricer : public OvernightIndexedCouponPricer {
+      public:
+        explicit CompoundingOvernightIndexedCouponPricer(
+          Handle<OptionletVolatilityStructure> v = Handle<OptionletVolatilityStructure>(),
+          bool effectiveVolatilityInput = false);
+        Rate swapletRate() const override;
+        Real swapletPrice() const override { QL_FAIL("swapletPrice not available"); }
+        Real capletPrice(Rate) const override { QL_FAIL("capletPrice not available"); }
+        Rate capletRate(Rate) const override { QL_FAIL("capletRate not available"); }
+        Real floorletPrice(Rate) const override { QL_FAIL("floorletPrice not available"); }
+        Rate floorletRate(Rate) const override { QL_FAIL("floorletRate not available"); }
+        Rate capletRate([[maybe_unused]] Rate effectiveCap, [[maybe_unused]] bool dailyCapFloor) const override {
+          QL_FAIL("CompoundingOvernightIndexedCouponPricer::capletRate(Rate, bool) not implemented");
+        }
+        Rate floorletRate([[maybe_unused]] Rate effectiveCap, [[maybe_unused]] bool dailyCapFloor) const override {
+          QL_FAIL("CompoundingOvernightIndexedCouponPricer::floorletRate(Rate, bool) not implemented");
+        }
+        Rate averageRate(const Date& date) const override;
+        Rate effectiveSpread() const;
+        Rate effectiveIndexFixing() const;
+      protected:
+        std::tuple<Rate, Spread, Rate> compute(const Date& date) const;
+        mutable Real swapletRate_, effectiveSpread_, effectiveIndexFixing_;
+    };
+    class ArithmeticAveragedOvernightIndexedCouponPricer : public OvernightIndexedCouponPricer {
+      public:
+        explicit ArithmeticAveragedOvernightIndexedCouponPricer(
+            Real meanReversion = 0.03,
+            Real volatility = 0.00,
+            bool byApprox = false,
+            Handle<OptionletVolatilityStructure> v = Handle<OptionletVolatilityStructure>(),
+            const bool effectiveVolatilityInput = false)
+        : OvernightIndexedCouponPricer(std::move(v), effectiveVolatilityInput),
+         byApprox_(byApprox), mrs_(meanReversion), vol_(volatility) {}
+        explicit ArithmeticAveragedOvernightIndexedCouponPricer(
+            bool byApprox)
+        : ArithmeticAveragedOvernightIndexedCouponPricer(0.03, 0.0, byApprox) {}
+        Rate swapletRate() const override;
+        Real swapletPrice() const override { QL_FAIL("swapletPrice not available"); }
+        Real capletPrice(Rate) const override { QL_FAIL("capletPrice not available"); }
+        Rate capletRate(Rate) const override { QL_FAIL("capletRate not available"); }
+        Real floorletPrice(Rate) const override { QL_FAIL("floorletPrice not available"); }
+        Rate floorletRate(Rate) const override { QL_FAIL("floorletRate not available"); }
+        Rate capletRate([[maybe_unused]] Rate effectiveCap, [[maybe_unused]] bool dailyCapFloor) const override {
+          QL_FAIL("ArithmeticAveragedOvernightIndexedCouponPricer::capletRate(Rate, bool) not implemented");
+        }
+        Rate floorletRate([[maybe_unused]] Rate effectiveCap, [[maybe_unused]] bool dailyCapFloor) const override {
+          QL_FAIL("ArithmeticAveragedOvernightIndexedCouponPricer::floorletRate(Rate, bool) not implemented");
+        }
+        Rate averageRate(const Date& date) const override;
+      protected:
+        Real convAdj1(Time ts, Time te) const;
+        Real convAdj2(Time ts, Time te) const;
+        bool byApprox_;
+        Real mrs_;
+        Real vol_;
+    };
+}
+#endif
+```
+### ql/timeseries.hpp
+```cpp
+#ifndef quantlib_timeseries_hpp
+#define quantlib_timeseries_hpp
+#include <ql/time/date.hpp>
+#include <ql/utilities/null.hpp>
+#include <ql/errors.hpp>
+#include <boost/iterator/transform_iterator.hpp>
+#include <functional>
+#include <iterator>
+#include <algorithm>
+#include <map>
+#include <vector>
+#include <type_traits>
+#include <utility>
+namespace QuantLib {
+    template <class T, class Container = std::map<Date, T> >
+    class TimeSeries {
+      public:
+        typedef Date key_type;
+        typedef T value_type;
+      private:
+        mutable Container values_;
+      public:
+        TimeSeries() = default;
+        template <class DateIterator, class ValueIterator>
+        TimeSeries(DateIterator dBegin, DateIterator dEnd,
+                   ValueIterator vBegin) {
+            while (dBegin != dEnd)
+                values_[*(dBegin++)] = *(vBegin++);
+        }
+        template <class ValueIterator>
+        TimeSeries(const Date& firstDate,
+                   ValueIterator begin, ValueIterator end) {
+            Date d = firstDate;
+            while (begin != end)
+                values_[d++] = *(begin++);
+        }
+        Date firstDate() const;
+        Date lastDate() const;
+        Size size() const;
+        bool empty() const;
+        T operator[](const Date& d) const {
+            auto found = values_.find(d);
+            if (found == values_.cend())
+                return Null<T>();
+            return found->second;
+        }
+        T& operator[](const Date& d) {
+            auto found = values_.insert(std::pair<Date, T>(d, Null<T>())).first;
+            return found->second;
+        }
+        typedef typename Container::const_iterator const_iterator;
+        typedef typename const_iterator::iterator_category iterator_category;
+        template <class container, class iterator_category>
+        struct reverse {
+            typedef std::reverse_iterator<typename container::const_iterator>
+                                                       const_reverse_iterator;
+            reverse(const container& c) : c_(c) {}
+            const_reverse_iterator rbegin() const {
+                return const_reverse_iterator(c_.end());
+            }
+            const_reverse_iterator rend() const {
+                return const_reverse_iterator(c_.begin());
+            }
+            const container& c_;
+        };
+        template <class container>
+        struct reverse<container, std::bidirectional_iterator_tag> {
+            typedef typename container::const_reverse_iterator
+                                                       const_reverse_iterator;
+            reverse(const container& c) : c_(c) {}
+            const_reverse_iterator rbegin() const { return c_.rbegin(); }
+            const_reverse_iterator rend() const { return c_.rend(); }
+            const container& c_;
+        };
+        typedef std::conditional_t<
+                std::is_same_v<iterator_category, std::bidirectional_iterator_tag> ||
+                std::is_base_of_v<std::bidirectional_iterator_tag, iterator_category>,
+            std::bidirectional_iterator_tag, std::input_iterator_tag> enable_reverse;
+        typedef typename
+        reverse<Container, enable_reverse>::const_reverse_iterator
+                                                       const_reverse_iterator;
+        const_iterator cbegin() const;
+        const_iterator cend() const;
+        const_iterator begin() const { return cbegin(); }
+        const_iterator end() const { return cend(); }
+        const_reverse_iterator crbegin() const {
+            return reverse<Container, enable_reverse>(values_).rbegin();
+        }
+        const_reverse_iterator crend() const {
+            return reverse<Container, enable_reverse>(values_).rend();
+        }
+        const_reverse_iterator rbegin() const { return crbegin(); }
+        const_reverse_iterator rend() const { return crend(); }
+        template <class C = Container,
+                  std::enable_if_t<std::is_same_v<C, Container>, int> = 0>
+        auto lower_bound(const Date& d) const
+            -> decltype(std::declval<const C&>().lower_bound(
+                std::declval<const Date&>())) {
+            return std::as_const(values_).lower_bound(d);
+        }
+      private:
+        typedef typename Container::value_type container_value_type;
+        typedef std::function<Date(const container_value_type&)>
+                                                              projection_time;
+        typedef std::function<T(const container_value_type&)>
+                                                             projection_value;
+      public:
+        const_iterator find(const Date&);
+        std::vector<Date> dates() const;
+        std::vector<T> values() const;
+      private:
+        static const Date& get_time (const container_value_type& v) {
+            return v.first;
+        }
+        static const T& get_value (const container_value_type& v) {
+            return v.second;
+        }
+    };
+    template <class T, class C>
+    inline Date TimeSeries<T,C>::firstDate() const {
+        QL_REQUIRE(!values_.empty(), "empty timeseries");
+        return values_.begin()->first;
+    }
+    template <class T, class C>
+    inline Date TimeSeries<T,C>::lastDate() const {
+        QL_REQUIRE(!values_.empty(), "empty timeseries");
+        return rbegin()->first;
+    }
+    template <class T, class C>
+    inline Size TimeSeries<T,C>::size() const {
+        return values_.size();
+    }
+    template <class T, class C>
+    inline bool TimeSeries<T,C>::empty() const {
+        return values_.empty();
+    }
+    template <class T, class C>
+    inline typename TimeSeries<T,C>::const_iterator
+    TimeSeries<T,C>::cbegin() const {
+        return values_.begin();
+    }
+    template <class T, class C>
+    inline typename TimeSeries<T,C>::const_iterator
+    TimeSeries<T,C>::cend() const {
+        return values_.end();
+    }
+    template <class T, class C>
+    inline typename TimeSeries<T,C>::const_iterator
+    TimeSeries<T,C>::find(const Date& d
+[... truncated, 743 more characters]
+```
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/ql/cashflows/overnightindexedcouponpricer.cpp b/ql/cashflows/overnightindexedcouponpricer.cpp
+index c5290f1c0..c959cf640 100644
+--- a/ql/cashflows/overnightindexedcouponpricer.cpp
++++ b/ql/cashflows/overnightindexedcouponpricer.cpp
+@@ -127,10 +127,22 @@ namespace QuantLib {
+ 
+         Real compoundFactor = 1.0, compoundFactorWithoutSpread = 1.0;
+ 
++        auto pastFixingIt = (i < n && fixingDates[i] < today)
++                                ? pastFixings.lower_bound(fixingDates[i])
++                                : pastFixings.cend();
++        const auto pastFixingsEnd = pastFixings.cend();
++
+         // already fixed part
+         while (i < n && fixingDates[i] < today) {
+             // rate must have been fixed
+-            Rate fixing = pastFixings[fixingDates[i]];
++            while (pastFixingIt != pastFixingsEnd &&
++                   pastFixingIt->first < fixingDates[i]) {
++                ++pastFixingIt;
++            }
++            Rate fixing = (pastFixingIt != pastFixingsEnd &&
++                           pastFixingIt->first == fixingDates[i])
++                              ? pastFixingIt->second
++                              : Null<Real>();
+             QL_REQUIRE(fixing != Null<Real>(),
+                        "Missing " << index->name() << " fixing for " << fixingDates[i]);
+             const auto [gf, gfSpread] = growthFactor(fixing, i);
+@@ -247,9 +259,21 @@ namespace QuantLib {
+ 
+         // already fixed part
+         Date today = Settings::instance().evaluationDate();
++        auto pastFixingIt = (i < n && fixingDates[i] < today)
++                                ? pastFixings.lower_bound(fixingDates[i])
++                                : pastFixings.cend();
++        const auto pastFixingsEnd = pastFixings.cend();
++
+         while (i < n && fixingDates[i] < today) {
+             // rate must have been fixed
+-            Rate pastFixing = pastFixings[fixingDates[i]];
++            while (pastFixingIt != pastFixingsEnd &&
++                   pastFixingIt->first < fixingDates[i]) {
++                ++pastFixingIt;
++            }
++            Rate pastFixing = (pastFixingIt != pastFixingsEnd &&
++                               pastFixingIt->first == fixingDates[i])
++                                  ? pastFixingIt->second
++                                  : Null<Real>();
+             QL_REQUIRE(pastFixing != Null<Real>(),
+                        "Missing " << index->name() << " fixing for " << fixingDates[i]);
+             Time span = (date >= interestDates[i + 1] ?
+diff --git a/ql/timeseries.hpp b/ql/timeseries.hpp
+index 4d5d3e04f..e16182de9 100644
+--- a/ql/timeseries.hpp
++++ b/ql/timeseries.hpp
+@@ -35,6 +35,7 @@
+ #include <map>
+ #include <vector>
+ #include <type_traits>
++#include <utility>
+ 
+ namespace QuantLib {
+ 
+@@ -165,6 +166,15 @@ namespace QuantLib {
+         }
+         const_reverse_iterator rbegin() const { return crbegin(); }
+         const_reverse_iterator rend() const { return crend(); }
++
++        //! returns an iterator to the first entry with date not earlier than \p d
++        template <class C = Container,
++                  std::enable_if_t<std::is_same_v<C, Container>, int> = 0>
++        auto lower_bound(const Date& d) const
++            -> decltype(std::declval<const C&>().lower_bound(
++                std::declval<const Date&>())) {
++            return std::as_const(values_).lower_bound(d);
++        }
+         //@}
+ 
+       private:
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit 2be70828d that use the changed code.
+// Names searched (test lines using each): averageRate (0), lower_bound (0), TimeSeries (19), rend (3), effectiveIndexFixing (0), effectiveSpread (0), swapletRate (0), compute (10)
+
+// ---- test-suite/cashflows.cpp:150-174  (uses: rend)
+        {today, true, today - 10, today, 10.0, 50.0},
+        {today, false, today, today + 10, 50.0, 90.0},
+        {today + 1, true, today, today + 10, 50.0, 90.0},
+        {today + 10, true, today, today + 10, 50.0, 90.0},
+        {today + 10, false, today + 10, Date(), 90.0, 0.0},
+        {today + 11, true, today + 10, Date(), 90.0, 0.0}
+    };
+    for (const auto& test : cases) {
+        BOOST_TEST_CONTEXT("settlement=" << test.settlement << ", include=" << test.include) {
+            auto previous = CashFlows::previousCashFlow(leg, test.include, test.settlement);
+            auto next = CashFlows::nextCashFlow(leg, test.include, test.settlement);
+            if (test.previous == Date()) {
+                BOOST_CHECK(previous == leg.rend());
+            } else {
+                BOOST_REQUIRE(previous != leg.rend());
+                BOOST_CHECK_EQUAL((*previous)->date(), test.previous);
+            }
+            if (test.next == Date()) {
+                BOOST_CHECK(next == leg.end());
+            } else {
+                BOOST_REQUIRE(next != leg.end());
+                BOOST_CHECK_EQUAL((*next)->date(), test.next);
+            }
+            BOOST_CHECK_EQUAL(CashFlows::previousCashFlowDate(leg, test.include, test.settlement),
+                              test.previous);
+
+// ---- test-suite/cashflows.cpp:181-201  (uses: rend)
+            BOOST_CHECK_EQUAL(CashFlows::isExpired(leg, test.include, test.settlement),
+                              test.next == Date());
+        }
+    }
+    for (bool include : {false, true}) {
+        Settings::instance().includeReferenceDateEvents() = include;
+        BOOST_CHECK_EQUAL(CashFlows::previousCashFlowDate(leg), include ? today - 10 : today);
+        BOOST_CHECK_EQUAL(CashFlows::nextCashFlowDate(leg), include ? today : today + 10);
+        BOOST_CHECK_EQUAL(CashFlows::previousCashFlowAmount(leg), include ? 10.0 : 50.0);
+        BOOST_CHECK_EQUAL(CashFlows::nextCashFlowAmount(leg), include ? 50.0 : 90.0);
+        BOOST_CHECK(!CashFlows::isExpired(leg));
+        Leg empty;
+        BOOST_CHECK(CashFlows::previousCashFlow(empty, include) == empty.rend());
+        BOOST_CHECK(CashFlows::nextCashFlow(empty, include) == empty.end());
+        BOOST_CHECK_EQUAL(CashFlows::previousCashFlowDate(empty, include), Date());
+        BOOST_CHECK_EQUAL(CashFlows::nextCashFlowDate(empty, include), Date());
+        BOOST_CHECK_EQUAL(CashFlows::previousCashFlowAmount(empty, include), 0.0);
+        BOOST_CHECK_EQUAL(CashFlows::nextCashFlowAmount(empty, include), 0.0);
+        BOOST_CHECK(CashFlows::isExpired(empty, include));
+    }
+}
+
+// ---- test-suite/timeseries.cpp:35-63  (uses: TimeSeries)
+BOOST_AUTO_TEST_CASE(testConstruction) {
+
+    BOOST_TEST_MESSAGE("Testing time series construction...");
+
+    TimeSeries<Real> ts;
+    ts[Date(25, March, 2005)] = 1.2;
+    ts[Date(29, March, 2005)] = 2.3;
+    ts[Date(15, March, 2005)] = 0.3;
+
+    auto cur = ts.begin();
+    if (cur->first != Date(15, March, 2005)) {
+        BOOST_ERROR("date does not match");
+    }
+    if (cur->second != 0.3) {
+        BOOST_ERROR("value does not match");
+    }
+
+    ts[Date(15, March, 2005)] = 4.0;
+    cur = ts.begin();
+    if (cur->second != 4.0) {
+        BOOST_ERROR("replaced value does not match" << cur->second << "\n");
+    }
+
+    ts[Date(15, March, 2005)] = 3.5;
+
+    if (cur->second != 3.5) {
+        BOOST_ERROR("set value operator not match" << cur->second << "\n");
+    }
+}
+
+// ---- test-suite/timeseries.cpp:65-80  (uses: TimeSeries)
+BOOST_AUTO_TEST_CASE(testIntervalPrice) {
+    BOOST_TEST_MESSAGE("Testing time series interval price...");
+
+    std::vector<Date> date = {Date(25, March, 2005), Date(29, March, 2005)};
+
+    std::vector<Real> open = {1.3, 2.3},
+                      close = {2.3, 3.4},
+                      high = {3.4, 3.5},
+                      low = {3.4, 3.2};
+
+    TimeSeries<IntervalPrice> tsiq = IntervalPrice::makeSeries(date,
+                                                               open,
+                                                               close,
+                                                               high,
+                                                               low);
+}
+
+// ---- test-suite/cms.cpp:509-533  (uses: compute)
+                          CmsMarketCalibration::reversionTransformInverse(0.01)),
+                      0.01, 1e-12);
+
+    for (CmsMarketCalibration::CalibrationType calibrationType : {
+             CmsMarketCalibration::OnSpread,
+             CmsMarketCalibration::OnPrice,
+             CmsMarketCalibration::OnForwardCmsPrice}) {
+        CmsMarketCalibration calibration(vars.SabrVolCube1, cmsMarket, weights,
+                                         calibrationType);
+        Array guess(2);
+        guess[0] = 0.5;
+        guess[1] = 0.01;
+        Array result = calibration.compute(endCriteria, method, guess, false);
+        BOOST_CHECK_EQUAL(result.size(), 2);
+        BOOST_CHECK(result[0] > 0.0 && result[0] < 1.0);
+        BOOST_CHECK(result[1] >= 0.0);
+        BOOST_CHECK(std::isfinite(calibration.error()));
+        BOOST_CHECK(calibration.error() < 1.0);
+    }
+
+    CmsMarketCalibration fixedCalibration(vars.SabrVolCube1, cmsMarket, weights,
+                                           CmsMarketCalibration::OnSpread);
+    Array fixedGuess(2);
+    fixedGuess[0] = 0.5;
+    fixedGuess[1] = 0.01;
+
+// ---- test-suite/cms.cpp:560-580  (uses: compute)
+    BOOST_CHECK_EQUAL(freeParametricResult.rows(), 3);
+    BOOST_CHECK_EQUAL(freeParametricResult.columns(), 2);
+    BOOST_CHECK(freeParametricResult[0][1] >= 0.0);
+
+    BOOST_CHECK_THROW(CmsMarketCalibration(vars.SabrVolCube1, cmsMarket,
+                                           Matrix(2, 1, 1.0),
+                                           CmsMarketCalibration::OnSpread),
+                      Error);
+    BOOST_CHECK_THROW(CmsMarketCalibration(vars.SabrVolCube1, cmsMarket,
+                                           Matrix(1, 2, 1.0),
+                                           CmsMarketCalibration::OnSpread),
+                      Error);
+    BOOST_CHECK_THROW(fixedCalibration.compute(endCriteria, method, Array(1, 0.5), false),
+                      Error);
+    BOOST_CHECK_THROW(fixedCalibration.compute(endCriteria, method, Matrix(5, 1, 0.5),
+                                               true, 0.01),
+                      Error);
+    BOOST_CHECK_THROW(fixedCalibration.computeParametric(
+                          endCriteria, method, Matrix(2, 1, 0.5), true, 0.01),
+                      Error);
+}
+
+# Programs to repair
+
+## gen_18.cpp (detect)
+Intent: Verify TimeSeries::lower_bound returns the exact iterator when query date matches an entry precisely.
+DETECTION REWRITE. The program fails to compile against the OLD library because the API or type it uses is not accepted there; it compiles against the NEW one. Rewrite it so it compiles against both. Check whether the expression is well-formed with the detection idiom (std::void_t or requires), print that result, and use the expression ONLY inside a function template that depends on the types involved, guarded by `if constexpr`. This matters: `if constexpr` in a plain function such as main() does NOT discard the other branch, so the old library would still fail to compile. Call that function template from main. When the expression is supported, exercise it fully (print every result, wrap throwing calls in try/catch). Keep the same types and inputs. Skeleton:
+```cpp
+template <class J, class K, class = void> struct can_use : std::false_type {};
+template <class J, class K>
+struct can_use<J, K, std::void_t<decltype(std::declval<J&>()[std::declval<K>()])>> : std::true_type {};
+template <class J, class K> void probe(J& j, K&& k) {
+    std::cout << "supported: " << can_use<J, K>::value << "\n";
+    if constexpr (can_use<J, K>::value) { /* use j[k] here, print results */ }
+}
+```
+(Replace the decltype expression with the one under test.)
+Compiler errors:
+```
+gen_18.cpp:17:22: error: ‘class QuantLib::TimeSeries<double>’ has no member named ‘lower_bound’
+```
+Source:
+```cpp
+#include <ql/timeseries.hpp>
+#include <ql/time/date.hpp>
+#include <ql/qldefines.hpp>
+#include <iostream>
+#include <iomanip>
+
+int main() {
+    try {
+        QuantLib::TimeSeries<double> ts;
+        QuantLib::Date targetDate(15, QuantLib::January, 2026);
+        ts[QuantLib::Date(10, QuantLib::January, 2026)] = 1.0;
+        ts[targetDate] = 2.0;
+        ts[QuantLib::Date(20, QuantLib::January, 2026)] = 3.0;
+
+        auto it = ts.lower_bound(targetDate);
+        std::cout << std::fixed << std::setprecision(6);
+        std::cout << "Exact match key: " << it->first << " value: " << it->second << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_21.cpp (detect)
+Intent: Exercise TimeSeries::lower_bound template SFINAE constraint explicitly using a custom ordered map container type.
+DETECTION REWRITE. The program fails to compile against the OLD library because the API or type it uses is not accepted there; it compiles against the NEW one. Rewrite it so it compiles against both. Check whether the expression is well-formed with the detection idiom (std::void_t or requires), print that result, and use the expression ONLY inside a function template that depends on the types involved, guarded by `if constexpr`. This matters: `if constexpr` in a plain function such as main() does NOT discard the other branch, so the old library would still fail to compile. Call that function template from main. When the expression is supported, exercise it fully (print every result, wrap throwing calls in try/catch). Keep the same types and inputs. Skeleton:
+```cpp
+template <class J, class K, class = void> struct can_use : std::false_type {};
+template <class J, class K>
+struct can_use<J, K, std::void_t<decltype(std::declval<J&>()[std::declval<K>()])>> : std::true_type {};
+template <class J, class K> void probe(J& j, K&& k) {
+    std::cout << "supported: " << can_use<J, K>::value << "\n";
+    if constexpr (can_use<J, K>::value) { /* use j[k] here, print results */ }
+}
+```
+(Replace the decltype expression with the one under test.)
+Compiler errors:
+```
+gen_21.cpp:17:22: error: ‘class QuantLib::TimeSeries<double, std::map<QuantLib::Date, double> >’ has no member named ‘lower_bound’
+```
+Source:
+```cpp
+#include <ql/timeseries.hpp>
+#include <ql/time/date.hpp>
+#include <iostream>
+#include <iomanip>
+#include <map>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        TimeSeries<Real, std::map<Date, Real>> ts;
+        ts[Date(1, January, 2024)] = 0.05;
+        ts[Date(15, January, 2024)] = 0.06;
+
+        auto it = ts.lower_bound(Date(10, January, 2024));
+        if (it != ts.end()) {
+            std::cout << std::fixed << std::setprecision(6) << "Found date: " << it->first << " value: " << it->second << std::endl;
+        } else {
+            std::cout << "Not found" << std::endl;
+        }
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_22.cpp (detect)
+Intent: Exercise TimeSeries::lower_bound with return type deduction and trailing return type on standard map container.
+DETECTION REWRITE. The program fails to compile against the OLD library because the API or type it uses is not accepted there; it compiles against the NEW one. Rewrite it so it compiles against both. Check whether the expression is well-formed with the detection idiom (std::void_t or requires), print that result, and use the expression ONLY inside a function template that depends on the types involved, guarded by `if constexpr`. This matters: `if constexpr` in a plain function such as main() does NOT discard the other branch, so the old library would still fail to compile. Call that function template from main. When the expression is supported, exercise it fully (print every result, wrap throwing calls in try/catch). Keep the same types and inputs. Skeleton:
+```cpp
+template <class J, class K, class = void> struct can_use : std::false_type {};
+template <class J, class K>
+struct can_use<J, K, std::void_t<decltype(std::declval<J&>()[std::declval<K>()])>> : std::true_type {};
+template <class J, class K> void probe(J& j, K&& k) {
+    std::cout << "supported: " << can_use<J, K>::value << "\n";
+    if constexpr (can_use<J, K>::value) { /* use j[k] here, print results */ }
+}
+```
+(Replace the decltype expression with the one under test.)
+Compiler errors:
+```
+gen_22.cpp:16:22: error: ‘class QuantLib::TimeSeries<double>’ has no member named ‘lower_bound’
+```
+Source:
+```cpp
+#include <ql/timeseries.hpp>
+#include <ql/time/date.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        TimeSeries<Real> ts;
+        ts[Date(5, May, 2023)] = 1.23;
+        ts[Date(10, May, 2023)] = 4.56;
+
+        auto lb = ts.lower_bound(Date(7, May, 2023));
+        std::cout << std::fixed << std::setprecision(6) << "Lower bound date: " << lb->first << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_23.cpp (detect)
+Intent: Exercise TimeSeries::lower_bound returning an iterator that gets forwarded via decltype-constrained member functions.
+DETECTION REWRITE. The program fails to compile against the OLD library because the API or type it uses is not accepted there; it compiles against the NEW one. Rewrite it so it compiles against both. Check whether the expression is well-formed with the detection idiom (std::void_t or requires), print that result, and use the expression ONLY inside a function template that depends on the types involved, guarded by `if constexpr`. This matters: `if constexpr` in a plain function such as main() does NOT discard the other branch, so the old library would still fail to compile. Call that function template from main. When the expression is supported, exercise it fully (print every result, wrap throwing calls in try/catch). Keep the same types and inputs. Skeleton:
+```cpp
+template <class J, class K, class = void> struct can_use : std::false_type {};
+template <class J, class K>
+struct can_use<J, K, std::void_t<decltype(std::declval<J&>()[std::declval<K>()])>> : std::true_type {};
+template <class J, class K> void probe(J& j, K&& k) {
+    std::cout << "supported: " << can_use<J, K>::value << "\n";
+    if constexpr (can_use<J, K>::value) { /* use j[k] here, print results */ }
+}
+```
+(Replace the decltype expression with the one under test.)
+Compiler errors:
+```
+gen_23.cpp:18:21: error: ‘class QuantLib::TimeSeries<double>’ has no member named ‘lower_bound’
+gen_23.cpp:18:21: error: ‘class QuantLib::TimeSeries<double>’ has no member named ‘lower_bound’
+gen_23.cpp:18:46: error: ‘class QuantLib::TimeSeries<double>’ has no member named ‘lower_bound’
+gen_23.cpp:19:75: error: base operand of ‘->’ is not a pointer
+gen_23.cpp:19:95: error: base operand of ‘->’ is not a pointer
+```
+Source:
+```cpp
+#include <ql/timeseries.hpp>
+#include <ql/time/date.hpp>
+#include <iostream>
+#include <iomanip>
+
+using namespace QuantLib;
+
+int main() {
+    try {
+        TimeSeries<Real> ts;
+        Date d1(1, June, 2025);
+        Date d2(10, June, 2025);
+        ts[d1] = 0.01;
+        ts[d2] = 0.02;
+
+        decltype(ts.lower_bound(d1)) it = ts.lower_bound(Date(5, June, 2025));
+        std::cout << std::fixed << std::setprecision(6) << "Match: " << it->first << " " << it->second << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_29.cpp (compile)
+Intent: Verify CompoundingOvernightIndexedCouponPricer works when some fixings are historical and others rely on forecasting term structure.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_29.cpp:28:15: error: ‘class QuantLib::Sofr’ has no member named ‘addTimeSeries’; did you mean ‘timeSeries’?
+```
+Source:
+```cpp
+#include <ql/settings.hpp>
+#include <ql/time/date.hpp>
+#include <ql/time/schedule.hpp>
+#include <ql/time/calendars/target.hpp>
+#include <ql/time/daycounters/actual360.hpp>
+#include <ql/indexes/ibor/sofr.hpp>
+#include <ql/cashflows/overnightindexedcoupon.hpp>
+#include <ql/cashflows/overnightindexedcouponpricer.hpp>
+#include <ql/termstructures/yield/flatforward.hpp>
+#include <ql/handle.hpp>
+#include <ql/qldefines.hpp>
+#include <iostream>
+#include <iomanip>
+
+int main() {
+    try {
+        QuantLib::Settings::instance().evaluationDate() = QuantLib::Date(14, QuantLib::January, 2026);
+        QuantLib::Date startDate(10, QuantLib::January, 2026);
+        QuantLib::Date endDate(20, QuantLib::January, 2026);
+
+        auto sofr = QuantLib::ext::make_shared<QuantLib::Sofr>();
+        sofr->addFixing(QuantLib::Date(9, QuantLib::January, 2026), 0.05);
+        sofr->addFixing(QuantLib::Date(12, QuantLib::January, 2026), 0.051);
+
+        auto curve = QuantLib::ext::make_shared<QuantLib::FlatForward>(QuantLib::Date(14, QuantLib::January, 2026), 0.045, QuantLib::Actual360());
+        sofr->addTimeSeries().clear();
+
+        QuantLib::OvernightIndexedCoupon coupon(endDate, 1000000.0, startDate, endDate, sofr);
+        auto pricer = QuantLib::ext::make_shared<QuantLib::CompoundingOvernightIndexedCouponPricer>();
+        coupon.setPricer(pricer);
+
+        std::cout << std::fixed << std::setprecision(10);
+        std::cout << "Mixed Rate: " << coupon.rate() << std::endl;
+    } catch (const std::exception& e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

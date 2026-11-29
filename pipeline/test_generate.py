@@ -268,9 +268,47 @@ class ParseTests(unittest.TestCase):
         self.assertNotIn("```", progs[0]["code"])
         self.assertEqual(progs[0]["name"], "t_0")
 
+    def test_one_line_program_gets_its_includes_back_on_lines_of_their_own(self):
+        flat = '#include <iostream>#include <iomanip>int main() { std::cout << std::setprecision(3) << 1.5 << "a\\n"; return 0; }'
+        code = generate.clean_code(flat)
+        self.assertEqual(code.splitlines()[:2], ["#include <iostream>", "#include <iomanip>"])
+        self.assertTrue(code.splitlines()[2].startswith("int main()"))
+        self.assertIn('"a\\n"', code)                 # the escape inside the literal is kept
+        self.assertEqual(generate.clean_code(PROG), PROG.strip() + "\n")   # normal programs are unchanged
+        # a one-line program with a // comment cannot be recovered (the comment swallows the rest): unusable
+        self.assertIsNone(generate.clean_code('#include <iostream>int main() { // setup\tstd::cout << 1; }'))
+        self.assertIsNotNone(generate.clean_code('#include <iostream>int main() { /* setup */ std::cout << "http://x"; }'))
+
+    def test_invented_library_headers_are_pointed_at_real_ones_or_removed(self):
+        headers = {"ql/time/date.hpp", "ql/models/shortrate/onefactormodels/hullwhite.hpp", "ql/a/x.hpp", "ql/b/x.hpp"}
+        code = ("#include <iostream>\n#include <ql/time/date.hpp>\n#include <ql/time/month.hpp>\n"
+                "#include <ql/models/shortrate/onefactmodels/hullwhite.hpp>\n#include \"ql/b/y/x.hpp\"\n"
+                "#include <boost/shared_ptr.hpp>\nint main() {}\n")
+        out, n = generate.repair_includes(code, headers)
+        lines = out.splitlines()
+        self.assertEqual(n, 3)
+        self.assertEqual(lines[:2], ["#include <iostream>", "#include <ql/time/date.hpp>"])   # std and real: unchanged
+        self.assertTrue(lines[2].startswith("/* removed #include <ql/time/month.hpp>"))
+        self.assertTrue(lines[3].startswith("#include <ql/models/shortrate/onefactormodels/hullwhite.hpp> /* was"))
+        self.assertTrue(lines[4].startswith("#include <ql/b/x.hpp>"))                          # closest of two
+        self.assertEqual(lines[5], "#include <boost/shared_ptr.hpp>")                          # not the library
+        self.assertEqual(generate.repair_includes(code, set()), (code, 0))
+
     def test_bad_json_is_an_error(self):
-        with self.assertRaises(SystemExit):
+        with self.assertRaises(generate.BadReply):
             generate.parse_tests("not json")
+
+    def test_unusable_reply_is_requested_again_with_force_then_fails(self):
+        good = canned(PROG)
+        bad = {"text": "not json", "model": "m", "cached": True, "finish_reason": "MAX_TOKENS"}
+        args = argparse.Namespace(force=False, model="m")
+        with mock.patch.object(llm, "call", side_effect=[bad, {**good, "text": json.dumps({"tests": []})}, good]) as call:
+            r, progs, dropped, retries = generate.request_tests("p", "s", args)
+        self.assertEqual((len(progs), retries), (1, 2))
+        self.assertEqual([c.kwargs["force"] for c in call.call_args_list], [False, True, True])
+        with mock.patch.object(llm, "call", return_value=bad) as call, self.assertRaises(SystemExit):
+            generate.request_tests("p", "s", args)
+        self.assertEqual(call.call_count, generate.RETRIES + 1)
 
     def test_merge_time_filter(self):
         gh = {"merged_at": "2026-01-11T20:45:22Z", "comments": [
