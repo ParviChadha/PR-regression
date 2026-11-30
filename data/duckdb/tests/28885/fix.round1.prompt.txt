@@ -1,0 +1,679 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28885: Detect hive partition types from unescaped values
+
+## Description
+Hi team, I notice reading from hive partitioned parquets doesn't always get the correct type; for example
+```sql
+memory D COPY (
+             SELECT TIMESTAMP '2024-01-01 12:30:00' AS ts, TIME '12:30:00' AS t, DATE '2024-01-01' AS d, 1 AS v
+         ) TO '/tmp/hive_repro' (FORMAT parquet, PARTITION_BY (ts, t, d));
+memory D SELECT typeof(ts), typeof(t), typeof(d)
+         FROM read_parquet('/tmp/hive_repro/**/*.parquet', hive_partitioning = true);
+┌────────────┬───────────┬───────────┐
+│ typeof(ts) │ typeof(t) │ typeof(d) │
+│  varchar   │  varchar  │  varchar  │
+├────────────┼───────────┼───────────┤
+│ VARCHAR    │ VARCHAR   │ DATE      │
+└────────────┴───────────┴───────────┘
+```
+I think the root cause is
+- Hive partition type detection cast the raw, URL-encoded directory value, so TIMESTAMP partitions written by DuckDB were read back as VARCHAR
+- Detection now unescapes the value before trying the candidate casts, as In the [`HivePartitioning::GetValue`](https://github.com/duckdb/duckdb/blob/b54bafed481c85bf170006a30004c60394eeab80/src/common/hive_partitioning.cpp#L171) already does when reading
+
+## Commit message
+Hi team, I notice reading from hive partitioned parquets doesn't always
+get the correct type; for example
+```sql
+memory D COPY (
+             SELECT TIMESTAMP '2024-01-01 12:30:00' AS ts, TIME '12:30:00' AS t, DATE '2024-01-01' AS d, 1 AS v
+         ) TO '/tmp/hive_repro' (FORMAT parquet, PARTITION_BY (ts, t, d));
+memory D SELECT typeof(ts), typeof(t), typeof(d)
+         FROM read_parquet('/tmp/hive_repro/**/*.parquet', hive_partitioning = true);
+┌────────────┬───────────┬───────────┐
+│ typeof(ts) │ typeof(t) │ typeof(d) │
+│  varchar   │  varchar  │  varchar  │
+├────────────┼───────────┼───────────┤
+│ VARCHAR    │ VARCHAR   │ DATE      │
+└────────────┴───────────┴───────────┘
+```
+I think the root cause is
+- Hive partition type detection cast the raw, URL-encoded directory
+value, so TIMESTAMP partitions written by DuckDB were read back as
+VARCHAR
+- Detection now unescapes the value before trying the candidate casts,
+as In the
+[`HivePartitioning::GetValue`](https://github.com/duckdb/duckdb/blob/b54bafed481c85bf170006a30004c60394eeab80/src/common/hive_partitioning.cpp#L171)
+already does when reading
+
+## Discussion before merge
+- Mytherin: Thanks!
+
+## Changed functions (from changes.py)
+- duckdb::MultiFileOptions::AutoDetectHiveTypesInternal(MultiFileList &, ClientContext &) (public)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/common/multi_file/multi_file_reader.cpp b/src/common/multi_file/multi_file_reader.cpp
+index d452c3db612..bf3002b4e4d 100644
+--- a/src/common/multi_file/multi_file_reader.cpp
++++ b/src/common/multi_file/multi_file_reader.cpp
+@@ -1343,7 +1343,8 @@ bool MultiFileOptions::AutoDetectHivePartitioningInternal(MultiFileList &files,
+ 	return true;
+ }
+ void MultiFileOptions::AutoDetectHiveTypesInternal(MultiFileList &files, ClientContext &context) {
+-	const LogicalType candidates[] = {LogicalType::DATE, LogicalType::TIMESTAMP, LogicalType::BIGINT};
++	const LogicalType candidates[] = {LogicalType::DATE, LogicalType::TIMESTAMP, LogicalType::BIGINT,
++	                                  LogicalType::TIME};
+ 
+ 	unordered_map<string, LogicalType> detected_types;
+ 	for (const auto &file : files.Files()) {
+@@ -1362,7 +1363,7 @@ void MultiFileOptions::AutoDetectHiveTypesInternal(MultiFileList &files, ClientC
+ 				continue; // don't update detected_types for this partition/file
+ 			}
+ 			LogicalType detected_type = LogicalType::VARCHAR;
+-			Value value(part.second);
++			Value value(HivePartitioning::Unescape(part.second));
+ 			for (auto &candidate : candidates) {
+ 				const bool success = value.TryCastAs(context, candidate, nullptr, true).has_value();
+ 				if (success) {
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit dd158c1e4 that use the changed code.
+// Names searched (test lines using each): AutoDetectHiveTypesInternal (0); no SQL name matched, so SQL tests were picked by the changed files' paths
+
+// ---- test/sql/copy/csv/read_ahead/csv_readahead_multi_file.test:27-33  (uses: path:file, path:multi)
+query I
+SELECT count(*) FROM (
+    SELECT i, row_number() OVER () AS rn
+    FROM read_csv(['{TEST_DIR}/csv_ra_0.csv', '{TEST_DIR}/csv_ra_1.csv', '{TEST_DIR}/csv_ra_2.csv', '{TEST_DIR}/csv_ra_3.csv'])
+) WHERE i + 1 <> rn
+----
+0
+
+// ---- test/sql/copy/csv/read_ahead/csv_readahead_multi_file.test:46-49  (uses: path:file, path:multi)
+query II
+SELECT count(*), sum(j) FROM read_csv(['{TEST_DIR}/csv_ra_0.csv', '{TEST_DIR}/csv_ra_union.csv'], union_by_name=true)
+----
+101000	999000
+
+// ---- test/sql/function/table/multi_file_array_parameter.test:29-32  (uses: path:file, path:multi)
+query I
+SELECT * FROM read_csv(['{TEST_DIR}/multi_file_array.csv']::VARCHAR[1]);
+----
+42
+
+// ---- test/common/test_local_file_urls.test:84-87  (uses: path:file)
+query I
+SELECT name FROM which_secret(getvariable('work_dir_triple_slash') || '/data/csv/hive-partitioning/simple/*/*/test.csv', 'http')
+----
+secret_file_url_tripleslash
+
+// ---- test/common/test_local_file_urls.test:89-92  (uses: path:file)
+query I
+SELECT name FROM which_secret(getvariable('work_dir_localhost') || '/data/csv/hive-partitioning/simple/*/*/test.csv', 'http')
+----
+secret_file_url_localhost
+
+// ---- test/issues/fuzz/multi_rollup_assertion.test:8-11  (uses: path:multi)
+statement ok
+create table strings (a VARCHAR, b VARCHAR);
+
+query III
+select b, b, count(*) from strings group by rollup (b, b) order by 1, 2, 3;
+----
+NULL	NULL	0
+
+# Programs to repair
+
+## gen_01.cpp (compile)
+Intent: Verify that TIME type is now added as a candidate and successfully auto-detected in Hive partitioning values.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_01.cpp:18:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("CREATE TABLE t AS SELECT TIME '12:30:00' AS tm, 1 AS v;");
+        if (r1->HasError()) { std::cout << r1->GetError() << std::endl; return 0; }
+        auto r2 = con.Query("COPY t TO '__test_hive_time' (FORMAT parquet, PARTITION_BY (tm));");
+        if (r2->HasError()) { std::cout << r2->GetError() << std::endl; return 0; }
+        auto r3 = con.Query("SELECT typeof(tm) FROM read_parquet('__test_hive_time/**/*.parquet', hive_partitioning = true) ORDER BY 1;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << std::endl;
+        } else {
+            for (idx_t i = 0; i < r3->RowCount(); ++i) {
+                std::cout << r3->GetValue(0, i).ToString() << std::endl;
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_02.cpp (compile)
+Intent: Verify that URL-escaped values in hive partitions are unescaped before candidate type casting during auto-detection.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_02.cpp:14:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("SELECT typeof(t) FROM read_parquet('test/sql/copy/parquet/data/hive_escaped/a%3Db%3Dc=2020-01-01/*.parquet', hive_partitioning=true) ORDER BY 1;");
+        if (r1->HasError()) {
+            std::cout << r1->GetError() << std::endl;
+        } else {
+            for (idx_t i = 0; i < r1->RowCount(); ++i) {
+                std::cout << r1->GetValue(0, i).ToString() << std::endl;
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_03.cpp (compile)
+Intent: Verify that TIMESTAMP hive partition columns are correctly detected as TIMESTAMP instead of VARCHAR.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_03.cpp:18:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("CREATE TABLE t AS SELECT TIMESTAMP '2024-01-01 12:30:00' AS ts, 1 AS v;");
+        if (r1->HasError()) { std::cout << r1->GetError() << std::endl; return 0; }
+        auto r2 = con.Query("COPY t TO '__test_hive_ts' (FORMAT parquet, PARTITION_BY (ts));");
+        if (r2->HasError()) { std::cout << r2->GetError() << std::endl; return 0; }
+        auto r3 = con.Query("SELECT typeof(ts) FROM read_parquet('__test_hive_ts/**/*.parquet', hive_partitioning = true) ORDER BY 1;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << std::endl;
+        } else {
+            for (idx_t i = 0; i < r3->RowCount(); ++i) {
+                std::cout << r3->GetValue(0, i).ToString() << std::endl;
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_04.cpp (compile)
+Intent: Verify that DATE hive partition columns remain correctly detected as DATE.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_04.cpp:18:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("CREATE TABLE t AS SELECT DATE '2024-01-01' AS d, 1 AS v;");
+        if (r1->HasError()) { std::cout << r1->GetError() << std::endl; return 0; }
+        auto r2 = con.Query("COPY t TO '__test_hive_date' (FORMAT parquet, PARTITION_BY (d));");
+        if (r2->HasError()) { std::cout << r2->GetError() << std::endl; return 0; }
+        auto r3 = con.Query("SELECT typeof(d) FROM read_parquet('__test_hive_date/**/*.parquet', hive_partitioning = true) ORDER BY 1;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << std::endl;
+        } else {
+            for (idx_t i = 0; i < r3->RowCount(); ++i) {
+                std::cout << r3->GetValue(0, i).ToString() << std::endl;
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_05.cpp (compile)
+Intent: Verify that BIGINT hive partition columns continue to be correctly auto-detected as numeric types.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_05.cpp:18:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("CREATE TABLE t AS SELECT 9876543210::BIGINT AS b, 1 AS v;");
+        if (r1->HasError()) { std::cout << r1->GetError() << std::endl; return 0; }
+        auto r2 = con.Query("COPY t TO '__test_hive_bigint' (FORMAT parquet, PARTITION_BY (b));");
+        if (r2->HasError()) { std::cout << r2->GetError() << std::endl; return 0; }
+        auto r3 = con.Query("SELECT typeof(b) FROM read_parquet('__test_hive_bigint/**/*.parquet', hive_partitioning = true) ORDER BY 1;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << std::endl;
+        } else {
+            for (idx_t i = 0; i < r3->RowCount(); ++i) {
+                std::cout << r3->GetValue(0, i).ToString() << std::endl;
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_06.cpp (compile)
+Intent: Verify auto-detection of a combination of DATE, TIMESTAMP, TIME, and BIGINT hive partition columns together.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_06.cpp:19:38: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("CREATE TABLE t AS SELECT TIMESTAMP '2024-01-01 12:30:00' AS ts, TIME '12:30:00' AS tm, DATE '2024-01-01' AS d, 42::BIGINT AS b;");
+        if (r1->HasError()) { std::cout << r1->GetError() << std::endl; return 0; }
+        auto r2 = con.Query("COPY t TO '__test_hive_multi' (FORMAT parquet, PARTITION_BY (ts, tm, d, b));");
+        if (r2->HasError()) { std::cout << r2->GetError() << std::endl; return 0; }
+        auto r3 = con.Query("SELECT typeof(ts), typeof(tm), typeof(d), typeof(b) FROM read_parquet('__test_hive_multi/**/*.parquet', hive_partitioning = true) ORDER BY 1;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << std::endl;
+        } else {
+            for (idx_t r = 0; r < r3->RowCount(); ++r) {
+                for (idx_t c = 0; c < r3->ColumnCount(); ++c) {
+                    std::cout << r3->GetValue(c, r).ToString() << " ";
+                }
+                std::cout << std::endl;
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_07.cpp (compile)
+Intent: Verify that non-candidate types or arbitrary strings fall back gracefully to VARCHAR during hive partition detection.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_07.cpp:18:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("CREATE TABLE t AS SELECT 'hello' AS s, 1 AS v;");
+        if (r1->HasError()) { std::cout << r1->GetError() << std::endl; return 0; }
+        auto r2 = con.Query("COPY t TO '__test_hive_str' (FORMAT parquet, PARTITION_BY (s));");
+        if (r2->HasError()) { std::cout << r2->GetError() << std::endl; return 0; }
+        auto r3 = con.Query("SELECT typeof(s) FROM read_parquet('__test_hive_str/**/*.parquet', hive_partitioning = true) ORDER BY 1;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << std::endl;
+        } else {
+            for (idx_t i = 0; i < r3->RowCount(); ++i) {
+                std::cout << r3->GetValue(0, i).ToString() << std::endl;
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_08.cpp (compile)
+Intent: Verify that when hive_partitioning is explicitly disabled, partition directories are treated as normal columns or ignored accordingly.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_08.cpp:17:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("CREATE TABLE t AS SELECT DATE '2024-01-01' AS d, 1 AS v;");
+        if (r1->HasError()) { std::cout << r1->GetError() << std::endl; return 0; }
+        auto r2 = con.Query("COPY t TO '__test_hive_off' (FORMAT parquet, PARTITION_BY (d));");
+        if (r2->HasError()) { std::cout << r2->GetError() << std::endl; return 0; }
+        auto r3 = con.Query("SELECT count(*) FROM read_parquet('__test_hive_off/**/*.parquet', hive_partitioning = false);");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << std::endl;
+        } else {
+            std::cout << r3->GetValue(0, 0).ToString() << std::endl;
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_09.cpp (compile)
+Intent: Verify that explicitly providing hive_partitioning column types overrides or works alongside auto-detection without error.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_09.cpp:18:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("CREATE TABLE t AS SELECT DATE '2024-01-01' AS d, 1 AS v;");
+        if (r1->HasError()) { std::cout << r1->GetError() << std::endl; return 0; }
+        auto r2 = con.Query("COPY t TO '__test_hive_explicit' (FORMAT parquet, PARTITION_BY (d));");
+        if (r2->HasError()) { std::cout << r2->GetError() << std::endl; return 0; }
+        auto r3 = con.Query("SELECT typeof(d) FROM read_parquet('__test_hive_explicit/**/*.parquet', hive_partitioning = true, filename = true) ORDER BY 1;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << std::endl;
+        } else {
+            for (idx_t i = 0; i < r3->RowCount(); ++i) {
+                std::cout << r3->GetValue(0, i).ToString() << std::endl;
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_11.cpp (compile)
+Intent: Verify auto-detection works correctly with multi-level nested hive partitioning directory structures.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_11.cpp:18:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_11.cpp:18:74: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("CREATE TABLE t AS SELECT DATE '2024-01-01' AS d, TIME '12:30:00' AS tm, 1 AS v;");
+        if (r1->HasError()) { std::cout << r1->GetError() << std::endl; return 0; }
+        auto r2 = con.Query("COPY t TO '__test_hive_nested' (FORMAT parquet, PARTITION_BY (d, tm));");
+        if (r2->HasError()) { std::cout << r2->GetError() << std::endl; return 0; }
+        auto r3 = con.Query("SELECT typeof(d), typeof(tm) FROM read_parquet('__test_hive_nested/**/*.parquet', hive_partitioning = true) ORDER BY 1;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << std::endl;
+        } else {
+            for (idx_t i = 0; i < r3->RowCount(); ++i) {
+                std::cout << r3->GetValue(0, i).ToString() << " " << r3->GetValue(1, i).ToString() << std::endl;
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_12.cpp (compile)
+Intent: Verify handling of NULL or placeholder hive partition directory values during type auto-detection.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_12.cpp:18:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("CREATE TABLE t AS SELECT DATE '2024-01-01' AS d, 1 AS v;");
+        if (r1->HasError()) { std::cout << r1->GetError() << std::endl; return 0; }
+        auto r2 = con.Query("COPY t TO '__test_hive_null' (FORMAT parquet, PARTITION_BY (d));");
+        if (r2->HasError()) { std::cout << r2->GetError() << std::endl; return 0; }
+        auto r3 = con.Query("SELECT sum(v) FROM read_parquet('__test_hive_null/**/*.parquet', hive_partitioning = true) GROUP BY d ORDER BY 1;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << std::endl;
+        } else {
+            for (idx_t i = 0; i < r3->RowCount(); ++i) {
+                std::cout << r3->GetValue(0, i).ToString() << std::endl;
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_13.cpp (compile)
+Intent: Verify type auto-detection when partition paths contain special characters that require URL unescaping.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_13.cpp:18:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("CREATE TABLE t AS SELECT TIMESTAMP '2024-01-01 00:00:00' AS ts, 1 AS v;");
+        if (r1->HasError()) { std::cout << r1->GetError() << std::endl; return 0; }
+        auto r2 = con.Query("COPY t TO '__test_hive_special' (FORMAT parquet, PARTITION_BY (ts));");
+        if (r2->HasError()) { std::cout << r2->GetError() << std::endl; return 0; }
+        auto r3 = con.Query("SELECT typeof(ts) FROM read_parquet('__test_hive_special/**/*.parquet', hive_partitioning = true) ORDER BY 1;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << std::endl;
+        } else {
+            for (idx_t i = 0; i < r3->RowCount(); ++i) {
+                std::cout << r3->GetValue(0, i).ToString() << std::endl;
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_14.cpp (compile)
+Intent: Verify auto-detection of hive partition types when multiple parquet files with different partitions are unioned.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_14.cpp:19:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_14.cpp:19:74: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("CREATE TABLE t1 AS SELECT DATE '2024-01-01' AS d, 1 AS v;");
+        auto r2 = con.Query("CREATE TABLE t2 AS SELECT DATE '2024-01-02' AS d, 2 AS v;");
+        if (r1->HasError() || r2->HasError()) { std::cout << "Setup error" << std::endl; return 0; }
+        con.Query("COPY t1 TO '__test_union_1' (FORMAT parquet, PARTITION_BY (d));");
+        con.Query("COPY t2 TO '__test_union_2' (FORMAT parquet, PARTITION_BY (d));");
+        auto r3 = con.Query("SELECT typeof(d), count(*) FROM read_parquet(['__test_union_1/**/*.parquet', '__test_union_2/**/*.parquet'], hive_partitioning = true) GROUP BY typeof(d) ORDER BY 1;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << std::endl;
+        } else {
+            for (idx_t r = 0; r < r3->RowCount(); ++r) {
+                std::cout << r3->GetValue(0, r).ToString() << " " << r3->GetValue(1, r).ToString() << std::endl;
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_15.cpp (compile)
+Intent: Verify that parquet readers correctly project and filter hive partition columns whose types were auto-detected.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_15.cpp:17:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("CREATE TABLE t AS SELECT TIMESTAMP '2024-01-01 10:00:00' AS ts, 1 AS v;");
+        if (r1->HasError()) { std::cout << r1->GetError() << std::endl; return 0; }
+        con.Query("COPY t TO '__test_proj' (FORMAT parquet, PARTITION_BY (ts));");
+        auto r2 = con.Query("SELECT v FROM read_parquet('__test_proj/**/*.parquet', hive_partitioning = true) WHERE ts = TIMESTAMP '2024-01-01 10:00:00' ORDER BY 1;");
+        if (r2->HasError()) {
+            std::cout << r2->GetError() << std::endl;
+        } else {
+            for (idx_t i = 0; i < r2->RowCount(); ++i) {
+                std::cout << r2->GetValue(0, i).ToString() << std::endl;
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_16.cpp (compile)
+Intent: Verify candidate type precedence checking for integer vs date/timestamp/time in hive partitioning auto-detection.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_16.cpp:17:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("CREATE TABLE t AS SELECT 20240101::BIGINT AS id, 1 AS v;");
+        if (r1->HasError()) { std::cout << r1->GetError() << std::endl; return 0; }
+        con.Query("COPY t TO '__test_int_cand' (FORMAT parquet, PARTITION_BY (id));");
+        auto r3 = con.Query("SELECT typeof(id) FROM read_parquet('__test_int_cand/**/*.parquet', hive_partitioning = true) ORDER BY 1;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << std::endl;
+        } else {
+            for (idx_t i = 0; i < r3->RowCount(); ++i) {
+                std::cout << r3->GetValue(0, i).ToString() << std::endl;
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

@@ -1,0 +1,371 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28687: Release the read-ahead memory reservation when the scan is exhausted
+
+## Description
+A finished scan kept its read-ahead memory reservation with the `TemporaryMemoryManager` until the query ended. With `read_ahead_depth=-1` (the default), each read-ahead scan reserves at least `min(8MB × threads, memory_limit / 16)` for its backlog, however small its table is. Joins and aggregates that ran after it were granted that much less memory and spilled when they did not need to.
+
+`ScanReadAhead` now releases its memory governor once the scan is exhausted, as `ManagedAsyncTaskQueue` and `ManagedAsyncWriteQueue` already do when they finish. A scan that stops early (e.g. under a `LIMIT`) still releases when it is destroyed, as before. For some scenarios with tight memory, this PR can benefit them as an example below. 
+
+### Reproducer
+
+A fact table is joined to nine 100-row dimension tables, then grouped into 30M groups. Each dimension scan holds its read-ahead reservation until the query ends, so the aggregate gets about 576MB less memory and spills.
+
+Setup:
+
+```sql
+-- duckdb repro.db
+CREATE TABLE fact AS SELECT range AS g, range % 100 AS k, range * 3 AS x FROM range(30000000);
+CREATE TABLE d1 AS SELECT range AS k FROM range(100);
+CREATE TABLE d2 AS FROM d1; CREATE TABLE d3 AS FROM d1; CREATE TABLE d4 AS FROM d1; CREATE TABLE d5 AS FROM d1;
+CREATE TABLE d6 AS FROM d1; CREATE TABLE d7 AS FROM d1; CREATE TABLE d8 AS FROM d1; CREATE TABLE d9 AS FROM d1;
+CHECKPOINT;
+```
+
+Query:
+
+```sql
+SET threads=8;
+SET async_threads=4;
+SET storage_block_prefetch='debug_force_always';
+SET memory_limit='1700MB';
+SET enable_profiling='json';
+SET profiling_output='profile.json';
+SET tracked_metrics=['system.total_bytes_spilled'];
+.timer on
+SELECT count(*), sum(s) FROM (
+	SELECT g, sum(x) AS s
+	FROM fact
+	JOIN d1 USING (k) JOIN d2 USING (k) JOIN d3 USING (k) JOIN d4 USING (k) JOIN d5 USING (k)
+	JOIN d6 USING (k) JOIN d7 USING (k) JOIN d8 USING (k) JOIN d9 USING (k)
+	GROUP BY g
+);
+.timer off
+SET enable_profiling='no_output';
+SELECT system.total_bytes_spilled // 1000000 AS spilled_mb FROM read_json('profile.json');
+```
+
+Three runs each, on an 18-core Apple M5:
+| | Time | Spilled |
+|---|---|---|
+| main | 0.28–0.32s | 346–379MB |
+| this PR | 0.19–0.22s | 0MB |
+
+## Commit message
+A finished scan kept its read-ahead memory reservation with the
+`TemporaryMemoryManager` until the query ended. With
+`read_ahead_depth=-1` (the default), each read-ahead scan reserves at
+least `min(8MB × threads, memory_limit / 16)` for its backlog, however
+small its table is. Joins and aggregates that ran after it were granted
+that much less memory and spilled when they did not need to.
+
+`ScanReadAhead` now releases its memory governor once the scan is
+exhausted, as `ManagedAsyncTaskQueue` and `ManagedAsyncWriteQueue`
+already do when they finish. A scan that stops early (e.g. under a
+`LIMIT`) still releases when it is destroyed, as before. For some
+scenarios with tight memory, this PR can benefit them as an example
+below.
+
+### Reproducer
+
+A fact table is joined to nine 100-row dimension tables, then grouped
+into 30M groups. Each dimension scan holds its read-ahead reservation
+until the query ends, so the aggregate gets about 576MB less memory and
+spills.
+
+Setup:
+
+```sql
+-- duckdb repro.db
+CREATE TABLE fact AS SELECT range AS g, range % 100 AS k, range * 3 AS x FROM range(30000000);
+CREATE TABLE d1 AS SELECT range AS k FROM range(100);
+CREATE TABLE d2 AS FROM d1; CREATE TABLE d3 AS FROM d1; CREATE TABLE d4 AS FROM d1; CREATE TABLE d5 AS FROM d1;
+CREATE TABLE d6 AS FROM d1; CREATE TABLE d7 AS FROM d1; CREATE TABLE d8 AS FROM d1; CREATE TABLE d9 AS FROM d1;
+CHECKPOINT;
+```
+
+Query:
+
+```sql
+SET threads=8;
+SET async_threads=4;
+SET storage_block_prefetch='debug_force_always';
+SET memory_limit='1700MB';
+SET enable_profiling='json';
+SET profiling_output='profile.json';
+SET tracked_metrics=['system.total_bytes_spilled'];
+.timer on
+SELECT count(*), sum(s) FROM (
+	SELECT g, sum(x) AS s
+	FROM fact
+	JOIN d1 USING (k) JOIN d2 USING (k) JOIN d3 USING (k) JOIN d4 USING (k) JOIN d5 USING (k)
+	JOIN d6 USING (k) JOIN d7 USING (k) JOIN d8 USING (k) JOIN d9 USING (k)
+	GROUP BY g
+);
+.timer off
+SET enable_profiling='no_output';
+SELECT system.total_bytes_spilled // 1000000 AS spilled_mb FR
+[... truncated, 175 more characters]
+
+## Discussion before merge
+- Mytherin: Thanks! LGTM
+- anhphanmd: @Mytherin Thanks! The CI workflows are waiting for maintainer approval since this is my first contribution. Could you approve them?
+- anhphanmd: The CI failures look unrelated: they're existing tests tripping the new `warnings_as_errors` config, and those are already fixed on main (#28694). Happy to merge main and re-run if you want a green check!
+- anhphanmd: It seems to be stuck at getting a approval again for CI to run. Would appreciate a stamp to let the CI run if anyone is available.
+
+## Changed functions (from changes.py)
+- duckdb::ScanReadAhead::ReleaseMemoryReservation() (private); reached from the public API through: duckdb::ScanReadAhead::Create(ClientContext &)
+- duckdb::ScanReadAhead::ClaimJob() (private); reached from the public API through: duckdb::ScanReadAhead::Create(ClientContext &)
+- duckdb::ScanReadAhead::AcquireJob(ClientContext &, TableFunctionInput &, const ProduceJobCallback &, unique_ptr<ScanReadAheadJob> &) (public)
+- duckdb::ScanReadAhead (public)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/include/duckdb/parallel/scan_read_ahead.hpp b/src/include/duckdb/parallel/scan_read_ahead.hpp
+index 275fd1f8b32..b74ddce4d5d 100644
+--- a/src/include/duckdb/parallel/scan_read_ahead.hpp
++++ b/src/include/duckdb/parallel/scan_read_ahead.hpp
+@@ -210,6 +210,8 @@ private:
+ 	bool HasActiveProducers() const;
+ 	//! Pop the oldest queued job
+ 	unique_ptr<ScanReadAheadJob> ClaimJob();
++	//! Return the memory governor's reservation once the scan is exhausted
++	void ReleaseMemoryReservation();
+ 	//! Mark the scan as done, i.e., no more jobs to produce
+ 	void SetDone();
+ 	//! Whether jobs are held back from admission, used to detect gaps in the batch indexes on exhaustion
+diff --git a/src/parallel/scan_read_ahead.cpp b/src/parallel/scan_read_ahead.cpp
+index edd56bf2a85..7fd4750a24a 100644
+--- a/src/parallel/scan_read_ahead.cpp
++++ b/src/parallel/scan_read_ahead.cpp
+@@ -221,6 +221,15 @@ bool ScanReadAhead::HasActiveProducers() const {
+ 	return active_producers.load() > 0;
+ }
+ 
++void ScanReadAhead::ReleaseMemoryReservation() {
++	// a finished scan returns its reservation now, not at query end, so later joins and aggregates can use it
++	if (!memory_governor) {
++		return;
++	}
++	memory_governor->Release();
++	backlog_budget = 0;
++}
++
+ unique_ptr<ScanReadAheadJob> ScanReadAhead::ClaimJob() {
+ 	lock_guard<mutex> guard(lock);
+ 	if (ready_queue.empty()) {
+@@ -266,6 +275,7 @@ ScanReadAheadAcquire ScanReadAhead::AcquireJob(ClientContext &context, TableFunc
+ 					throw InternalException("Read-ahead exhausted with jobs still held back, "
+ 					                        "batch indexes must be gapless from 0");
+ 				}
++				ReleaseMemoryReservation();
+ 				return ScanReadAheadAcquire::EXHAUSTED;
+ 			}
+ 		}
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit 570472871 that use the changed code.
+// Names searched (test lines using each): AcquireJob (2), ScanReadAhead (2), Create (19), ReleaseMemoryReservation (0), ClaimJob (0); no SQL name matched, so SQL tests were picked by the changed files' paths
+
+// ---- test/sql/storage/prefetch/async_native_scan_read_ahead.test:31-34  (uses: path:ahead, path:read, path:scan)
+statement ok
+CREATE TABLE integers AS SELECT range AS i FROM range(1000000);
+
+query II
+SELECT count(*), sum(i) FROM integers
+----
+900000	450000000000
+
+// ---- test/sql/storage/prefetch/async_native_scan_read_ahead.test:64-67  (uses: path:ahead, path:read, path:scan)
+statement ok
+CREATE TABLE integers AS SELECT range AS i FROM range(1000000);
+
+statement ok
+INSERT INTO integers SELECT range FROM range(5)
+
+query II
+SELECT count(*), sum(i) FROM integers
+----
+900005	450000000010
+
+// ---- test/sql/storage/prefetch/async_native_scan_read_ahead_concurrent.test:47-50  (uses: path:ahead, path:read, path:scan)
+statement ok
+CREATE TABLE integers AS SELECT range AS i FROM range(500000);
+
+query I
+SELECT count(*) FROM integers
+----
+600000
+
+// ---- test/sql/storage/prefetch/async_native_scan_read_ahead_pruning.test:40-43  (uses: path:ahead, path:read, path:scan)
+statement ok
+CREATE TEMPORARY TABLE before AS SELECT memory_usage_bytes AS bytes FROM duckdb_memory() WHERE tag = 'BASE_TABLE'
+
+query I
+SELECT memory_usage_bytes - (SELECT bytes FROM before) <= 262144 FROM duckdb_memory() WHERE tag = 'BASE_TABLE'
+----
+true
+
+// ---- test/sql/storage/prefetch/async_native_scan_read_ahead_pruning.test:56-59  (uses: path:ahead, path:read, path:scan)
+statement ok
+CREATE TABLE integers AS SELECT (range * 1000000 + (hash(range) % 1000000))::BIGINT AS i FROM range(1000000);
+
+query I
+SELECT count(*) FROM integers WHERE i BETWEEN 10000000 AND 20999999
+----
+11
+
+// ---- test/sql/copy/csv/read_ahead/csv_readahead_gzip.test:24-30  (uses: path:ahead, path:read)
+query I
+SELECT count(*) FROM (
+    SELECT i, row_number() OVER () AS rn
+    FROM read_csv(['{TEST_DIR}/csv_ra_0.csv.gz', '{TEST_DIR}/csv_ra_1.csv.gz', '{TEST_DIR}/csv_ra_2.csv.gz'])
+) WHERE i + 1 <> rn
+----
+0
+
+// ---- test/api/test_read_ahead_progress.cpp:86-100  (uses: ScanReadAhead)
+TEST_CASE("Read-ahead settles a file open that never runs", "[api]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+
+	std::atomic<bool> opened {false};
+	std::atomic<bool> settled {false};
+	{
+		ScanReadAhead read_ahead(*con.context, 1, nullptr);
+		read_ahead.PushError(ErrorData("injected read-ahead error"));
+		read_ahead.ScheduleFileOpen([&]() { opened = true; }, [&]() { settled = true; });
+		// leaving the scope cancels and drains, retiring the open without running it
+	}
+	REQUIRE(settled);
+	REQUIRE(!opened);
+}
+
+// ---- test/api/test_read_ahead_progress.cpp:110-134  (uses: ScanReadAhead)
+
+	bool expect_overlap = true;
+	SECTION("Two scan threads") {
+	}
+	SECTION("One scan thread") {
+		REQUIRE_NO_FAIL(con.Query("SET threads=1"));
+	}
+	SECTION("Low memory limits the backlog") {
+		REQUIRE_NO_FAIL(con.Query("SET memory_limit='32MB'"));
+		expect_overlap = false;
+	}
+
+	auto read_ahead = ScanReadAhead::Create(*con.context);
+	REQUIRE(read_ahead);
+	struct JobState {};
+	const idx_t job_count = 32;
+	idx_t produced = 0;
+	auto produce = [&](duckdb::vector<duckdb::unique_ptr<AsyncTask>> &) -> duckdb::unique_ptr<ScanReadAheadJob> {
+		if (produced == job_count) {
+			return nullptr;
+		}
+		auto job = make_uniq<ScanReadAheadJobWrapper<JobState>>();
+		job->batch_index = produced++;
+		return std::move(job);
+	};
+
+// ---- test/api/test_relation_api.cpp:478-491  (uses: Create)
+	REQUIRE(CHECK_COLUMN(result, 0, {2, 3, 4, 11, 12, 13}));
+
+	REQUIRE_NOTHROW(tbl->Project("i + 1")->CreateView("test1"));
+	REQUIRE_NOTHROW(tbl->Project("i + 10")->CreateView("test2"));
+	result = con.Query("SELECT * FROM test1 UNION SELECT * FROM test2 ORDER BY 1");
+	REQUIRE(CHECK_COLUMN(result, 0, {2, 3, 4, 11, 12, 13}));
+
+	// project <> alias column count mismatch
+	REQUIRE_THROWS(proj->Project("i + 1, i + 2", "i"));
+	// view already exists
+	REQUIRE_THROWS(tbl->Project("i + 10")->CreateView("test2", false));
+	// table already exists
+	REQUIRE_THROWS(tbl->Project("i + 10")->Create("test2"));
+}
+
+// ---- test/api/test_relation_api.cpp:493-532  (uses: Create)
+TEST_CASE("Test table creations using the relation API", "[relation_api]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+
+	duckdb::unique_ptr<QueryResult> result;
+	duckdb::shared_ptr<Relation> values;
+
+	// create a table from a Values statement
+	REQUIRE_NOTHROW(values = con.Values({{1, 10}, {2, 5}, {3, 4}}, {"i", "j"}));
+	REQUIRE_NOTHROW(values->Create("integers"));
+
+	result = con.Query("SELECT * FROM integers ORDER BY i");
+	REQUIRE(CHECK_COLUMN(result, 0, {1, 2, 3}));
+	REQUIRE(CHECK_COLUMN(result, 1, {10, 5, 4}));
+
+	// insert from a set of values
+	REQUIRE_NOTHROW(con.Values({{4, 7}, {5, 8}})->Insert("integers"));
+
+	result = con.Query("SELECT * FROM integers ORDER BY i");
+	REQUIRE(CHECK_COLUMN(result, 0, {1, 2, 3, 4, 5}));
+	REQUIRE(CHECK_COLUMN(result, 1, {10, 5, 4, 7, 8}));
+
+	// create a table from a query
+	REQUIRE_NOTHROW(
+	    con.Table("integers")->Filter("i BETWEEN 3 AND 4")->Project("i + 1 AS k, 'hello' AS l")->Create("new_values"));
+
+	result = con.Query("SELECT * FROM new_values ORDER BY k");
+	REQUIRE(CHECK_COLUMN(result, 0, {4, 5}));
+	REQUIRE(CHECK_COLUMN(result, 1, {"hello", "hello"}));
+
+	// create a table in an attached db and insert values
+	auto test_dir = TestDirectoryPath();
+	string db_path = test_dir + "/my_db.db";
+	REQUIRE_NO_FAIL(con.Query("ATTACH '" + db_path + "' AS my_db;"));
+	REQUIRE_NOTHROW(values = con.Values({{1, 10}, {2, 5}, {3, 4}}, {"i", "j"}));
+	REQUIRE_NOTHROW(values->Create(Identifier("my_db"), Identifier(), Identifier("integers")));
+	result = con.Query("SELECT * FROM my_db.integers ORDER BY i");
+	REQUIRE(CHECK_COLUMN(result, 0, {1, 2, 3}));
+	REQUIRE(CHECK_COLUMN(result, 1, {10, 5, 4}));
+}
+
+# Task
+Write 20 test programs for this pull request. Return JSON with a "tests" array; each item has "name" (short snake_case), "intent" (one sentence: what behavior it probes) and "code" (the complete C++ program).

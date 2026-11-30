@@ -1,0 +1,308 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28885: Detect hive partition types from unescaped values
+
+## Description
+Hi team, I notice reading from hive partitioned parquets doesn't always get the correct type; for example
+```sql
+memory D COPY (
+             SELECT TIMESTAMP '2024-01-01 12:30:00' AS ts, TIME '12:30:00' AS t, DATE '2024-01-01' AS d, 1 AS v
+         ) TO '/tmp/hive_repro' (FORMAT parquet, PARTITION_BY (ts, t, d));
+memory D SELECT typeof(ts), typeof(t), typeof(d)
+         FROM read_parquet('/tmp/hive_repro/**/*.parquet', hive_partitioning = true);
+┌────────────┬───────────┬───────────┐
+│ typeof(ts) │ typeof(t) │ typeof(d) │
+│  varchar   │  varchar  │  varchar  │
+├────────────┼───────────┼───────────┤
+│ VARCHAR    │ VARCHAR   │ DATE      │
+└────────────┴───────────┴───────────┘
+```
+I think the root cause is
+- Hive partition type detection cast the raw, URL-encoded directory value, so TIMESTAMP partitions written by DuckDB were read back as VARCHAR
+- Detection now unescapes the value before trying the candidate casts, as In the [`HivePartitioning::GetValue`](https://github.com/duckdb/duckdb/blob/b54bafed481c85bf170006a30004c60394eeab80/src/common/hive_partitioning.cpp#L171) already does when reading
+
+## Commit message
+Hi team, I notice reading from hive partitioned parquets doesn't always
+get the correct type; for example
+```sql
+memory D COPY (
+             SELECT TIMESTAMP '2024-01-01 12:30:00' AS ts, TIME '12:30:00' AS t, DATE '2024-01-01' AS d, 1 AS v
+         ) TO '/tmp/hive_repro' (FORMAT parquet, PARTITION_BY (ts, t, d));
+memory D SELECT typeof(ts), typeof(t), typeof(d)
+         FROM read_parquet('/tmp/hive_repro/**/*.parquet', hive_partitioning = true);
+┌────────────┬───────────┬───────────┐
+│ typeof(ts) │ typeof(t) │ typeof(d) │
+│  varchar   │  varchar  │  varchar  │
+├────────────┼───────────┼───────────┤
+│ VARCHAR    │ VARCHAR   │ DATE      │
+└────────────┴───────────┴───────────┘
+```
+I think the root cause is
+- Hive partition type detection cast the raw, URL-encoded directory
+value, so TIMESTAMP partitions written by DuckDB were read back as
+VARCHAR
+- Detection now unescapes the value before trying the candidate casts,
+as In the
+[`HivePartitioning::GetValue`](https://github.com/duckdb/duckdb/blob/b54bafed481c85bf170006a30004c60394eeab80/src/common/hive_partitioning.cpp#L171)
+already does when reading
+
+## Discussion before merge
+- Mytherin: Thanks!
+
+## Changed functions (from changes.py)
+- duckdb::MultiFileOptions::AutoDetectHiveTypesInternal(MultiFileList &, ClientContext &) (public)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/common/multi_file/multi_file_reader.cpp b/src/common/multi_file/multi_file_reader.cpp
+index d452c3db612..bf3002b4e4d 100644
+--- a/src/common/multi_file/multi_file_reader.cpp
++++ b/src/common/multi_file/multi_file_reader.cpp
+@@ -1343,7 +1343,8 @@ bool MultiFileOptions::AutoDetectHivePartitioningInternal(MultiFileList &files,
+ 	return true;
+ }
+ void MultiFileOptions::AutoDetectHiveTypesInternal(MultiFileList &files, ClientContext &context) {
+-	const LogicalType candidates[] = {LogicalType::DATE, LogicalType::TIMESTAMP, LogicalType::BIGINT};
++	const LogicalType candidates[] = {LogicalType::DATE, LogicalType::TIMESTAMP, LogicalType::BIGINT,
++	                                  LogicalType::TIME};
+ 
+ 	unordered_map<string, LogicalType> detected_types;
+ 	for (const auto &file : files.Files()) {
+@@ -1362,7 +1363,7 @@ void MultiFileOptions::AutoDetectHiveTypesInternal(MultiFileList &files, ClientC
+ 				continue; // don't update detected_types for this partition/file
+ 			}
+ 			LogicalType detected_type = LogicalType::VARCHAR;
+-			Value value(part.second);
++			Value value(HivePartitioning::Unescape(part.second));
+ 			for (auto &candidate : candidates) {
+ 				const bool success = value.TryCastAs(context, candidate, nullptr, true).has_value();
+ 				if (success) {
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit dd158c1e4 that use the changed code.
+// Names searched (test lines using each): AutoDetectHiveTypesInternal (0); no SQL name matched, so SQL tests were picked by the changed files' paths
+
+// ---- test/sql/copy/csv/read_ahead/csv_readahead_multi_file.test:27-33  (uses: path:file, path:multi)
+query I
+SELECT count(*) FROM (
+    SELECT i, row_number() OVER () AS rn
+    FROM read_csv(['{TEST_DIR}/csv_ra_0.csv', '{TEST_DIR}/csv_ra_1.csv', '{TEST_DIR}/csv_ra_2.csv', '{TEST_DIR}/csv_ra_3.csv'])
+) WHERE i + 1 <> rn
+----
+0
+
+// ---- test/sql/copy/csv/read_ahead/csv_readahead_multi_file.test:46-49  (uses: path:file, path:multi)
+query II
+SELECT count(*), sum(j) FROM read_csv(['{TEST_DIR}/csv_ra_0.csv', '{TEST_DIR}/csv_ra_union.csv'], union_by_name=true)
+----
+101000	999000
+
+// ---- test/sql/function/table/multi_file_array_parameter.test:29-32  (uses: path:file, path:multi)
+query I
+SELECT * FROM read_csv(['{TEST_DIR}/multi_file_array.csv']::VARCHAR[1]);
+----
+42
+
+// ---- test/common/test_local_file_urls.test:84-87  (uses: path:file)
+query I
+SELECT name FROM which_secret(getvariable('work_dir_triple_slash') || '/data/csv/hive-partitioning/simple/*/*/test.csv', 'http')
+----
+secret_file_url_tripleslash
+
+// ---- test/common/test_local_file_urls.test:89-92  (uses: path:file)
+query I
+SELECT name FROM which_secret(getvariable('work_dir_localhost') || '/data/csv/hive-partitioning/simple/*/*/test.csv', 'http')
+----
+secret_file_url_localhost
+
+// ---- test/issues/fuzz/multi_rollup_assertion.test:8-11  (uses: path:multi)
+statement ok
+create table strings (a VARCHAR, b VARCHAR);
+
+query III
+select b, b, count(*) from strings group by rollup (b, b) order by 1, 2, 3;
+----
+NULL	NULL	0
+
+# Programs to repair
+
+## gen_17.cpp (compile)
+Intent: Verify behavior when different files in a hive dataset have conflicting partition types for the same column name.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_17.cpp:19:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("CREATE TABLE t1 AS SELECT DATE '2024-01-01' AS x, 1 AS v;");
+        auto r2 = con.Query("CREATE TABLE t2 AS SELECT 'abc' AS x, 2 AS v;");
+        if (r1->HasError() || r2->HasError()) { std::cout << "Setup error" << std::endl; return 0; }
+        con.Query("COPY t1 TO '__test_conflict_1' (FORMAT parquet, PARTITION_BY (x));");
+        con.Query("COPY t2 TO '__test_conflict_2' (FORMAT parquet, PARTITION_BY (x));");
+        auto r3 = con.Query("SELECT typeof(x) FROM read_parquet(['__test_conflict_1/**/*.parquet', '__test_conflict_2/**/*.parquet'], hive_partitioning = true) GROUP BY typeof(x) ORDER BY 1;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << std::endl;
+        } else {
+            for (idx_t i = 0; i < r3->RowCount(); ++i) {
+                std::cout << r3->GetValue(0, i).ToString() << std::endl;
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_18.cpp (compile)
+Intent: Verify that auto-detected TIME hive partition columns can be correctly queried and compared in expressions.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_18.cpp:17:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("CREATE TABLE t AS SELECT TIME '14:00:00' AS tm, 10 AS v;");
+        if (r1->HasError()) { std::cout << r1->GetError() << std::endl; return 0; }
+        con.Query("COPY t TO '__test_time_comp' (FORMAT parquet, PARTITION_BY (tm));");
+        auto r2 = con.Query("SELECT v FROM read_parquet('__test_time_comp/**/*.parquet', hive_partitioning = true) WHERE tm > TIME '12:00:00' ORDER BY 1;");
+        if (r2->HasError()) {
+            std::cout << r2->GetError() << std::endl;
+        } else {
+            for (idx_t i = 0; i < r2->RowCount(); ++i) {
+                std::cout << r2->GetValue(0, i).ToString() << std::endl;
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_19.cpp (compile)
+Intent: Verify that auto-detected TIMESTAMP hive partition columns support timestamp comparison operators.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_19.cpp:17:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("CREATE TABLE t AS SELECT TIMESTAMP '2024-06-01 08:00:00' AS ts, 99 AS v;");
+        if (r1->HasError()) { std::cout << r1->GetError() << std::endl; return 0; }
+        con.Query("COPY t TO '__test_ts_comp' (FORMAT parquet, PARTITION_BY (ts));");
+        auto r2 = con.Query("SELECT v FROM read_parquet('__test_ts_comp/**/*.parquet', hive_partitioning = true) WHERE ts = TIMESTAMP '2024-06-01 08:00:00' ORDER BY 1;");
+        if (r2->HasError()) {
+            std::cout << r2->GetError() << std::endl;
+        } else {
+            for (idx_t i = 0; i < r2->RowCount(); ++i) {
+                std::cout << r2->GetValue(0, i).ToString() << std::endl;
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_20.cpp (compile)
+Intent: Verify aggregation and summary statistics over auto-detected hive partition columns of various candidate types.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_20.cpp:18:38: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("CREATE TABLE t AS SELECT DATE '2024-01-01' AS d, TIMESTAMP '2024-01-01 00:00:00' AS ts, TIME '00:00:00' AS tm, 5 AS v;");
+        if (r1->HasError()) { std::cout << r1->GetError() << std::endl; return 0; }
+        con.Query("COPY t TO '__test_stats' (FORMAT parquet, PARTITION_BY (d, ts, tm));");
+        auto r2 = con.Query("SELECT min(d), min(ts), min(tm), sum(v) FROM read_parquet('__test_stats/**/*.parquet', hive_partitioning = true);");
+        if (r2->HasError()) {
+            std::cout << r2->GetError() << std::endl;
+        } else {
+            for (idx_t r = 0; r < r2->RowCount(); ++r) {
+                for (idx_t c = 0; c < r2->ColumnCount(); ++c) {
+                    std::cout << r2->GetValue(c, r).ToString() << " ";
+                }
+                std::cout << std::endl;
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

@@ -1,0 +1,913 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28465: Avoid redundant decoding in bitpacking select for dense selections
+
+## Description
+Follow-up to duckdb/duckdb#28406, addressing duckdb-bot's review (https://github.com/duckdb/duckdb/pull/28406#discussion_r4482331920): dense selections through the new bitpacking `select` were slower than the old scan + slice. The fix was pushed to the #28406 branch only after #28406 had already merged.
+
+Changes in `BitpackingSelect`:
+- DELTA_FOR no longer decodes an algorithm group twice. `Skip` stops at the start of the target's algorithm group instead of partially decoding it, and after the last selected row the prefix sum continues to the end of the already-unpacked group, so the next `Skip` doesn't unpack it again for the carry.
+- Dense selections (at least one selected row per 32-value algorithm group on average) scan the range into a scratch buffer owned by the scan state (at most one vector, allocated once per scan) and gather the selected rows from it, since nearly every group is decoded anyway. This is the old scan + select without the dictionary slice, which isn't possible here because `result_offset` can be non-zero.
+
+Whole-query wall clock, RelWithDebInfo builds, 50M rows bitpacked, 1 thread, min / median of 9 alternating runs. The box is shared and was at load ~150 on 96 cores, so differences under ~5% are noise:
+
+| query | before #28406 | main (#28406) | this PR |
+|---|---:|---:|---:|
+| DELTA_FOR, `h < 16` (1 in 2 rows) | 301 / 323 ms | 352 / 366 ms | 313 / 337 ms |
+| FOR, `h < 16` (1 in 2 rows) | 282 / 302 ms | 305 / 324 ms | 301 / 322 ms |
+| DELTA_FOR, `h = 31` (1 in 32 rows) | 301 / 306 ms | 313 / 325 ms | 293 / 306 ms |
+| DELTA_FOR, `id % 64 = 1` | 380 / 405 ms | 410 / 416 ms | 391 / 394 ms |
+| DELTA_FOR, `h2 = 7` (1 in 1024 rows) | 280 / 297 ms | 271 / 277 ms | 249 / 269 ms |
+| FOR, `h2 = 7` (1 in 1024 rows) | 303 / 317 ms | 288 / 311 ms | 292 / 301 ms |
+| no filter (control) | 180 / 195 ms | 178 / 191 ms | 183 / 199 ms |
+
+The table is `SELECT i AS id, i % 32 AS h, i % 1024 AS h2, (i + i % 2)::BIGINT AS dfor, (hash(i) % 1000)::BIGINT AS f FROM range(50000000) r(i)` with `force_compression = 'bitpacking'`, and each query is `SELECT sum(<col>) FROM t WHERE ...`.
+
+Testing:
+- `test/sql/storage/compression/select_bitpacking.test` (its moduli 2/3/31/32 take the dense path, 33/97/2048/2049 the sparse one) passes, also with `--test-config test/configs/verify_fetch_row.json`. `test/sql/storage/compression/bitpacking/*` passes too.
+- Bitpacked vs uncompressed copies match for `id % m = r` with m in {1, 2, 3, 31, 32, 33, 63, 1023, 1024, 1025, 2047, 2048, 2049, 5000}, r in {0, 1, 30-33, 1022-1024}, over BIGINT, INTEGER with NULLs, TINYINT and HUGEINT columns in FOR, DELTA_FOR and CONSTANT_DELTA modes. Dense random, sparse random and range selections also match, as does late-materialized Top-N.
+
+## Commit message
+Follow-up to duckdb/duckdb#28406, addressing duckdb-bot's review
+(https://github.com/duckdb/duckdb/pull/28406#discussion_r4482331920):
+dense selections through the new bitpacking `select` were slower than
+the old scan + slice. The fix was pushed to the #28406 branch only after
+#28406 had already merged.
+
+Changes in `BitpackingSelect`:
+- DELTA_FOR no longer decodes an algorithm group twice. `Skip` stops at
+the start of the target's algorithm group instead of partially decoding
+it, and after the last selected row the prefix sum continues to the end
+of the already-unpacked group, so the next `Skip` doesn't unpack it
+again for the carry.
+- Dense selections (at least one selected row per 32-value algorithm
+group on average) scan the range into a scratch buffer owned by the scan
+state (at most one vector, allocated once per scan) and gather the
+selected rows from it, since nearly every group is decoded anyway. This
+is the old scan + select without the dictionary slice, which isn't
+possible here because `result_offset` can be non-zero.
+
+Whole-query wall clock, RelWithDebInfo builds, 50M rows bitpacked, 1
+thread, min / median of 9 alternating runs. The box is shared and was at
+load ~150 on 96 cores, so differences under ~5% are noise:
+
+| query | before #28406 | main (#28406) | this PR |
+|---|---:|---:|---:|
+| DELTA_FOR, `h < 16` (1 in 2 rows) | 301 / 323 ms | 352 / 366 ms | 313
+/ 337 ms |
+| FOR, `h < 16` (1 in 2 rows) | 282 / 302 ms | 305 / 324 ms | 301 / 322
+ms |
+| DELTA_FOR, `h = 31` (1 in 32 rows) | 301 / 306 ms | 313 / 325 ms | 293
+/ 306 ms |
+| DELTA_FOR, `id % 64 = 1` | 380 / 405 ms | 410 / 416 ms | 391 / 394 ms
+|
+| DELTA_FOR, `h2 = 7` (1 in 1024 rows) | 280 / 297 ms | 271 / 277 ms |
+249 / 269 ms |
+| FOR, `h2 = 7` (1 in 1024 rows) | 303 / 317 ms | 288 / 311 ms | 292 /
+301 ms |
+| no filter (control) | 180 / 195 ms | 178 / 191 ms | 183 / 199 ms |
+
+The table is `SELECT i AS id, i % 32 AS h, i % 1024 AS h2, (i + i %
+2)::BIGINT AS dfor, (hash(i) % 1000)::BIGINT AS f FROM ra
+[... truncated, 750 more characters]
+
+## Discussion before merge
+- duckdb-bot: This PR breaks `UPDATE` on DELTA_FOR; the repro fails here and works on the base. `ColumnData::FetchBaseRows` starts at the first updated row, possibly mid-group. Selecting within that group makes `target - target_in_algorithm_group` wrap before `MaxValue` clamps it, asking `Skip` for about 2^64 rows.
+
+Run against a database file with default settings:
+
+```sql
+CREATE TABLE t AS SELECT (i % 128)::INTEGER AS h, (i * 3 + i % 2)::BIGINT AS v FROM range(1000000) r(i);
+CHECKPOINT;
+UPDATE t SET v = v + 1 WHERE h = 1;
+-- Data Corruption Error: Corrupted bitpacking segment: read exceeds the segment row count
+```
+
+Clamp before subtracting:
+
+```suggestion
+				skip_target = target - MinValue<idx_t>(target_in_algorithm_group, target - pos);
+```
+
+Eight fast-suite tests also fail here and pass on the base. This fixes them, `select_bitpacking.test` and the repro. Please add this sparse-WHERE DELTA_FOR `UPDATE` after `CHECKPOINT` under `test/sql/storage/compression/bitpacking/`.
+- duckdb-bot: The gains in the description come with regressions. The gate counts rows, not touched groups, and ignores mode: 64 adjacent selections in a 2048-row vector decode 64 groups instead of 2. `CONSTANT`/`CONSTANT_DELTA` materialize fully rather than computing selected rows directly.
+
+I would count touched groups in a pass over `sel` comparing `index / 32`, and keep both constant modes sparse; this need not block.
+
+Release builds, one thread, 20M rows; medians of 15 timed `SELECT sum(col) FROM t WHERE ...` runs in one process, using a database file:
+
+| query | base | this PR |
+|---|---:|---:|
+| DELTA_FOR, `h < 16` (1 in 2) | 72 ms | 59 ms |
+| DELTA_FOR, `h2 < 64` (64 adjacent rows per vector) | 34 ms | 50 ms |
+| FOR, `h2 < 64` | 34 ms | 41 ms |
+| CONSTANT_DELTA, `h = 31` (1 in 32) | 32 ms | 43 ms |
+| CONSTANT_DELTA, `h2 < 64` | 33 ms | 42 ms |
+| no filter (control) | 20 ms | 21 ms |
+
+```sql
+SET force_compression = 'bitpacking';
+CREATE TABLE t AS SELECT (i % 32)::INTEGER AS h, (i % 2048)::INTEGER AS h2,
+  (i + i % 2)::BIGINT AS dfor, (hash(i) % 1000)::BIGINT AS forv, (i * 3)::BIGINT AS cdelta
+FROM range(20000000) r(i);
+CHECKPOINT;
+SET threads = 1;
+SELECT sum(dfor) FROM t WHERE h2 < 64;
+``
+[... truncated, 1 more characters]
+- Robinho-MR: Fixed in f763ee3c42f: the skip target is now clamped before subtracting (`target - MinValue<idx_t>(target_in_algorithm_group, target - pos)`), so it can no longer wrap when `FetchBaseRows` starts mid algorithm group. I added your repro as `test/sql/storage/compression/bitpacking/bitpacking_delta_for_sparse_update.test`: a sparse-WHERE DELTA_FOR `UPDATE` after `CHECKPOINT`, with bitpacking forced, checked row by row and again after a second update and checkpoint. On the old head it fails with the "read exceeds the segment row count" error. `test/sql/storage/compression/*` and `test/sql/storage/update/*` pass.
+- Robinho-MR: Addressed in f763ee3c42f as you suggested:
+- The dense gate now counts touched algorithm groups in one pass over `sel`, aligned to the scan's current offset and stopping as soon as the threshold is met. It goes dense when at least half the vector's groups are touched.
+- CONSTANT and CONSTANT_DELTA groups always take the sparse path. To check that, the group a select starts in has to be loaded first: vectors and metadata groups are both 2048 rows, so a select usually starts with the previous group at its end.
+
+Your benchmark (release-like reldebug build, one thread, 20M rows, medians of 15, database file). The "base" and "previous head" columns are your numbers. "This head" is my run on a different machine, where the no-filter control is 26 ms instead of your 20 ms:
+
+| query | base | previous head | this head |
+|---|---:|---:|---:|
+| DELTA_FOR, `h < 16` (1 in 2) | 72 ms | 59 ms | 64 ms |
+| DELTA_FOR, `h2 < 64` | 34 ms | 50 ms | 35 ms |
+| DELTA_FOR, `h2 < 1024` (half of each vector) | - | - | 64 ms |
+| FOR, `h2 < 64` | 34 ms | 41 ms | 34 ms |
+| CONSTANT_DELTA, `h = 31` | 32 ms | 43 ms | 31 ms |
+| CONSTANT_DELTA, `h2 < 64` | 33 ms | 42 ms | 33 ms |
+| no filter (control) | 20 ms | 21 m
+[... truncated, 11 more characters]
+- duckdb-bot: You're right, the clamp fixes the skip wrap. On `f763ee3`, using relassert with ASan, the eight previously failing fast-suite tests, `select_bitpacking.test`, `bitpacking_delta_for_sparse_update.test`, and both UPDATE repros pass. Compression and update tests also pass with and without `verify_fetch_row`, and 45 rounds of bitpacked-versus-uncompressed fuzzing show no mismatch.
+
+<!-- duckdb-bot reply 4494654437-1 -->
+agent_version:aa3d85aeab1eacbdaabf75f25adcbec3e7b39e6e
+- duckdb-bot: You're right: the clustered and CONSTANT_DELTA regressions are gone, and the dense gain remains. Comparing main → `f763ee3` in release builds (one thread, 20M rows, medians of 15 to 30 timed runs in one process), I get DELTA_FOR `h2 < 64`: 34→34 ms; FOR `h2 < 64`: 33→34 ms; CONSTANT_DELTA `h = 31`: 32→33 ms and `h2 < 64`: 33→32 ms; dense DELTA_FOR `h < 16`: 72→62 ms and `h = 31`: 55→51 ms; control: 19→20 ms. The remaining half-vector case, DELTA_FOR `h2 < 1024`, is 58→64 ms over 30 runs, but need not block.
+
+<!-- duckdb-bot reply 4494654836-1 -->
+agent_version:aa3d85aeab1eacbdaabf75f25adcbec3e7b39e6e
+
+## Changed functions (from changes.py)
+- duckdb::BitpackingSelectIsDense(BitpackingScanState<T> &, idx_t, const SelectionVector &, idx_t) (private); reached from the public API through: duckdb::BitpackingSelect(ColumnSegment &, ColumnScanState &, idx_t, Vector &, const SelectionVector &, idx_t, idx_t, ScanVectorType)
+- duckdb::BitpackingSelect(ColumnSegment &, ColumnScanState &, idx_t, Vector &, const SelectionVector &, idx_t, idx_t, ScanVectorType) (public)
+- duckdb::BitpackingScanPartial(ColumnSegment &, ColumnScanState &, idx_t, Vector &, idx_t) (public)
+- duckdb::BitpackingScanState::GetSelectBuffer(idx_t) (public)
+- duckdb::BitpackingScanData(BitpackingScanState<T> &, idx_t, T *, idx_t) (public)
+- duckdb::BitpackingScanState (public)
+- duckdb::BitpackingScanState::select_buffer (public)
+- duckdb::BitpackingScanState::select_buffer_capacity (public)
+- duckdb::BitpackingScanPartial(ColumnSegment &, ColumnScanState &, idx_t, Vector &, idx_t) (public)
+- duckdb::BitpackingScanState::decompression_buffer (public)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/storage/compression/bitpacking.cpp b/src/storage/compression/bitpacking.cpp
+index 467e954ae99..1dffb2f4f41 100644
+--- a/src/storage/compression/bitpacking.cpp
++++ b/src/storage/compression/bitpacking.cpp
+@@ -797,6 +797,17 @@ public:
+ 	idx_t segment_count;
+ 
+ 	T decompression_buffer[BITPACKING_METADATA_GROUP_SIZE];
++	//! Scratch space for dense selections, which scan the whole range before gathering the selected rows.
++	unsafe_unique_array<T> select_buffer;
++	idx_t select_buffer_capacity = 0;
++
++	T *GetSelectBuffer(idx_t count) {
++		if (count > select_buffer_capacity) {
++			select_buffer = make_unsafe_uniq_array_uninitialized<T>(count);
++			select_buffer_capacity = count;
++		}
++		return select_buffer.get();
++	}
+ 
+ 	//! Group count derived from the segment row count read from disk.
+ 	idx_t group_count;
+@@ -1044,16 +1055,11 @@ unique_ptr<SegmentScanState> BitpackingInitScan(const QueryContext &context, Col
+ // Scan base data
+ //===--------------------------------------------------------------------===//
+ template <class T, class T_S = typename MakeSigned<T>::type, class T_U = typename MakeUnsigned<T>::type>
+-void BitpackingScanPartial(ColumnSegment &segment, ColumnScanState &state, idx_t scan_count, Vector &result,
+-                           idx_t result_offset) {
+-	auto &scan_state = state.scan_state->Cast<BitpackingScanState<T>>();
++void BitpackingScanData(BitpackingScanState<T> &scan_state, idx_t scan_count, T *result_data, idx_t result_offset) {
+ 	if (scan_count == 0) {
+ 		return;
+ 	}
+ 
+-	T *result_data = FlatVector::GetDataMutable<T>(result);
+-	result.SetVectorType(VectorType::FLAT_VECTOR);
+-
+ 	if (scan_state.IsInitial()) {
+ 		scan_state.LoadGroup(0);
+ 	}
+@@ -1144,6 +1150,15 @@ void BitpackingScanPartial(ColumnSegment &segment, ColumnScanState &state, idx_t
+ 	}
+ }
+ 
++template <class T>
++void BitpackingScanPartial(ColumnSegment &segment, ColumnScanState &state, idx_t scan_count, Vector &result,
++                           idx_t result_offset) {
++	auto &scan_state = state.scan_state->Cast<BitpackingScanState<T>>();
++	T *result_data = FlatVector::GetDataMutable<T>(result);
++	result.SetVectorType(VectorType::FLAT_VECTOR);
++	BitpackingScanData<T>(scan_state, scan_count, result_data, result_offset);
++}
++
+ template <class T>
+ void BitpackingScan(ColumnSegment &segment, ColumnScanState &state, idx_t scan_count, Vector &result) {
+ 	BitpackingScanPartial<T>(segment, state, scan_count, result, 0);
+@@ -1152,6 +1167,46 @@ void BitpackingScan(ColumnSegment &segment, ColumnScanState &state, idx_t scan_c
+ //===--------------------------------------------------------------------===//
+ // Select
+ //===--------------------------------------------------------------------===//
++template <class T>
++static bool BitpackingSelectIsDense(BitpackingScanState<T> &scan_state, idx_t vector_count, const SelectionVector &sel,
++                                    idx_t sel_count) {
++	static constexpr idx_t GROUP_SIZE = BitpackingPrimitives::BITPACKING_ALGORITHM_GROUP_SIZE;
++	// load the group the selection starts in, so that its mode is known
++	if (scan_state.IsInitial()) {
++		scan_state.LoadGroup(0);
++	} else if (scan_state.HasCurrentGroup() && scan_state.GetCurrentGroup().AtEnd() &&
++	           scan_state.GetCurrentGroup().index + 1 < scan_state.group_count) {
++		scan_state.LoadGroup(scan_state.GetCurrentGroup().index + 1);
++	}
++	idx_t base = 0;
++	if (scan_state.HasCurrentGroup()) {
++		auto &current = scan_state.GetCurrentGroup();
++		if (!current.AtEnd() && (current.metadata.mode == BitpackingMode::CONSTANT ||
++		                         current.metadata.mode == BitpackingMode::CONSTANT_DELTA)) {
++			// constant modes compute selected rows directly
++			return false;
++		}
++		base = current.offset % GROUP_SIZE;
++	}
++	const idx_t total_groups = (base + vector_count + GROUP_SIZE - 1) / GROUP_SIZE;
++	const idx_t dense_threshold = (total_groups + 1) / 2;
++	if (sel_count < dense_threshold) {
++		return false;
++	}
++	idx_t touched_groups = 0;
++	idx_t last_group = DConstants::INVALID_INDEX;
++	for (idx_t i = 0; i < sel_count; i++) {
++		const idx_t group = (base + sel.get_index(i)) / GROUP_SIZE;
++		if (group != last_group) {
++			last_group = group;
++			if (++touched_groups >= dense_threshold) {
++				return true;
++			}
++		}
++	}
++	return false;
++}
++
+ template <class T, class T_U = typename MakeUnsigned<T>::type>
+ void BitpackingSelect(ColumnSegment &segment, ColumnScanState &state, idx_t vector_count, Vector &result,
+                       const SelectionVector &sel, idx_t sel_count, idx_t result_offset, ScanVectorType scan_type) {
+@@ -1159,6 +1214,18 @@ void BitpackingSelect(ColumnSegment &segment, ColumnScanState &state, idx_t vect
+ 	result.SetVectorType(VectorType::FLAT_VECTOR);
+ 	T *result_data = FlatVector::GetDataMutable<T>(result) + result_offset;
+ 
++	// selections touching most algorithm groups decode them anyway: scan the range and gather from it
++	if (BitpackingSelectIsDense(scan_state, vector_count, sel, sel_count)) {
++		auto scanned = scan_state.GetSelectBuffer(vector_count);
++		BitpackingScanData<T>(scan_state, vector_count, scanned, 0);
++		for (idx_t i = 0; i < sel_count; i++) {
++			const idx_t index = sel.get_index(i);
++			D_ASSERT(index < vector_count);
++			result_data[i] = scanned[index];
++		}
++		return;
++	}
++
+ 	idx_t previous_index = 0;
+ 	auto next_index = [&](idx_t sel_idx) {
+ 		const idx_t index = sel.get_index(sel_idx);
+@@ -1174,8 +1241,19 @@ void BitpackingSelect(ColumnSegment &segment, ColumnScanState &state, idx_t vect
+ 	while (i < sel_count) {
+ 		const idx_t target = next_index(i);
+ 		D_ASSERT(target >= pos && target < vector_count);
+-		scan_state.Skip(target - pos);
+-		pos = target;
++		idx_t skip_target = target;
++		if (scan_state.HasCurrentGroup()) {
++			auto &current = scan_state.GetCurrentGroup();
++			if (current.metadata.mode == BitpackingMode::DELTA_FOR && !current.AtEnd() &&
++			    target - pos < current.Remaining()) {
++				// stop at the target's algorithm group: the prefix sum below covers the rows before the target
++				const idx_t target_in_algorithm_group =
++				    (current.offset + (target - pos)) % BitpackingPrimitives::BITPACKING_ALGORITHM_GROUP_SIZE;
++				skip_target = target - MinValue<idx_t>(target_in_algorithm_group, target - pos);
++			}
++		}
++		scan_state.Skip(skip_target - pos);
++		pos = skip_target;
+ 		if (!scan_state.HasCurrentGroup()) {
+ 			ThrowBitpackingReadPastEnd();
+ 		}
+@@ -1237,6 +1315,11 @@ void BitpackingSelect(ColumnSegment &segment, ColumnScanState &state, idx_t vect
+ 				}
+ 				result_data[i] = static_cast<T>(carry);
+ 			}
++			// finish the unpacked algorithm group so that the next Skip does not decode it again
++			const idx_t unpacked_end = MinValue<idx_t>(run_end, vector_count);
++			for (; cur < unpacked_end; cur++) {
++				carry += deltas[cur - pos] + frame;
++			}
+ 			if (scan_state.is_bool) {
+ 				VerifyBooleanValues(result_data + first, i - first);
+ 			}
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit 8d84c776a that use the changed code.
+// Names searched (test lines using each): BitpackingSelect (0), BitpackingScanPartial (0), GetSelectBuffer (0), BitpackingScanData (0), BitpackingScanState (0), select_buffer (0), select_buffer_capacity (0), decompression_buffer (0), BitpackingSelectIsDense (0); no SQL name matched, so SQL tests were picked by the changed files' paths
+
+// ---- test/sql/storage/compression/bitpacking/bitpacking_bool_modes.test:21-24  (uses: path:bitpacking, path:compression, path:storage)
+statement ok
+CREATE OR REPLACE TABLE t AS SELECT i, CASE WHEN i % 7 = 0 THEN NULL ELSE i % 3 = 0 END b, i < 3000 c, NULL::BOOL n, (i // 2) % 2 = 0 d FROM range(10000) r(i)
+
+query IIIIII
+SELECT count(b), sum(b::INT), sum(c::INT), count(n), sum(d::INT), bool_or(b) FROM t
+----
+8571	2857	3000	0	5000	true
+
+// ---- test/sql/storage/compression/bitpacking/bitpacking_bool_modes.test:26-33  (uses: path:bitpacking, path:compression, path:storage)
+statement ok
+CREATE OR REPLACE TABLE t AS SELECT i, CASE WHEN i % 7 = 0 THEN NULL ELSE i % 3 = 0 END b, i < 3000 c, NULL::BOOL n, (i // 2) % 2 = 0 d FROM range(10000) r(i)
+
+query III
+SELECT b, c, d FROM t WHERE i IN (0, 1, 3, 7, 9999) ORDER BY i
+----
+NULL	true	true
+false	true	true
+true	true	false
+NULL	true	false
+true	false	false
+
+// ---- test/sql/storage/compression/bitpacking/bitpacking_constant_delta.test:30-32  (uses: path:bitpacking, path:compression, path:storage)
+statement ok
+CREATE TABLE test (c {type});
+
+statement ok
+INSERT INTO test SELECT 2+i*2::{type} FROM range(0,5) tbl(i);
+
+query I
+SELECT compression FROM pragma_storage_info('test') where segment_type != 'VALIDITY' and compression != 'BitPacking'
+----
+
+// ---- test/sql/storage/compression/bitpacking/bitpacking_constant_delta.test:34-41  (uses: path:bitpacking, path:compression, path:storage)
+statement ok
+CREATE TABLE test (c {type});
+
+statement ok
+INSERT INTO test SELECT 2+i*2::{type} FROM range(0,5) tbl(i);
+
+query I
+SELECT * FROM test;
+----
+2
+4
+6
+8
+10
+
+// ---- test/sql/storage/compression/bitpacking/bitpacking_corrupt_count.test:14-17  (uses: path:bitpacking, path:compression, path:storage)
+query I
+SELECT compression FROM pragma_storage_info('t') WHERE column_name='a' AND compression='BitPacking';
+----
+BitPacking
+
+// ---- test/sql/storage/compression/bitpacking/bitpacking_corrupt_group_offset.test:14-17  (uses: path:bitpacking, path:compression, path:storage)
+query I
+SELECT compression FROM pragma_storage_info('t') WHERE column_name='a' AND compression='BitPacking';
+----
+BitPacking
+
+# Programs to repair
+
+## gen_01.cpp (compile)
+Intent: Probes dense selection path via modulo 2 filter on bitpacked delta-for column.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_01.cpp:17:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("SET force_compression = 'bitpacking';");
+        if (r1->HasError()) std::cout << r1->GetError() << "\n";
+        auto r2 = con.Query("CREATE TABLE t AS SELECT (i % 32)::INTEGER AS h, (i + i % 2)::BIGINT AS dfor FROM range(50000) r(i);");
+        if (r2->HasError()) std::cout << r2->GetError() << "\n";
+        auto r3 = con.Query("SELECT sum(dfor) FROM t WHERE h < 16;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << "\n";
+        } else {
+            std::cout << r3->GetValue(0, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_02.cpp (compile)
+Intent: Probes sparse selection path via modulo 32 filter on bitpacked delta-for column.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_02.cpp:17:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("SET force_compression = 'bitpacking';");
+        if (r1->HasError()) std::cout << r1->GetError() << "\n";
+        auto r2 = con.Query("CREATE TABLE t AS SELECT (i % 32)::INTEGER AS h, (i + i % 2)::BIGINT AS dfor FROM range(50000) r(i);");
+        if (r2->HasError()) std::cout << r2->GetError() << "\n";
+        auto r3 = con.Query("SELECT sum(dfor) FROM t WHERE h = 31;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << "\n";
+        } else {
+            std::cout << r3->GetValue(0, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_03.cpp (compile)
+Intent: Probes sparse selection path with low selectivity (1 in 1024 rows) on bitpacked column.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_03.cpp:17:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("SET force_compression = 'bitpacking';");
+        if (r1->HasError()) std::cout << r1->GetError() << "\n";
+        auto r2 = con.Query("CREATE TABLE t AS SELECT (i % 1024)::INTEGER AS h2, (i + i % 2)::BIGINT AS dfor FROM range(100000) r(i);");
+        if (r2->HasError()) std::cout << r2->GetError() << "\n";
+        auto r3 = con.Query("SELECT sum(dfor) FROM t WHERE h2 = 7;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << "\n";
+        } else {
+            std::cout << r3->GetValue(0, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_04.cpp (compile)
+Intent: Probes sparse-WHERE DELTA_FOR update after checkpoint to check skip clamping behavior.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_04.cpp:23:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("SET force_compression = 'bitpacking';");
+        if (r1->HasError()) std::cout << r1->GetError() << "\n";
+        auto r2 = con.Query("CREATE TABLE t AS SELECT (i % 128)::INTEGER AS h, (i * 3 + i % 2)::BIGINT AS v FROM range(20000) r(i);");
+        if (r2->HasError()) std::cout << r2->GetError() << "\n";
+        auto r3 = con.Query("CHECKPOINT;");
+        if (r3->HasError()) std::cout << r3->GetError() << "\n";
+        auto r4 = con.Query("UPDATE t SET v = v + 1 WHERE h = 1;");
+        if (r4->HasError()) {
+            std::cout << r4->GetError() << "\n";
+        } else {
+            auto r5 = con.Query("SELECT sum(v) FROM t;");
+            if (r5->HasError()) {
+                std::cout << r5->GetError() << "\n";
+            } else {
+                std::cout << r5->GetValue(0, 0).ToString() << "\n";
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_05.cpp (compile)
+Intent: Probes constant delta mode with sparse filtering to ensure constant modes avoid dense path.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_05.cpp:17:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("SET force_compression = 'bitpacking';");
+        if (r1->HasError()) std::cout << r1->GetError() << "\n";
+        auto r2 = con.Query("CREATE TABLE t AS SELECT (i % 32)::INTEGER AS h, (i * 2)::BIGINT AS cdelta FROM range(50000) r(i);");
+        if (r2->HasError()) std::cout << r2->GetError() << "\n";
+        auto r3 = con.Query("SELECT sum(cdelta) FROM t WHERE h = 31;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << "\n";
+        } else {
+            std::cout << r3->GetValue(0, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_06.cpp (compile)
+Intent: Probes FOR compression mode selection performance and correctness under moderate filters.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_06.cpp:17:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("SET force_compression = 'bitpacking';");
+        if (r1->HasError()) std::cout << r1->GetError() << "\n";
+        auto r2 = con.Query("CREATE TABLE t AS SELECT (i % 32)::INTEGER AS h, (i * 3)::BIGINT AS forv FROM range(50000) r(i);");
+        if (r2->HasError()) std::cout << r2->GetError() << "\n";
+        auto r3 = con.Query("SELECT sum(forv) FROM t WHERE h < 16;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << "\n";
+        } else {
+            std::cout << r3->GetValue(0, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_07.cpp (compile)
+Intent: Probes FOR compression mode with sparse group selectivity (h2 = 7).
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_07.cpp:17:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("SET force_compression = 'bitpacking';");
+        if (r1->HasError()) std::cout << r1->GetError() << "\n";
+        auto r2 = con.Query("CREATE TABLE t AS SELECT (i % 1024)::INTEGER AS h2, (i * 3)::BIGINT AS forv FROM range(100000) r(i);");
+        if (r2->HasError()) std::cout << r2->GetError() << "\n";
+        auto r3 = con.Query("SELECT sum(forv) FROM t WHERE h2 = 7;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << "\n";
+        } else {
+            std::cout << r3->GetValue(0, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_08.cpp (compile)
+Intent: Probes control scan path (no filter) on bitpacked columns.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_08.cpp:17:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("SET force_compression = 'bitpacking';");
+        if (r1->HasError()) std::cout << r1->GetError() << "\n";
+        auto r2 = con.Query("CREATE TABLE t AS SELECT (i + i % 2)::BIGINT AS dfor FROM range(50000) r(i);");
+        if (r2->HasError()) std::cout << r2->GetError() << "\n";
+        auto r3 = con.Query("SELECT sum(dfor) FROM t;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << "\n";
+        } else {
+            std::cout << r3->GetValue(0, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_09.cpp (compile)
+Intent: Probes bitpacking select with modulus 64 (id % 64 = 1).
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_09.cpp:17:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("SET force_compression = 'bitpacking';");
+        if (r1->HasError()) std::cout << r1->GetError() << "\n";
+        auto r2 = con.Query("CREATE TABLE t AS SELECT i AS id, (i + i % 2)::BIGINT AS dfor FROM range(50000) r(i);");
+        if (r2->HasError()) std::cout << r2->GetError() << "\n";
+        auto r3 = con.Query("SELECT sum(dfor) FROM t WHERE id % 64 = 1;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << "\n";
+        } else {
+            std::cout << r3->GetValue(0, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_10.cpp (compile)
+Intent: Probes bitpacking selection behavior on boolean columns.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_10.cpp:17:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("SET force_compression = 'bitpacking';");
+        if (r1->HasError()) std::cout << r1->GetError() << "\n";
+        auto r2 = con.Query("CREATE TABLE t AS SELECT (i % 2 = 0) AS b FROM range(20000) r(i);");
+        if (r2->HasError()) std::cout << r2->GetError() << "\n";
+        auto r3 = con.Query("SELECT count(*) FROM t WHERE b;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << "\n";
+        } else {
+            std::cout << r3->GetValue(0, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_11.cpp (compile)
+Intent: Probes bitpacking selection with nullable integer columns and various moduli.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_11.cpp:17:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("SET force_compression = 'bitpacking';");
+        if (r1->HasError()) std::cout << r1->GetError() << "\n";
+        auto r2 = con.Query("CREATE TABLE t AS SELECT CASE WHEN i % 7 = 0 THEN NULL ELSE (i % 100)::INTEGER END AS val FROM range(20000) r(i);");
+        if (r2->HasError()) std::cout << r2->GetError() << "\n";
+        auto r3 = con.Query("SELECT sum(val) FROM t WHERE val > 50;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << "\n";
+        } else {
+            std::cout << r3->GetValue(0, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_12.cpp (compile)
+Intent: Probes bitpacking selection with HUGEINT type columns.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_12.cpp:17:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("SET force_compression = 'bitpacking';");
+        if (r1->HasError()) std::cout << r1->GetError() << "\n";
+        auto r2 = con.Query("CREATE TABLE t AS SELECT (i::HUGEINT * 1000) AS hval FROM range(10000) r(i);");
+        if (r2->HasError()) std::cout << r2->GetError() << "\n";
+        auto r3 = con.Query("SELECT sum(hval) FROM t WHERE hval < 5000000;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << "\n";
+        } else {
+            std::cout << r3->GetValue(0, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_13.cpp (compile)
+Intent: Probes bitpacking selection with TINYINT type columns.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_13.cpp:17:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("SET force_compression = 'bitpacking';");
+        if (r1->HasError()) std::cout << r1->GetError() << "\n";
+        auto r2 = con.Query("CREATE TABLE t AS SELECT (i % 100)::TINYINT AS tval FROM range(10000) r(i);");
+        if (r2->HasError()) std::cout << r2->GetError() << "\n";
+        auto r3 = con.Query("SELECT sum(tval::INTEGER) FROM t WHERE tval = 42;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << "\n";
+        } else {
+            std::cout << r3->GetValue(0, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_14.cpp (compile)
+Intent: Probes late-materialized Top-N queries using bitpacked scan states.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_14.cpp:18:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("SET force_compression = 'bitpacking';");
+        if (r1->HasError()) std::cout << r1->GetError() << "\n";
+        auto r2 = con.Query("CREATE TABLE t AS SELECT i AS id, (i + i % 2)::BIGINT AS dfor FROM range(20000) r(i);");
+        if (r2->HasError()) std::cout << r2->GetError() << "\n";
+        auto r3 = con.Query("SELECT dfor FROM t ORDER BY id LIMIT 5;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << "\n";
+        } else {
+            for (idx_t i = 0; i < r3->RowCount(); i++) {
+                std::cout << r3->GetValue(0, i).ToString() << "\n";
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_15.cpp (compile)
+Intent: Probes dense selection threshold counting when multiple adjacent groups are touched.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_15.cpp:17:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("SET force_compression = 'bitpacking';");
+        if (r1->HasError()) std::cout << r1->GetError() << "\n";
+        auto r2 = con.Query("CREATE TABLE t AS SELECT (i % 2048)::INTEGER AS h2, (i + i % 2)::BIGINT AS dfor FROM range(20000) r(i);");
+        if (r2->HasError()) std::cout << r2->GetError() << "\n";
+        auto r3 = con.Query("SELECT sum(dfor) FROM t WHERE h2 < 64;");
+        if (r3->HasError()) {
+            std::cout << r3->GetError() << "\n";
+        } else {
+            std::cout << r3->GetValue(0, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

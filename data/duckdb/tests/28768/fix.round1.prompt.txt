@@ -1,0 +1,716 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28768: Order small runtime filter builds before filtered and nested scans
+
+## Description
+IMDB 05c can report much higher intermediate cardinalities with an unchanged physical plan. Filtered scans and scans feeding nested join builds currently do not wait for ordinary runtime filter producers, so they can snapshot their filters before a small dimension build publishes its filter. In 05c, missing the `company_type_id = 2` filter makes the `movie_companies` scan emit 295,628 rows instead of 798.
+
+Allow these scans to wait when the producer's estimated build fits in one vector. Keep the existing build/probe size guard, cycle checks, and CTE disjunction scheduling behavior. The regression test checks the filtered nested build scan's cardinality with one and four threads, plus prepared executions after changing and emptying the dimension.
+
+Reproduced the exact costs from [the failing CI job for #28750](https://github.com/duckdb/duckdb/actions/runs/43249792499/job/131303617671?pr=28750):
+
+| 05c measured cost | Before | After |
+| --- | ---: | ---: |
+| Total join output | 107,606 | 2,872 |
+| Build input | 296,506 | 1,676 |
+| Probe input | 190,121 | 2,843 |
+
+Both results were stable over 30 tries against the same database. The physical plan and static filters were identical.
+
+note: the IMDB cost plan regression is flaky so it sometimes blocked an unrelated PR from merging.
+
+## Commit message
+IMDB 05c can report much higher intermediate cardinalities with an
+unchanged physical plan. Filtered scans and scans feeding nested join
+builds currently do not wait for ordinary runtime filter producers, so
+they can snapshot their filters before a small dimension build publishes
+its filter. In 05c, missing the `company_type_id = 2` filter makes the
+`movie_companies` scan emit 295,628 rows instead of 798.
+
+Allow these scans to wait when the producer's estimated build fits in
+one vector. Keep the existing build/probe size guard, cycle checks, and
+CTE disjunction scheduling behavior. The regression test checks the
+filtered nested build scan's cardinality with one and four threads, plus
+prepared executions after changing and emptying the dimension.
+
+Reproduced the exact costs from [the failing CI job for
+#28750](https://github.com/duckdb/duckdb/actions/runs/43249792499/job/131303617671?pr=28750):
+
+| 05c measured cost | Before | After |
+| --- | ---: | ---: |
+| Total join output | 107,606 | 2,872 |
+| Build input | 296,506 | 1,676 |
+| Probe input | 190,121 | 2,843 |
+
+Both results were stable over 30 tries against the same database. The
+physical plan and static filters were identical.
+
+note: the IMDB cost plan regression is flaky so it sometimes blocked an
+unrelated PR from merging.
+
+## Discussion before merge
+- lnkuiper: Thanks! Codex found a small issue, which I was able to fix. LGTM now
+
+## Changed functions (from changes.py)
+- duckdb::ScheduleRuntimeFiltersInternal(PipelineSchedule &, bool, bool) (private); reached from the public API through: duckdb::AddRuntimeFilterScheduleDependencies(PipelineSchedule &), duckdb::ClearRuntimeFilters(PipelineSchedule &), duckdb::ScheduleRuntimeFilters(PipelineSchedule &)
+- duckdb::IsSmallBuild(const PhysicalOperator &) (private); reached from the public API through: duckdb::AddRuntimeFilterScheduleDependencies(PipelineSchedule &), duckdb::ClearRuntimeFilters(PipelineSchedule &), duckdb::ScheduleRuntimeFilters(PipelineSchedule &)
+- duckdb::ScheduleRuntimeFiltersInternal::FilterSource (public)
+- duckdb::ScheduleRuntimeFiltersInternal::FilterSource::small_build_only (public)
+- duckdb::ScheduleRuntimeFiltersInternal::FilterSource::stage_idx (public)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/parallel/runtime_filter_schedule.cpp b/src/parallel/runtime_filter_schedule.cpp
+index e1369299079..1caa71e1f83 100644
+--- a/src/parallel/runtime_filter_schedule.cpp
++++ b/src/parallel/runtime_filter_schedule.cpp
+@@ -23,6 +23,18 @@ static optional_ptr<PhysicalComparisonJoin> RuntimeFilterProducer(Pipeline &pipe
+ 	}
+ }
+ 
++static bool IsSmallBuild(const PhysicalOperator &op) {
++	if (op.estimated_cardinality > DEFAULT_STANDARD_VECTOR_SIZE || op.IsSink()) {
++		return false;
++	}
++	for (auto &child : op.children) {
++		if (!IsSmallBuild(child.get())) {
++			return false;
++		}
++	}
++	return true;
++}
++
+ static bool HasJoinSink(Pipeline &pipeline) {
+ 	auto sink = pipeline.GetSink();
+ 	if (!sink) {
+@@ -128,7 +140,11 @@ static void ScheduleRuntimeFiltersInternal(PipelineSchedule &schedule, bool clea
+ 		dependency_check = RuntimeFilterDependencyCheck(schedule);
+ 		join_build_stages = CollectJoinBuildStages(schedule);
+ 	}
+-	reference_map_t<DynamicTableFilterSet, vector<idx_t>> sources;
++	struct FilterSource {
++		idx_t stage_idx;
++		bool small_build_only;
++	};
++	reference_map_t<DynamicTableFilterSet, vector<FilterSource>> sources;
+ 	for (idx_t stage_idx = 0; add_edges && stage_idx < schedule.stages.size(); stage_idx++) {
+ 		auto &stage = schedule.stages[stage_idx];
+ 		auto &pipeline = *stage.pipeline;
+@@ -143,12 +159,12 @@ static void ScheduleRuntimeFiltersInternal(PipelineSchedule &schedule, bool clea
+ 		    scan.function.global_initialization == TableFunctionInitialization::INITIALIZE_ON_SCHEDULE) {
+ 			continue;
+ 		}
+-		if (!join_build_stages[stage_idx] && (!scan.table_filters || (!scan.table_filters->HasFilters() &&
+-		                                                              !scan.table_filters->HasMultiColumnFilters()))) {
+-			sources[*scan.dynamic_filters].push_back(stage_idx);
+-		}
++		const auto small_build_only =
++		    join_build_stages[stage_idx] ||
++		    (scan.table_filters && (scan.table_filters->HasFilters() || scan.table_filters->HasMultiColumnFilters()));
++		sources[*scan.dynamic_filters].push_back({stage_idx, small_build_only});
+ 		for (auto &filters : scan.dynamic_filters->GetDisjunctionFilters()) {
+-			sources[filters.get()].push_back(stage_idx);
++			sources[filters.get()].push_back({stage_idx, false});
+ 		}
+ 	}
+ 
+@@ -157,6 +173,7 @@ static void ScheduleRuntimeFiltersInternal(PipelineSchedule &schedule, bool clea
+ 		auto &publication = publications[producer];
+ 		auto build_estimate = producer.children[1].get().estimated_cardinality;
+ 		auto probe_estimate = producer.children[0].get().estimated_cardinality;
++		const auto small_build = add_edges && IsSmallBuild(producer.children[1].get());
+ 		for (auto &target : producer.filter_pushdown->probe_info) {
+ 			if (clear_filters) {
+ 				// Clear previous executions before any scan can take its filter snapshot.
+@@ -170,7 +187,12 @@ static void ScheduleRuntimeFiltersInternal(PipelineSchedule &schedule, bool clea
+ 			    build_estimate >= MaxValue(probe_estimate, target.estimated_scan_cardinality)) {
+ 				continue;
+ 			}
+-			for (auto execution : source->second) {
++			for (auto &filter_source : source->second) {
++				// A small aggregate or join result can still require expensive inputs.
++				if (filter_source.small_build_only && !small_build) {
++					continue;
++				}
++				auto execution = filter_source.stage_idx;
+ 				if (dependency_check.TryAddDependency(execution, publication[0])) {
+ 					schedule.TryAddDependency(execution, publication[0]);
+ 				}
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit e2f9f75da that use the changed code.
+// Names searched (test lines using each): FilterSource (0), small_build_only (0), stage_idx (0), AddRuntimeFilterScheduleDependencies (0), ClearRuntimeFilters (0), ScheduleRuntimeFilters (0), ScheduleRuntimeFiltersInternal (0), IsSmallBuild (0); no SQL name matched, so SQL tests were picked by the changed files' paths
+
+// ---- test/sql/cte/materialized/cte_runtime_filter_effects.test:32-36  (uses: path:filter, path:runtime)
+query I rowsort
+EXECUTE changing_builds;
+----
+1
+2
+
+// ---- test/sql/cte/materialized/cte_runtime_filter_effects.test:52-56  (uses: path:filter, path:runtime)
+query I rowsort
+EXECUTE changing_builds;
+----
+2
+3
+
+// ---- test/sql/cte/materialized/cte_runtime_filter_modes.test:38-44  (uses: path:filter, path:runtime)
+statement ok
+CREATE TABLE facts AS SELECT i AS k,repeat('x',64) AS payload FROM range(50000) t(i);
+
+statement ok
+CREATE TABLE b AS SELECT * FROM (VALUES (1),(3)) t(k);
+
+statement ok
+CREATE TABLE c AS SELECT * FROM (VALUES (3),(5)) t(k);
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON)
+WITH p AS MATERIALIZED (SELECT * FROM facts)
+SELECT (SELECT sum(length(payload)) FROM p JOIN b USING(k)),
+       (SELECT count(*) FROM p JOIN c USING(k));
+----
+analyzed_plan	<REGEX>:(?s).*"Fanout Mode": "DIRECT".*"Table": "[^"]*[.]facts"[^}]*"Dynamic Filters": "[^"]* OR [^"]*"[^}]*},\s*"intermediate_rows": 3,.*
+
+// ---- test/sql/cte/materialized/cte_runtime_filter_modes.test:54-60  (uses: path:filter, path:runtime)
+statement ok
+CREATE TABLE facts AS SELECT i AS k,repeat('x',64) AS payload FROM range(50000) t(i);
+
+statement ok
+CREATE TABLE b AS SELECT * FROM (VALUES (1),(3)) t(k);
+
+statement ok
+CREATE TABLE c AS SELECT * FROM (VALUES (3),(5)) t(k);
+
+query II
+EXPLAIN (ANALYZE, FORMAT JSON)
+WITH p AS MATERIALIZED (SELECT * FROM facts)
+SELECT (SELECT count(*) FROM (SELECT k FROM p JOIN b USING(k) LIMIT 1) t),
+       (SELECT count(*) FROM (SELECT k FROM p JOIN c USING(k) LIMIT 1) t);
+----
+analyzed_plan	<REGEX>:(?s).*"Fanout Mode": "BUFFERED".*"Table": "[^"]*[.]facts".*
+
+// ---- test/sql/cte/materialized/cte_runtime_filter_sibling_dependencies.test:36-39  (uses: path:filter, path:runtime)
+query II
+EXECUTE consumers;
+----
+3879980000	4039980000
+
+// ---- test/sql/cte/materialized/cte_runtime_filter_sibling_dependencies.test:75-78  (uses: path:filter, path:runtime)
+query II
+EXECUTE consumers;
+----
+3879980000	4039980000
+
+# Programs to repair
+
+## gen_01.cpp (compile)
+Intent: Probes query execution with a small join build that triggers runtime filter dependency scheduling on filtered table scans.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_01.cpp:17:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto q1 = con.Query("CREATE TABLE t1 AS SELECT range AS id FROM range(2000);");
+        if (q1->HasError()) std::cout << q1->GetError() << std::endl;
+        auto q2 = con.Query("CREATE TABLE t2 AS SELECT range AS id FROM range(5);");
+        if (q2->HasError()) std::cout << q2->GetError() << std::endl;
+        auto res = con.Query("SELECT COUNT(*) FROM t1 JOIN t2 ON t1.id = t2.id;");
+        if (res->HasError()) {
+            std::cout << res->GetError() << std::endl;
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << std::endl;
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_02.cpp (compile)
+Intent: Exercises runtime filter dependency addition on a scan that already possesses a static table filter.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_02.cpp:15:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE main_tbl AS SELECT range AS id, range AS val FROM range(1000);");
+        con.Query("CREATE TABLE dim_tbl AS SELECT range AS id FROM range(10);");
+        auto res = con.Query("SELECT COUNT(*) FROM main_tbl WHERE val < 500 AND id IN (SELECT id FROM dim_tbl);");
+        if (res->HasError()) {
+            std::cout << res->GetError() << std::endl;
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << std::endl;
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_03.cpp (compile)
+Intent: Probes runtime filtering behavior when a scan feeds a nested join build where small build scheduling applies.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_03.cpp:16:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE a AS SELECT range AS id FROM range(100);");
+        con.Query("CREATE TABLE b AS SELECT range AS id FROM range(5);");
+        con.Query("CREATE TABLE c AS SELECT range AS id FROM range(5);");
+        auto res = con.Query("SELECT COUNT(*) FROM a WHERE id IN (SELECT id FROM b) AND id IN (SELECT id FROM c); ORDER BY 1;");
+        if (res->HasError()) {
+            std::cout << res->GetError() << std::endl;
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << std::endl;
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_04.cpp (compile)
+Intent: Ensures that large builds exceeding vector size do not force small build wait logic on filtered scans.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_04.cpp:17:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE large_probe AS SELECT range AS id FROM range(5000);");
+        con.Query(
+            "CREATE TABLE large_build AS SELECT range AS id FROM range(3000);");
+        auto res = con.Query(
+            "SELECT COUNT(*) FROM large_probe WHERE id < 1000 AND id IN (SELECT id FROM large_build);");
+        if (res->HasError()) {
+            std::cout << res->GetError() << std::endl;
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << std::endl;
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_05.cpp (compile)
+Intent: Tests runtime filter generation and scheduling across disjunction filters where small_build_only is false.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_05.cpp:16:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_05.cpp:16:73: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE facts AS SELECT range AS k FROM range(1000);");
+        con.Query("CREATE TABLE b AS SELECT * FROM (VALUES (1),(3),(5)) t(k);");
+        con.Query("CREATE TABLE c AS SELECT * FROM (VALUES (3),(5),(7)) t(k);");
+        auto res = con.Query("SELECT (SELECT count(*) FROM facts JOIN b USING(k)), (SELECT count(*) FROM facts JOIN c USING(k));");
+        if (res->HasError()) {
+            std::cout << res->GetError() << std::endl;
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << ", " << res->GetValue(1, 0).ToString() << std::endl;
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_06.cpp (compile)
+Intent: Verifies behavior of runtime filters when the dimension table supplying the build is completely empty.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_06.cpp:15:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE data_tbl AS SELECT range AS id FROM range(100);");
+        con.Query("CREATE TABLE empty_dim AS SELECT range AS id FROM range(0);");
+        auto res = con.Query("SELECT COUNT(*) FROM data_tbl WHERE id IN (SELECT id FROM empty_dim);");
+        if (res->HasError()) {
+            std::cout << res->GetError() << std::endl;
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << std::endl;
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_07.cpp (compile)
+Intent: Checks a build size exactly equal to the standard vector size boundary to observe small build classification.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_07.cpp:15:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE t_probe AS SELECT range AS id FROM range(5000);");
+        con.Query("CREATE TABLE t_build AS SELECT range AS id FROM range(2048);");
+        auto res = con.Query("SELECT COUNT(*) FROM t_probe WHERE id IN (SELECT id FROM t_build);");
+        if (res->HasError()) {
+            std::cout << res->GetError() << std::endl;
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << std::endl;
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_08.cpp (compile)
+Intent: Exercises runtime filtering when table filters include multi-column filters on the scan.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_08.cpp:15:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE multi_main AS SELECT range AS a, range AS b FROM range(500);");
+        con.Query("CREATE TABLE multi_dim AS SELECT range AS a, range AS b FROM range(10);");
+        auto res = con.Query("SELECT COUNT(*) FROM multi_main WHERE a = b AND a IN (SELECT a FROM multi_dim);");
+        if (res->HasError()) {
+            std::cout << res->GetError() << std::endl;
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << std::endl;
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_09.cpp (compile)
+Intent: Runs prepared statements involving runtime filters with repeated executions under modified dimension contents.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_09.cpp:17:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_09.cpp:20:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE items AS SELECT range AS id FROM range(100);");
+        con.Query("CREATE TABLE selector AS SELECT 1 AS id;");
+        auto prep = con.Prepare("SELECT COUNT(*) FROM items WHERE id IN (SELECT id FROM selector);");
+        if (prep->HasError()) {
+            std::cout << prep->GetError() << std::endl;
+            return 0;
+        }
+        auto res1 = prep->Execute();
+        std::cout << res1->GetValue(0, 0).ToString() << std::endl;
+        con.Query("DELETE FROM selector;");
+        auto res2 = prep->Execute();
+        std::cout << res2->GetValue(0, 0).ToString() << std::endl;
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_10.cpp (compile)
+Intent: Probes runtime filter scheduling under multiple worker threads to check thread-safe dependency handling.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_10.cpp:18:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("PRAGMA threads=4;");
+        con.Query("CREATE TABLE big_t AS SELECT range AS id FROM range(10000);");
+        con.Query(
+            "CREATE TABLE small_t AS SELECT range AS id FROM range(10);");
+        auto res = con.Query(
+            "SELECT COUNT(*) FROM big_t WHERE id IN (SELECT id FROM small_t);");
+        if (res->HasError()) {
+            std::cout << res->GetError() << std::endl;
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << std::endl;
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_11.cpp (compile)
+Intent: Tests runtime filter interaction with materialized common table expressions.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_11.cpp:15:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE base_facts AS SELECT range AS k, repeat('a', 10) AS payload FROM range(2000) t(range);");
+        con.Query("CREATE TABLE sub_b AS SELECT * FROM (VALUES (10), (500)) t(k);");
+        auto res = con.Query("WITH p AS MATERIALIZED (SELECT * FROM base_facts) SELECT COUNT(*) FROM p JOIN sub_b USING(k);");
+        if (res->HasError()) {
+            std::cout << res->GetError() << std::endl;
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << std::endl;
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_12.cpp (compile)
+Intent: Evaluates multiple chained inner joins where runtime filters propagate through multiple scan nodes.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_12.cpp:16:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE t_a AS SELECT range AS id FROM range(500);");
+        con.Query("CREATE TABLE t_b AS SELECT range AS id FROM range(50);");
+        con.Query("CREATE TABLE t_c AS SELECT range AS id FROM range(5);");
+        auto res = con.Query("SELECT COUNT(*) FROM t_a JOIN t_b ON t_a.id = t_b.id JOIN t_c ON t_b.id = t_c.id;");
+        if (res->HasError()) {
+            std::cout << res->GetError() << std::endl;
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << std::endl;
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_13.cpp (compile)
+Intent: Probes runtime filter stability and row reduction in the presence of NULL values in tables.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_13.cpp:15:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE n_main AS SELECT CASE WHEN range % 2 = 0 THEN range ELSE NULL END AS id FROM range(100);");
+        con.Query("CREATE TABLE n_dim AS SELECT range AS id FROM range(10);");
+        auto res = con.Query("SELECT COUNT(*) FROM n_main WHERE id IN (SELECT id FROM n_dim);");
+        if (res->HasError()) {
+            std::cout << res->GetError() << std::endl;
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << std::endl;
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_14.cpp (compile)
+Intent: Tests runtime filters using string-typed join keys and static string filters.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_14.cpp:15:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE s_main AS SELECT 'val_' || range AS code FROM range(200);");
+        con.Query("CREATE TABLE s_dim AS SELECT 'val_' || range AS code FROM range(5);");
+        auto res = con.Query("SELECT COUNT(*) FROM s_main WHERE code LIKE 'val_%' AND code IN (SELECT code FROM s_dim);");
+        if (res->HasError()) {
+            std::cout << res->GetError() << std::endl;
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << std::endl;
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_15.cpp (compile)
+Intent: Exercises runtime filtering where the build side of the join is an aggregation producing a small result set.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_15.cpp:15:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE agg_main AS SELECT range AS id, range % 10 AS grp FROM range(1000);");
+        con.Query("CREATE TABLE agg_dim AS SELECT range % 5 AS grp FROM range(50);");
+        auto res = con.Query("SELECT COUNT(*) FROM agg_main WHERE grp IN (SELECT grp FROM agg_dim); ORDER BY 1;");
+        if (res->HasError()) {
+            std::cout << res->GetError() << std::endl;
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << std::endl;
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

@@ -1,0 +1,544 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28720: Add missing includes
+
+## Commit message
+
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/optimizer/statistics_propagator.cpp b/src/optimizer/statistics_propagator.cpp
+index ac54eaa5d29..e7ea8a27edd 100644
+--- a/src/optimizer/statistics_propagator.cpp
++++ b/src/optimizer/statistics_propagator.cpp
+@@ -19,6 +19,7 @@
+ #include "duckdb/planner/operator/logical_order.hpp"
+ #include "duckdb/planner/operator/logical_positional_join.hpp"
+ #include "duckdb/planner/operator/logical_projection.hpp"
++#include "duckdb/planner/operator/logical_unnest.hpp"
+ #include "duckdb/planner/operator/logical_secure_view.hpp"
+ #include "duckdb/planner/operator/logical_set_operation.hpp"
+ #include "duckdb/planner/operator/logical_window.hpp"
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit 63e3197b0 that use the changed code.
+// Names searched (test lines using each): ; no SQL name matched, so SQL tests were picked by the changed files' paths
+
+// ---- test/optimizer/cte_statistics_propagation.test:38-41  (uses: path:optimizer, path:statistics)
+statement ok
+CREATE TABLE t(i INTEGER, j INTEGER);
+
+statement ok
+INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+
+query I
+WITH c AS MATERIALIZED (SELECT * FROM t) SELECT count(*) FROM t l JOIN c ON l.i + c.i > 1000
+----
+0
+
+// ---- test/optimizer/cte_statistics_propagation.test:53-56  (uses: path:optimizer, path:statistics)
+statement ok
+INSERT INTO small_vals SELECT (i * 1000000000)::BIGINT FROM range(1000) s(i);
+
+query I
+WITH c AS MATERIALIZED (SELECT v FROM small_vals) SELECT sum(v) FROM c
+----
+499500000000000
+
+// ---- test/optimizer/joins/relation_statistics_bindings.test:86-92  (uses: path:optimizer, path:statistics)
+statement ok
+INSERT INTO rs_pivot_input VALUES (1, 'a', 10), (1, 'b', 20), (2, 'a', 30);
+
+statement ok
+CREATE TABLE rs_pivot_lookup(id INTEGER, label VARCHAR);
+
+statement ok
+INSERT INTO rs_pivot_lookup VALUES (1, 'x'), (2, 'y');
+
+query IIIT rowsort
+SELECT pivoted.id, pivoted.a, pivoted.b, rs_pivot_lookup.label
+FROM (PIVOT rs_pivot_input ON category USING sum(v) GROUP BY id) pivoted
+JOIN rs_pivot_lookup USING (id);
+----
+1	10	20	x
+2	30	NULL	y
+
+// ---- test/optimizer/statistics/constant_or_null_conjunction.test:23-26  (uses: path:optimizer, path:statistics)
+statement ok
+CREATE TABLE quantities AS SELECT i::INTEGER AS q FROM range(1, 101) t(i);
+
+statement ok
+INSERT INTO quantities VALUES (NULL);
+
+query II
+EXPLAIN SELECT count(*) FROM quantities WHERE q BETWEEN 81 AND 100;
+----
+logical_opt	<!REGEX>:.*constant_or_null\(.*
+
+// ---- test/optimizer/statistics/constant_or_null_conjunction.test:28-32  (uses: path:optimizer, path:statistics)
+statement ok
+CREATE TABLE quantities AS SELECT i::INTEGER AS q FROM range(1, 101) t(i);
+
+statement ok
+INSERT INTO quantities VALUES (NULL);
+
+query II
+SELECT (SELECT count(*) FROM quantities WHERE q BETWEEN 1 AND 20),
+       (SELECT count(*) FROM quantities WHERE q BETWEEN 81 AND 100);
+----
+20	20
+
+# Programs to repair
+
+## gen_16.cpp (compile)
+Intent: Test unnest result used in window function calculations.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_16.cpp:14:25: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_16.cpp:14:66: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  con.Query("CREATE TABLE win AS SELECT [10, 20, 30] AS arr;");
+  auto res = con.Query("SELECT u, row_number() OVER (ORDER BY u) FROM win, UNNEST(arr) t(u) ORDER BY u;");
+  if (res->HasError()) {
+    std::cout << res->GetError() << "\n";
+  } else {
+    for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+      std::cout << res->GetValue(0, i).ToString() << "-" << res->GetValue(1, i).ToString() << "\n";
+    }
+  }
+  return 0;
+}
+```
+
+## gen_17.cpp (compile)
+Intent: Test unnest combined with GROUP BY and HAVING clauses.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_17.cpp:14:25: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_17.cpp:14:66: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  con.Query("CREATE TABLE hav AS SELECT [1, 2, 2, 3, 3, 3] AS arr;");
+  auto res = con.Query("SELECT u, count(*) FROM hav, UNNEST(arr) t(u) GROUP BY u HAVING count(*) > 1 ORDER BY u;");
+  if (res->HasError()) {
+    std::cout << res->GetError() << "\n";
+  } else {
+    for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+      std::cout << res->GetValue(0, i).ToString() << ":" << res->GetValue(1, i).ToString() << "\n";
+    }
+  }
+  return 0;
+}
+```
+
+## gen_18.cpp (compile)
+Intent: Test self-joining an unnested table expression.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_18.cpp:14:25: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_18.cpp:14:66: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  con.Query("CREATE TABLE selfj AS SELECT [1, 2, 3] AS arr;");
+  auto res = con.Query("SELECT t1.u, t2.u FROM selfj, UNNEST(arr) t1(u), UNNEST(arr) t2(u) WHERE t1.u = t2.u ORDER BY 1;");
+  if (res->HasError()) {
+    std::cout << res->GetError() << "\n";
+  } else {
+    for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+      std::cout << res->GetValue(0, i).ToString() << "," << res->GetValue(1, i).ToString() << "\n";
+    }
+  }
+  return 0;
+}
+```
+
+## gen_19.cpp (compile)
+Intent: Test unnesting of string arrays with statistics propagation.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_19.cpp:14:25: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  con.Query("CREATE TABLE sarr AS SELECT ['apple', 'banana', 'cherry'] AS fruits;");
+  auto res = con.Query("SELECT fruit FROM sarr, UNNEST(fruits) t(fruit) ORDER BY fruit;");
+  if (res->HasError()) {
+    std::cout << res->GetError() << "\n";
+  } else {
+    for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+      std::cout << res->GetValue(0, i).ToString() << "\n";
+    }
+  }
+  return 0;
+}
+```
+
+## gen_20.cpp (compile)
+Intent: Test unnest combined with CASE expressions in projection and filtering.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_20.cpp:14:25: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_20.cpp:14:66: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  con.Query("CREATE TABLE cse AS SELECT [1, 2, 3, 4] AS arr;");
+  auto res = con.Query("SELECT CASE WHEN u % 2 = 0 THEN 'even' ELSE 'odd' end AS cat, count(*) FROM cse, UNNEST(arr) t(u) GROUP BY cat ORDER BY cat;");
+  if (res->HasError()) {
+    std::cout << res->GetError() << "\n";
+  } else {
+    for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+      std::cout << res->GetValue(0, i).ToString() << ":" << res->GetValue(1, i).ToString() << "\n";
+    }
+  }
+  return 0;
+}
+```
+
+## gen_21.cpp (compile)
+Intent: Verify statistics propagation on a simple unnest query with arrays.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_21.cpp:15:24: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto q1 = con.Query("CREATE TABLE t AS SELECT [1, 2, 3] AS arr;");
+  if (q1->HasError()) { std::cout << q1->GetError() << "\n"; return 0; }
+  auto q2 = con.Query("SELECT unnest(arr) FROM t ORDER BY 1;");
+  if (q2->HasError()) {
+    std::cout << q2->GetError() << "\n";
+  } else {
+    for (duckdb::idx_t i = 0; i < q2->RowCount(); i++) {
+      std::cout << q2->GetValue(0, i).ToString() << "\n";
+    }
+  }
+  return 0;
+}
+```
+
+## gen_22.cpp (compile)
+Intent: Verify statistics propagation through an unnest operator followed by a filter.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_22.cpp:14:25: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_22.cpp:14:66: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  con.Query("CREATE TABLE items AS SELECT range AS id, [range, range + 10] AS vals FROM range(5);");
+  auto res = con.Query("SELECT id, u FROM items, UNNEST(vals) t(u) WHERE u > 5 ORDER BY 1, 2;");
+  if (res->HasError()) {
+    std::cout << res->GetError() << "\n";
+  } else {
+    for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+      std::cout << res->GetValue(0, i).ToString() << "|" << res->GetValue(1, i).ToString() << "\n";
+    }
+  }
+  return 0;
+}
+```
+
+## gen_23.cpp (compile)
+Intent: Check the logical plan output for unnest queries to see if statistics propagator interacts correctly.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_23.cpp:14:25: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  con.Query("CREATE TABLE test_tbl AS SELECT [10, 20] AS lst;");
+  auto res = con.Query("EXPLAIN SELECT unnest(lst) FROM test_tbl;");
+  if (res->HasError()) {
+    std::cout << res->GetError() << "\n";
+  } else {
+    for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+      std::cout << res->GetValue(1, i).ToString() << "\n";
+    }
+  }
+  return 0;
+}
+```
+
+## gen_24.cpp (compile)
+Intent: Test statistics propagation with unnest and subsequent aggregation.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_24.cpp:14:25: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_24.cpp:14:66: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  con.Query("CREATE TABLE grp_tbl AS SELECT 1 AS gid, [1, 2, 3] AS nums UNION ALL SELECT 2, [3, 4, 5];");
+  auto res = con.Query("SELECT gid, sum(val) FROM grp_tbl, UNNEST(nums) t(val) GROUP BY gid ORDER BY gid;");
+  if (res->HasError()) {
+    std::cout << res->GetError() << "\n";
+  } else {
+    for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+      std::cout << res->GetValue(0, i).ToString() << ":" << res->GetValue(1, i).ToString() << "\n";
+    }
+  }
+  return 0;
+}
+```
+
+## gen_25.cpp (compile)
+Intent: Verify statistics propagator handles empty array unnesting gracefully.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_25.cpp:13:23: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  con.Query("CREATE TABLE empties AS SELECT []::INTEGER[] AS arr;");
+  auto res = con.Query("SELECT COUNT(*) FROM empties, UNNEST(arr);");
+  if (res->HasError()) {
+    std::cout << res->GetError() << "\n";
+  } else {
+    std::cout << res->GetValue(0, 0).ToString() << "\n";
+  }
+  return 0;
+}
+```
+
+## gen_26.cpp (compile)
+Intent: Verify statistics propagator handles NULL array unnesting properly.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_26.cpp:13:23: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  con.Query("CREATE TABLE nulls_arr AS SELECT NULL::INTEGER[] AS arr;");
+  auto res = con.Query("SELECT COUNT(*) FROM nulls_arr, UNNEST(arr);");
+  if (res->HasError()) {
+    std::cout << res->GetError() << "\n";
+  } else {
+    std::cout << res->GetValue(0, 0).ToString() << "\n";
+  }
+  return 0;
+}
+```
+
+## gen_27.cpp (compile)
+Intent: Test double unnesting and check plan optimization behavior.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_27.cpp:14:25: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  con.Query("CREATE TABLE nested AS SELECT [[1, 2], [3, 4]] AS matrix;");
+  auto res = con.Query("SELECT u2 FROM nested, UNNEST(matrix) t1(u1), UNNEST(u1) t2(u2) ORDER BY 1;");
+  if (res->HasError()) {
+    std::cout << res->GetError() << "\n";
+  } else {
+    for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+      std::cout << res->GetValue(0, i).ToString() << "\n";
+    }
+  }
+  return 0;
+}
+```
+
+## gen_28.cpp (compile)
+Intent: Test unnest combined with a table join under the statistics propagator.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_28.cpp:15:25: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_28.cpp:15:66: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  con.Query("CREATE TABLE t1 AS SELECT 1 AS id, [1, 2] AS vals;");
+  con.Query("CREATE TABLE t2 AS SELECT 1 AS id, 'hello' AS name;");
+  auto res = con.Query("SELECT t2.name, u FROM t1 JOIN t2 USING (id), UNNEST(vals) t(u) ORDER BY u;");
+  if (res->HasError()) {
+    std::cout << res->GetError() << "\n";
+  } else {
+    for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+      std::cout << res->GetValue(0, i).ToString() << "-" << res->GetValue(1, i).ToString() << "\n";
+    }
+  }
+  return 0;
+}
+```
+
+## gen_29.cpp (compile)
+Intent: Check unnest inside a scalar or correlated subquery optimization path.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_29.cpp:13:23: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  con.Query("CREATE TABLE sub AS SELECT [5, 6, 7] AS arr;");
+  auto res = con.Query("SELECT (SELECT SUM(u) FROM UNNEST(sub.arr) t(u)) FROM sub;");
+  if (res->HasError()) {
+    std::cout << res->GetError() << "\n";
+  } else {
+    std::cout << res->GetValue(0, 0).ToString() << "\n";
+  }
+  return 0;
+}
+```
+
+## gen_30.cpp (compile)
+Intent: Test unnest with ordinality column and statistics generation.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_30.cpp:14:25: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_30.cpp:14:66: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  con.Query("CREATE TABLE ord AS SELECT [10, 20, 30] AS arr;");
+  auto res = con.Query("SELECT u, pos FROM ord, UNNEST(arr) WITH ORDINALITY t(u, pos) ORDER BY pos;");
+  if (res->HasError()) {
+    std::cout << res->GetError() << "\n";
+  } else {
+    for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+      std::cout << res->GetValue(0, i).ToString() << "," << res->GetValue(1, i).ToString() << "\n";
+    }
+  }
+  return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

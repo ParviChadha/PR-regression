@@ -1,0 +1,856 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28779: Derive filter conjunct verification statistics from the input statistics
+
+## Description
+With `debug_verify_stats` enabled, a filter with several conjuncts can nondeterministically fail verification with `Statistics mismatch: value is smaller than min` or `vector labeled as not having NULL values, but vector contains null values`. `StatisticsPropagator::PropagateStatistics(LogicalFilter &)` handles the conjuncts one at a time, and each conjunct narrows the column statistics (`UpdateFilterStatistics`) before the next one is propagated, so the verification statistics attached to a later conjunct assume the rows the earlier conjuncts reject are gone. `PhysicalFilter` ANDs the conjuncts into one expression whose `AdaptiveFilter` reorders them after warm-up, so a later conjunct is regularly evaluated over rows the earlier ones would have rejected, and whether the check fires depends on the order the adaptive filter happens to pick. 0f5722dc586 (#28275) fixed the same thing for join conditions; this does the same for filter conjuncts.
+
+The fix propagates all conjuncts once from the input statistics, which attaches the verification statistics, and then runs the existing per-conjunct pass (simplification, pruning, narrowing) with attaching suspended through the `VerificationStatsGuard` the join code already uses; the guard moves from `propagate_join.cpp` to `statistics_propagator.hpp` so both can use it. The statistics derived for the filter output and for pruning later conjuncts are unchanged. `HandleFilter` gains an overload that takes the relation bindings captured before the first propagation, so `FilterBindingsChanged` still compares against the original expression.
+
+Verification (reldebug): on main (5d254ad8707) the existing `test/sql/optimizer/join_condition_verification_stats.test` fails 4 of 5 runs under `--test-config test/configs/verify_statement_explain_sql.json`, whose SQL round trip plans the join conditions as a filter; with this change it passes 10 of 10 runs plain and 10 of 10 under that config. The test gains the same conditions written as a filter over a cross product, which fails 7 of 10 runs on main as a standalone script and 0 of 10 with the fix. `build/reldebug/test/unittest "test/optimizer/*,test/sql/optimizer/*,test/sql/filter/*,test/sql/join/*"` passes.
+
+Note: this PR was generated by an AI coding agent and reviewed by the author.
+
+## Commit message
+With `debug_verify_stats` enabled, a filter with several conjuncts can
+nondeterministically fail verification with `Statistics mismatch: value
+is smaller than min` or `vector labeled as not having NULL values, but
+vector contains null values`.
+`StatisticsPropagator::PropagateStatistics(LogicalFilter &)` handles the
+conjuncts one at a time, and each conjunct narrows the column statistics
+(`UpdateFilterStatistics`) before the next one is propagated, so the
+verification statistics attached to a later conjunct assume the rows the
+earlier conjuncts reject are gone. `PhysicalFilter` ANDs the conjuncts
+into one expression whose `AdaptiveFilter` reorders them after warm-up,
+so a later conjunct is regularly evaluated over rows the earlier ones
+would have rejected, and whether the check fires depends on the order
+the adaptive filter happens to pick. 0f5722dc586 (#28275) fixed the same
+thing for join conditions; this does the same for filter conjuncts.
+
+The fix propagates all conjuncts once from the input statistics, which
+attaches the verification statistics, and then runs the existing
+per-conjunct pass (simplification, pruning, narrowing) with attaching
+suspended through the `VerificationStatsGuard` the join code already
+uses; the guard moves from `propagate_join.cpp` to
+`statistics_propagator.hpp` so both can use it. The statistics derived
+for the filter output and for pruning later conjuncts are unchanged.
+`HandleFilter` gains an overload that takes the relation bindings
+captured before the first propagation, so `FilterBindingsChanged` still
+compares against the original expression.
+
+Verification (reldebug): on main (5d254ad8707) the existing
+`test/sql/optimizer/join_condition_verification_stats.test` fails 4 of 5
+runs under `--test-config
+test/configs/verify_statement_explain_sql.json`, whose SQL round trip
+plans the join conditions as a filter; with this change it passes 10 of
+10 runs plain and 10 of 10 under that config. The test gains the same
+conditions written as a f
+[... truncated, 301 more characters]
+
+## Discussion before merge
+- duckdb-bot: The first pass can leave a redundant conjunct, though this is non-blocking. `PropagateExpression` rewrites against un-narrowed input statistics, turning a comparison earlier conjuncts would make always true into `constant_or_null(...)`, which the regular pass no longer folds. With these optimizers disabled, base drops the second conjunct; head keeps `(y > CAST(1 AS INTEGER)) OR constant_or_null(true, x, 0)`. I found no default-optimizer plan difference. Could we run the first pass only when `debug_verify_stats` is set, or propagate copies so the regular pass sees the original conjuncts?
+
+```sql
+SET disabled_optimizers = 'filter_pushdown,expression_rewriter,join_order';
+CREATE TABLE prune_left(x INTEGER);
+INSERT INTO prune_left VALUES (NULL), (0), (2);
+CREATE TABLE prune_right(y INTEGER);
+INSERT INTO prune_right VALUES (0), (2);
+EXPLAIN SELECT count(*) FROM prune_left, prune_right WHERE x > 1 AND (x >= 0 OR y > 1);
+```
+- h4nsmuller: The narrowing pass now runs first on the original conjuncts (verification statistics suspended), and only when `debug_verify_stats` is set does a second pass re-propagate the surviving conjuncts against a copy of the input statistics to attach the verification statistics, so the plan no longer depends on the setting and your repro drops the second conjunct again. Fixed in 8a7c69f9ca7, which also adds the repro as a plan test.
+- duckdb-bot: Confirmed on `8a7c69f9ca7`: the repro plan now matches main, with the redundant conjunct dropped; the extended verification test passes in 6 of 6 runs, and the optimizer, filter and join tests pass. The later `47f477aec4c` only skips bindings without statistics when copying them, so it does not change this. Nothing left on this point.
+
+<!-- duckdb-bot reply 4561228397-1 -->
+agent_version:e6f560374cb621aa174e791a8563ef5b663d40f0
+
+## Changed functions (from changes.py)
+- duckdb::StatisticsPropagator::PropagateStatistics(LogicalFilter &, unique_ptr<LogicalOperator> &) (private)
+- duckdb::VerificationStatsGuard (public)
+- duckdb::VerificationStatsGuard::VerificationStatsGuard(bool &) (public)
+- duckdb::VerificationStatsGuard::~VerificationStatsGuard() (public)
+- duckdb::VerificationStatsGuard::attach (public)
+- duckdb::VerificationStatsGuard::previous (public)
+- duckdb::VerificationStatsGuard::Release() (public)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/include/duckdb/optimizer/statistics_propagator.hpp b/src/include/duckdb/optimizer/statistics_propagator.hpp
+index a3da9c4ef9a..c71e97e1562 100644
+--- a/src/include/duckdb/optimizer/statistics_propagator.hpp
++++ b/src/include/duckdb/optimizer/statistics_propagator.hpp
+@@ -30,6 +30,23 @@ struct FunctionStatisticsInput;
+ 
+ enum class StatisticsPropagationMode : uint8_t { FILTER_SIMPLIFICATION, FULL };
+ 
++//! Suspends attaching verification statistics to propagated expressions for the lifetime of the guard
++struct VerificationStatsGuard {
++	explicit VerificationStatsGuard(bool &attach_p) : attach(attach_p), previous(attach_p) {
++		attach = false;
++	}
++	~VerificationStatsGuard() {
++		Release();
++	}
++	//! Restores attaching before the guard goes out of scope
++	void Release() {
++		attach = previous;
++	}
++
++	bool &attach;
++	bool previous;
++};
++
+ class StatisticsPropagator {
+ public:
+ 	StatisticsPropagator(Optimizer &optimizer, unique_ptr<LogicalOperator> &root,
+diff --git a/src/optimizer/statistics/operator/propagate_filter.cpp b/src/optimizer/statistics/operator/propagate_filter.cpp
+index 0f152cef5ad..7cd786e97c2 100644
+--- a/src/optimizer/statistics/operator/propagate_filter.cpp
++++ b/src/optimizer/statistics/operator/propagate_filter.cpp
+@@ -1,5 +1,6 @@
+ #include "duckdb/execution/expression_executor.hpp"
+ #include "duckdb/function/scalar/generic_common.hpp"
++#include "duckdb/main/settings.hpp"
+ #include "duckdb/optimizer/statistics_propagator.hpp"
+ #include "duckdb/planner/expression/bound_between_expression.hpp"
+ #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+@@ -323,7 +324,21 @@ unique_ptr<NodeStatistics> StatisticsPropagator::PropagateStatistics(LogicalFilt
+ 		return make_uniq<NodeStatistics>(0U, 0U);
+ 	}
+ 
+-	// then propagate to each of the expressions
++	// the filter evaluates its conjuncts in an adaptive order over the input rows, so their verification statistics
++	// are derived from the input statistics before any conjunct narrows them
++	const bool verify_stats = Settings::Get<DebugVerifyStatsSetting>(context);
++	column_binding_map_t<unique_ptr<BaseStatistics>> input_statistics;
++	if (verify_stats) {
++		for (auto &entry : statistics_map) {
++			// compressed materialization registers bindings without statistics
++			if (entry.second) {
++				input_statistics[entry.first] = entry.second->ToUnique();
++			}
++		}
++	}
++	// the conjuncts are propagated against statistics narrowed by the earlier conjuncts: these hold for the filter
++	// output and the pruning of the later conjuncts, but not for the vectors they are evaluated on
++	VerificationStatsGuard narrowing_guard(attach_verification_stats);
+ 	for (idx_t i = 0; i < filter.expressions.size(); i++) {
+ 		auto &condition = filter.expressions[i];
+ 		auto prune_result = HandleFilter(condition);
+@@ -350,6 +365,15 @@ unique_ptr<NodeStatistics> StatisticsPropagator::PropagateStatistics(LogicalFilt
+ 		}
+ 	}
+ 	SimplifyConstantOrNull(filter.expressions);
++	if (verify_stats) {
++		// the remaining conjuncts are final: attach the verification statistics derived from the input statistics
++		narrowing_guard.Release();
++		std::swap(statistics_map, input_statistics);
++		for (auto &condition : filter.expressions) {
++			PropagateExpression(condition);
++		}
++		std::swap(statistics_map, input_statistics);
++	}
+ 	// the max cardinality of a filter is the cardinality of the input (i.e. no tuples get filtered)
+ 	return std::move(node_stats);
+ }
+diff --git a/src/optimizer/statistics/operator/propagate_join.cpp b/src/optimizer/statistics/operator/propagate_join.cpp
+index a66eac3bea5..d2867827716 100644
+--- a/src/optimizer/statistics/operator/propagate_join.cpp
++++ b/src/optimizer/statistics/operator/propagate_join.cpp
+@@ -109,19 +109,6 @@ bool StatisticsPropagator::HandleJoinAlwaysMatches(LogicalJoin &join, unique_ptr
+ 	}
+ }
+ 
+-//! Suspends attaching verification statistics to propagated expressions for the lifetime of the guard
+-struct VerificationStatsGuard {
+-	explicit VerificationStatsGuard(bool &attach_p) : attach(attach_p), previous(attach_p) {
+-		attach = false;
+-	}
+-	~VerificationStatsGuard() {
+-		attach = previous;
+-	}
+-
+-	bool &attach;
+-	bool previous;
+-};
+-
+ //! The column a join-derived filter can target: the side itself or the column under an invertible numeric cast
+ static optional_ptr<const Expression> GetFilterColumn(ClientContext &context, const Expression &expr) {
+ 	optional_ptr<const Expression> column = expr;
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit e6626e3a2 that use the changed code.
+// Names searched (test lines using each): VerificationStatsGuard (0), attach (32), previous (35), Release (28), PropagateStatistics (5); no SQL name matched, so SQL tests were picked by the changed files' paths
+
+// ---- test/optimizer/statistics/right_semi_join_filter.test:20-23  (uses: path:filter, path:join, path:optimizer, path:statistics)
+statement ok
+CREATE TABLE probe(k INTEGER);
+
+statement ok
+INSERT INTO probe VALUES (5), (7), (NULL), (200000);
+
+statement ok
+CREATE TABLE build AS SELECT i::INTEGER AS k FROM range(100000) r(i) UNION ALL SELECT NULL;
+
+query II
+EXPLAIN SELECT count(*) FROM probe WHERE k IN (SELECT k FROM build GROUP BY k);
+----
+physical_plan	<REGEX>:.*RIGHT_SEMI.*Hash Group By.*Filters: k <= 99999.*Filters: k >= 5.*
+
+// ---- test/optimizer/statistics/right_semi_join_filter.test:25-28  (uses: path:filter, path:join, path:optimizer, path:statistics)
+statement ok
+CREATE TABLE probe(k INTEGER);
+
+statement ok
+INSERT INTO probe VALUES (5), (7), (NULL), (200000);
+
+statement ok
+CREATE TABLE build AS SELECT i::INTEGER AS k FROM range(100000) r(i) UNION ALL SELECT NULL;
+
+query I
+SELECT count(*) FROM probe WHERE k IN (SELECT DISTINCT k FROM build);
+----
+2
+
+// ---- test/optimizer/statistics/statistics_join_cast_filter.test:30-33  (uses: path:filter, path:join, path:optimizer, path:statistics)
+statement ok
+CREATE TABLE inventory AS
+SELECT (i % 1000)::INTEGER quantity, (i % 100)::INTEGER item FROM range(10000) r(i)
+UNION ALL VALUES (NULL, 1), (5, NULL);
+
+statement ok
+CREATE TABLE sales AS
+SELECT (1 + (i * 7) % 100)::BIGINT quantity, (i % 100)::INTEGER item FROM range(1000) r(i)
+UNION ALL VALUES (NULL, 1), (50, NULL);
+
+query II
+EXPLAIN SELECT count(*) FROM inventory i SEMI JOIN sales s ON i.item = s.item AND s.quantity > i.quantity;
+----
+physical_plan	<REGEX>:.*quantity <= 100.*
+
+// ---- test/optimizer/statistics/statistics_join_cast_filter.test:35-38  (uses: path:filter, path:join, path:optimizer, path:statistics)
+statement ok
+CREATE TABLE inventory AS
+SELECT (i % 1000)::INTEGER quantity, (i % 100)::INTEGER item FROM range(10000) r(i)
+UNION ALL VALUES (NULL, 1), (5, NULL);
+
+statement ok
+CREATE TABLE sales AS
+SELECT (1 + (i * 7) % 100)::BIGINT quantity, (i % 100)::INTEGER item FROM range(1000) r(i)
+UNION ALL VALUES (NULL, 1), (50, NULL);
+
+query II
+EXPLAIN SELECT count(*) FROM inventory i JOIN sales s ON i.quantity < s.quantity;
+----
+physical_plan	<REGEX>:.*quantity <= 100.*
+
+// ---- test/optimizer/outer_join_simplification_anti_on_filter.test:11-15  (uses: path:filter, path:join, path:optimizer)
+statement ok
+CREATE TABLE t(i INT, n INT);
+
+statement ok
+INSERT INTO t VALUES (1,1),(2,NULL),(3,3);
+
+query I
+SELECT a.i FROM t a LEFT JOIN (SELECT * FROM t LIMIT 100) b ON a.i=b.i AND b.n IS NULL WHERE b.i IS NULL ORDER BY 1;
+----
+1
+3
+
+// ---- test/optimizer/outer_join_simplification_anti_on_filter.test:17-21  (uses: path:filter, path:join, path:optimizer)
+statement ok
+CREATE TABLE t(i INT, n INT);
+
+statement ok
+INSERT INTO t VALUES (1,1),(2,NULL),(3,3);
+
+query I
+SELECT a.i FROM t a LEFT JOIN t b ON a.i=b.i AND b.n IS NULL WHERE b.i IS NULL ORDER BY 1;
+----
+1
+3
+
+// ---- test/optimizer/unchecked_cast.cpp:157-199  (uses: PropagateStatistics)
+TEST_CASE("Cast statistics only specialize proven native integer ranges", "[optimizer][cast]") {
+	auto checked_cast = GetDefaultCast(LogicalType::BIGINT, LogicalType::TINYINT);
+	REQUIRE(checked_cast.HasStatisticsCallback());
+
+	auto safe_stats = CreateNumericStats(LogicalType::BIGINT, Value::BIGINT(-128), Value::BIGINT(127));
+	auto safe_cast = checked_cast.Copy();
+	auto propagated = safe_cast.PropagateStatistics(LogicalType::BIGINT, LogicalType::TINYINT, safe_stats);
+	REQUIRE(propagated);
+	REQUIRE(NumericStats::Min(*propagated) == Value::TINYINT(-128));
+	REQUIRE(NumericStats::Max(*propagated) == Value::TINYINT(127));
+	REQUIRE(safe_cast.Equals(checked_cast) != UNCHECKED_CASTS_ENABLED);
+
+	auto all_null_stats = NumericStats::CreateEmpty(LogicalType::BIGINT);
+	all_null_stats.Set(StatsInfo::CAN_HAVE_NULL_VALUES);
+	auto all_null_cast = checked_cast.Copy();
+	auto all_null_result = all_null_cast.PropagateStatistics(LogicalType::BIGINT, LogicalType::TINYINT, all_null_stats);
+	REQUIRE(all_null_result);
+	REQUIRE(all_null_result->CanHaveNull());
+	REQUIRE(!all_null_result->CanHaveNoNull());
+	REQUIRE(all_null_cast.Equals(checked_cast) != UNCHECKED_CASTS_ENABLED);
+
+	// Re-running propagation with unsafe statistics must restore the checked implementation.
+	auto unsafe_stats = CreateNumericStats(LogicalType::BIGINT, Value::BIGINT(-129), Value::BIGINT(127));
+	REQUIRE(!safe_cast.PropagateStatistics(LogicalType::BIGINT, LogicalType::TINYINT, unsafe_stats));
+	REQUIRE(safe_cast.Equals(checked_cast));
+
+	auto boolean_cast = GetDefaultCast(LogicalType::INTEGER, LogicalType::BOOLEAN);
+	auto boolean_stats = CreateNumericStats(LogicalType::INTEGER, Value::INTEGER(0), Value::INTEGER(1));
+	auto checked_boolean_cast = boolean_cast.Copy();
+	REQUIRE(!boolean_cast.PropagateStatistics(LogicalType::INTEGER, LogicalType::BOOLEAN, boolean_stats));
+	REQUIRE(boolean_cast.Equals(checked_boolean_cast));
+
+	auto hugeint_cast = GetDefaultCast(LogicalType::HUGEINT, LogicalType::TINYINT);
+	REQUIRE(hugeint_cast.HasStatisticsCallback());
+	auto floating_cast = GetDefaultCast(LogicalType::DOUBLE, LogicalType::TINYINT);
+	REQUIRE(floating_cast.HasStatisticsCallback());
+
+	auto copy = checked_cast.Copy();
+	REQUIRE(copy.Equals(checked_cast));
+	copy.SetFunction(DefaultCasts::NopCast);
+	REQUIRE(!copy.HasStatisticsCallback());
+	REQUIRE(!copy.Equals(checked_cast));
+}
+
+// ---- test/api/adbc/driver_manager.cpp:237-261  (uses: Release)
+
+/// Unload the driver DLL.
+static AdbcStatusCode ReleaseDriver(struct AdbcDriver *driver, struct AdbcError *error) {
+	AdbcStatusCode status = ADBC_STATUS_OK;
+
+	if (!driver->private_manager)
+		return status;
+	ManagerDriverState *state = reinterpret_cast<ManagerDriverState *>(driver->private_manager);
+
+	if (state->driver_release) {
+		status = state->driver_release(driver, error);
+	}
+	state->handle.Release();
+
+	driver->private_manager = nullptr;
+	delete state;
+	return status;
+}
+
+// ArrowArrayStream wrapper to support AdbcErrorFromArrayStream
+
+struct ErrorArrayStream {
+	struct ArrowArrayStream stream;
+	struct AdbcDriver *private_driver;
+};
+
+// ---- test/api/test_read_ahead_failure.cpp:145-169  (uses: Release)
+	~AsyncPoolBlocker() {
+		Release();
+	}
+
+	bool WaitForStarted() {
+		return state.WaitForStarted();
+	}
+
+	void Release() {
+		if (released) {
+			return;
+		}
+		state.Release();
+		executor.WorkOnTasks();
+		released = true;
+	}
+
+private:
+	AsyncPoolBlockerState state;
+	TaskExecutor executor;
+	bool released = false;
+};
+
+} // namespace
+
+# Programs to repair
+
+## gen_01.cpp (compile)
+Intent: Verify execution and query plan optimization for a filter with multiple conjuncts under default settings.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_01.cpp:17:32: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto res1 = con.Query("CREATE TABLE t(x INTEGER, y INTEGER);");
+    if (res1->HasError()) std::cout << res1->GetError() << "\n";
+    auto res2 = con.Query("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (NULL, 40);");
+    if (res2->HasError()) std::cout << res2->GetError() << "\n";
+    auto res3 = con.Query("EXPLAIN SELECT * FROM t WHERE x > 1 AND y < 35 ORDER BY x, y;");
+    if (res3->HasError()) {
+        std::cout << res3->GetError() << "\n";
+    } else {
+        for (idx_t i = 0; i < res3->RowCount(); i++) {
+            std::cout << res3->GetValue(1, i).ToString() << "\n";
+        }
+    }
+    return 0;
+}
+```
+
+## gen_02.cpp (compile)
+Intent: Verify that enabling debug_verify_stats does not crash or alter plan structure for a multi-conjunct filter.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_02.cpp:16:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_02.cpp:16:70: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("SET debug_verify_stats = true;");
+    con.Query("CREATE TABLE t(x INTEGER, y INTEGER);");
+    con.Query("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (NULL, 40);");
+    auto res = con.Query("SELECT x, y FROM t WHERE x > 1 AND y < 35 ORDER BY x, y;");
+    if (res->HasError()) {
+        std::cout << res->GetError() << "\n";
+    } else {
+        for (idx_t i = 0; i < res->RowCount(); i++) {
+            std::cout << res->GetValue(0).ToString() << ", " << res->GetValue(1).ToString() << "\n";
+        }
+    }
+    return 0;
+}
+```
+
+## gen_03.cpp (compile)
+Intent: Verify optimization and redundant conjunct elimination with disabled optimizers and verification stats.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_03.cpp:18:26: error: ‘res3’ was not declared in this scope; did you mean ‘res’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("SET disabled_optimizers = 'filter_pushdown,expression_rewriter,join_order';");
+    con.Query("CREATE TABLE prune_left(x INTEGER);");
+    con.Query("INSERT INTO prune_left VALUES (NULL), (0), (2);");
+    con.Query("CREATE TABLE prune_right(y INTEGER);");
+    con.Query("INSERT INTO prune_right VALUES (0), (2);");
+    auto res = con.Query("EXPLAIN SELECT count(*) FROM prune_left, prune_right WHERE x > 1 AND (x >= 0 OR y > 1);");
+    if (res->HasError()) {
+        std::cout << res->GetError() << "\n";
+    } else {
+        for (idx_t i = 0; i < res->RowCount(); i++) {
+            std::cout << res3->GetValue(1, i).ToString() << "\n"; // Note: res3 is actually res
+        }
+    }
+    return 0;
+}
+```
+
+## gen_04.cpp (compile)
+Intent: Verify multi-conjunct filter statistics propagation and verification when columns contain null values.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_04.cpp:16:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_04.cpp:16:73: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("SET debug_verify_stats = true;");
+    con.Query("CREATE TABLE test_nulls(a INTEGER, b INTEGER);");
+    con.Query("INSERT INTO test_nulls VALUES (NULL, NULL), (1, 2), (2, NULL), (NULL, 5), (10, 20);");
+    auto res = con.Query("SELECT a, b FROM test_nulls WHERE a IS NOT NULL AND b IS NOT NULL AND a < 5 ORDER BY a, b;");
+    if (res->HasError()) {
+        std::cout << res->GetError() << "\n";
+    } else {
+        for (idx_t i = 0; i < res->RowCount(); i++) {
+            std::cout << res->GetValue(0, i).ToString() << ", " << res->GetValue(1, i).ToString() << "\n";
+        }
+    }
+    return 0;
+}
+```
+
+## gen_05.cpp (compile)
+Intent: Test statistics verification on a filter with three chained conjuncts narrowing the same integer range.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_05.cpp:15:27: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("SET debug_verify_stats = true;");
+    con.Query("CREATE TABLE nums(val INTEGER);");
+    con.Query("INSERT INTO nums SELECT * FROM range(100);_compat;");
+    auto res = con.Query("SELECT count(*) FROM nums WHERE val >= 10 AND val < 90 AND (val % 2) = 0;");
+    if (res->HasError()) {
+        std::cout << res->GetError() << "\n";
+    } else {
+        std::cout << res->GetValue(0, 0).ToString() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_06.cpp (compile)
+Intent: Test statistics verification for filters applied over cross products with multiple table bindings.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_06.cpp:18:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_06.cpp:18:73: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("SET debug_verify_stats = true;");
+    con.Query("CREATE TABLE a(id INTEGER);");
+    con.Query("CREATE TABLE b(id INTEGER);");
+    con.Query("INSERT INTO a VALUES (1), (2), (3);");
+    con.Query("INSERT INTO b VALUES (2), (3), (4);");
+    auto res = con.Query("SELECT a.id, b.id FROM a, b WHERE a.id = b.id AND a.id > 1 ORDER BY a.id, b.id;");
+    if (res->HasError()) {
+        std::cout << res->GetError() << "\n";
+    } else {
+        for (idx_t i = 0; i < res->RowCount(); i++) {
+            std::cout << res->GetValue(0, i).ToString() << ", " << res->GetValue(1, i).ToString() << "\n";
+        }
+    }
+    return 0;
+}
+```
+
+## gen_07.cpp (compile)
+Intent: Test verification statistics with mixed AND and OR conjunct expressions in filters.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_07.cpp:16:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_07.cpp:16:73: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("SET debug_verify_stats = true;");
+    con.Query("CREATE TABLE mixed(x INTEGER, y INTEGER);");
+    con.Query("INSERT INTO mixed VALUES (1, 10), (5, 5), (10, 1), (NULL, NULL);");
+    auto res = con.Query("SELECT x, y FROM mixed WHERE (x < 5 OR y < 5) AND x IS NOT NULL ORDER BY x, y;");
+    if (res->HasError()) {
+        std::cout << res->GetError() << "\n";
+    } else {
+        for (idx_t i = 0; i < res->RowCount(); i++) {
+            std::cout << res->GetValue(0, i).ToString() << ", " << res->GetValue(1, i).ToString() << "\n";
+        }
+    }
+    return 0;
+}
+```
+
+## gen_08.cpp (compile)
+Intent: Verify string statistics propagation and verification across multiple filter conjuncts.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_08.cpp:16:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("SET debug_verify_stats = true;");
+    con.Query("CREATE TABLE words(s VARCHAR);");
+    con.Query("INSERT INTO words VALUES ('apple'), ('banana'), ('cherry'), ('date'), (NULL);");
+    auto res = con.Query("SELECT s FROM words WHERE s IS NOT NULL AND s >= 'b' AND s < 'd' ORDER BY s;");
+    if (res->HasError()) {
+        std::cout << res->GetError() << "\n";
+    } else {
+        for (idx_t i = 0; i < res->RowCount(); i++) {
+            std::cout << res->GetValue(0, i).ToString() << "\n";
+        }
+    }
+    return 0;
+}
+```
+
+## gen_09.cpp (compile)
+Intent: Test statistics propagation with explicit casts inside multi-conjunct filter expressions.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_09.cpp:16:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("SET debug_verify_stats = true;");
+    con.Query("CREATE TABLE casts(a BIGINT);");
+    con.Query("INSERT INTO casts VALUES (10), (20), (30), (NULL);");
+    auto res = con.Query("SELECT a FROM casts WHERE a::INTEGER > 15 AND a::INTEGER < 30 ORDER BY a;");
+    if (res->HasError()) {
+        std::cout << res->GetError() << "\n";
+    } else {
+        for (idx_t i = 0; i < res->RowCount(); i++) {
+            std::cout << res->GetValue(0, i).ToString() << "\n";
+        }
+    }
+    return 0;
+}
+```
+
+## gen_11.cpp (compile)
+Intent: Verify statistics propagation on a table with exactly one row under verification mode.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_11.cpp:15:27: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("SET debug_verify_stats = true;");
+    con.Query("CREATE TABLE single(x INTEGER);");
+    con.Query("INSERT INTO single VALUES (42);");
+    auto res = con.Query("SELECT x FROM single WHERE x = 42 AND x IS NOT NULL;");
+    if (res->HasError()) {
+        std::cout << res->GetError() << "\n";
+    } else {
+        std::cout << res->GetValue(0, 0).ToString() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_12.cpp (compile)
+Intent: Test statistics propagation and verification when USING BETWEEN expressions in filter conjuncts.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_12.cpp:16:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("SET debug_verify_stats = true;");
+    con.Query("CREATE TABLE ranges(val INTEGER);");
+    con.Query("INSERT INTO ranges VALUES (5), (10), (15), (20), (25);");
+    auto res = con.Query("SELECT val FROM ranges WHERE val BETWEEN 10 AND 20 AND val <> 15 ORDER BY val;");
+    if (res->HasError()) {
+        std::cout << res->GetError() << "\n";
+    } else {
+        for (idx_t i = 0; i < res->RowCount(); i++) {
+            std::cout << res->GetValue(0, i).ToString() << "\n";
+        }
+    }
+    return 0;
+}
+```
+
+## gen_13.cpp (compile)
+Intent: Test statistics verification for multi-conjunct filters containing IN clauses.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_13.cpp:16:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("SET debug_verify_stats = true;");
+    con.Query("CREATE TABLE items(id INTEGER, category INTEGER);");
+    con.Query("INSERT INTO items VALUES (1, 10), (2, 20), (3, 10), (4, 30);");
+    auto res = con.Query("SELECT id FROM items WHERE category IN (10, 20) AND id > 1 ORDER BY id;");
+    if (res->HasError()) {
+        std::cout << res->GetError() << "\n";
+    } else {
+        for (idx_t i = 0; i < res->RowCount(); i++) {
+            std::cout << res->GetValue(0, i).ToString() << "\n";
+        }
+    }
+    return 0;
+}
+```
+
+## gen_14.cpp (compile)
+Intent: Verify filter statistics verification when expressions involve arithmetic operations.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_14.cpp:16:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_14.cpp:16:73: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("SET debug_verify_stats = true;");
+    con.Query("CREATE TABLE arith(a INTEGER, b INTEGER);");
+    con.Query("INSERT INTO arith VALUES (2, 3), (5, 5), (10, 2);");
+    auto res = con.Query("SELECT a, b FROM arith WHERE (a + b) > 7 AND (a * b) < 30 ORDER BY a;");
+    if (res->HasError()) {
+        std::cout << res->GetError() << "\n";
+    } else {
+        for (idx_t i = 0; i < res->RowCount(); i++) {
+            std::cout << res->GetValue(0, i).ToString() << ", " << res->GetValue(1, i).ToString() << "\n";
+        }
+    }
+    return 0;
+}
+```
+
+## gen_15.cpp (compile)
+Intent: Test statistics propagation on filters combined with scalar subqueries under verification mode.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_15.cpp:16:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("SET debug_verify_stats = true;");
+    con.Query("CREATE TABLE sub(x INTEGER);");
+    con.Query("INSERT INTO sub VALUES (10), (20), (30);");
+    auto res = con.Query("SELECT x FROM sub WHERE x > (SELECT 15) AND x < 35 ORDER BY x;");
+    if (res->HasError()) {
+        std::cout << res->GetError() << "\n";
+    } else {
+        for (idx_t i = 0; i < res->RowCount(); i++) {
+            std::cout << res->GetValue(0, i).ToString() << "\n";
+        }
+    }
+    return 0;
+}
+```
+
+## gen_16.cpp (compile)
+Intent: Verify filter statistics behavior with extreme integer values (min/max boundaries).
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_16.cpp:16:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("SET debug_verify_stats = true;");
+    con.Query("CREATE TABLE extremes(val BIGINT);");
+    con.Query("INSERT INTO extremes VALUES (-9223372036854775807), (0), (9223372036854775807);");
+    auto res = con.Query("SELECT val FROM extremes WHERE val >= -100 AND val <= 100 ORDER BY val;");
+    if (res->HasError()) {
+        std::cout << res->GetError() << "\n";
+    } else {
+        for (idx_t i = 0; i < res->RowCount(); i++) {
+            std::cout << res->GetValue(0, i).ToString() << "\n";
+        }
+    }
+    return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

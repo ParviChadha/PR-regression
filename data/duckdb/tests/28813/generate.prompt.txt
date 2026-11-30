@@ -1,0 +1,383 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28813: Encode VARIANT sort keys with an explicit stack
+
+## Description
+Closes https://github.com/duckdblabs/duckdb-internal/issues/11294
+
+PR from https://github.com/duckdb-bot/duckdb/pull/130
+
+The encoder now keeps open arrays and objects as frames on an explicit stack and encodes their children one at a time. It reads object entries in key order through a new `VariantObjectIterator::GetOrderedEntries()`. The frame stack is reused across rows. The sort keys do not change. 
+
+**Tests**
+
+`test/issues/general/test_26373.test` builds its values with `variant_bytes_to_variant` instead of a JSON cast, so it keeps working if the cast gets a depth limit
+
+## Commit message
+Closes https://github.com/duckdblabs/duckdb-internal/issues/11294
+
+PR from https://github.com/duckdb-bot/duckdb/pull/130
+
+The encoder now keeps open arrays and objects as frames on an explicit
+stack and encodes their children one at a time. It reads object entries
+in key order through a new `VariantObjectIterator::GetOrderedEntries()`.
+The frame stack is reused across rows. The sort keys do not change.
+
+**Tests**
+
+`test/issues/general/test_26373.test` builds its values with
+`variant_bytes_to_variant` instead of a JSON cast, so it keeps working
+if the cast gets a depth limit
+
+## Changed functions (from changes.py)
+- duckdb::(anonymous)::CreateVariantComparator(const Vector &, idx_t, Vector &) (private); reached from the public API through: duckdb::VariantComparatorFun::GetFunction()
+- duckdb::(anonymous)::EncodeVariantChildren(VariantEncodeFrame &, SINK &, vector<VariantEncodeFrame> &) (private); reached from the public API through: duckdb::VariantComparatorFun::GetFunction()
+- duckdb::(anonymous)::EncodeVariantValue(const VariantNode &, SINK &, vector<VariantEncodeFrame> &) (private); reached from the public API through: duckdb::VariantComparatorFun::GetFunction()
+- duckdb::(anonymous)::EncodeVariantNode(const VariantNode &, SINK &, vector<VariantEncodeFrame> &) (private); reached from the public API through: duckdb::VariantComparatorFun::GetFunction()
+- duckdb::(anonymous)::VariantEncodeFrame (private); reached from the public API through: duckdb::VariantComparatorFun::GetFunction()
+- duckdb::(anonymous)::VariantEncodeFrame::VariantEncodeFrame(const VariantNode &) (private); reached from the public API through: duckdb::VariantComparatorFun::GetFunction()
+- duckdb::(anonymous)::VariantEncodeFrame::VariantEncodeFrame(const VariantNode &, VariantIterationOrder) (private); reached from the public API through: duckdb::VariantComparatorFun::GetFunction()
+- duckdb::(anonymous)::VariantEncodeFrame::elements (private); reached from the public API through: duckdb::VariantComparatorFun::GetFunction()
+- duckdb::(anonymous)::VariantEncodeFrame::entries (private); reached from the public API through: duckdb::VariantComparatorFun::GetFunction()
+- duckdb::(anonymous)::VariantEncodeFrame::next_child (private); reached from the public API through: duckdb::VariantComparatorFun::GetFunction()
+- duckdb::(anonymous)::EncodeVariantValue(const VariantNode &, SINK &) (private); reached from the public API through: duckdb::VariantComparatorFun::GetFunction()
+- duckdb::VariantObjectIterator (public)
+- duckdb::VariantObjectIterator::GetOrderedEntries() (public)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/function/scalar/variant/variant_comparator.cpp b/src/function/scalar/variant/variant_comparator.cpp
+index bd67c027c9a..43bc7539da7 100644
+--- a/src/function/scalar/variant/variant_comparator.cpp
++++ b/src/function/scalar/variant/variant_comparator.cpp
+@@ -6,6 +6,7 @@
+ #include "duckdb/common/types/value.hpp"
+ #include "duckdb/common/types/variant.hpp"
+ #include "duckdb/common/enum_util.hpp"
++#include "duckdb/common/optional.hpp"
+ #include "duckdb/common/vector/flat_vector.hpp"
+ #include "duckdb/common/types/variant_iterator.hpp"
+ #include "duckdb/common/types/variant_comparison.hpp"
+@@ -125,8 +126,24 @@ void VariantEncodeString(SINK &sink, const string_t &str, bool is_varchar) {
+ 	sink.Write(STRING_DELIMITER);
+ }
+ 
++//! An ARRAY or OBJECT being encoded, and the position of its next child. The open containers are kept on an explicit
++//! stack, so that deeply nested values cannot overflow the call stack
++struct VariantEncodeFrame {
++	explicit VariantEncodeFrame(const VariantNode &array) {
++		elements.emplace(array.GetArrayChildren());
++	}
++	VariantEncodeFrame(const VariantNode &object, VariantIterationOrder order) {
++		entries.emplace(object, order);
++	}
++
++	optional<VariantArrayIterator> elements;
++	optional<VariantObjectIterator> entries;
++	idx_t next_child = 0;
++};
++
++//! Encodes a single value, or opens the frame of an ARRAY or OBJECT and returns true
+ template <class SINK>
+-void EncodeVariantValue(const VariantNode &it, SINK &sink) {
++bool EncodeVariantNode(const VariantNode &it, SINK &sink, vector<VariantEncodeFrame> &frames) {
+ 	const auto type_id = it.GetTypeId();
+ 	const auto comparison_type = GetVariantComparisonType(type_id);
+ 	// write the type rank - this guarantees values are ordered by type first
+@@ -190,27 +207,58 @@ void EncodeVariantValue(const VariantNode &it, SINK &sink) {
+ 		sink.Write(STRING_DELIMITER);
+ 		break;
+ 	}
+-	case VariantComparisonType::ARRAY: {
+-		for (auto child : it.GetArrayChildren()) {
+-			EncodeVariantValue(child, sink);
+-		}
+-		sink.Write(LIST_DELIMITER);
+-		break;
+-	}
+-	case VariantComparisonType::OBJECT: {
++	case VariantComparisonType::ARRAY:
++		frames.emplace_back(it);
++		return true;
++	case VariantComparisonType::OBJECT:
+ 		// process the children in string-sorted key order so that objects that only differ in key order
+ 		// compare equal
+-		for (auto &entry : it.GetObjectChildren(VariantIterationOrder::LEXICOGRAPHIC)) {
+-			VariantEncodeString(sink, entry.key, true);
+-			EncodeVariantValue(entry.value, sink);
+-		}
+-		sink.Write(LIST_DELIMITER);
+-		break;
+-	}
++		frames.emplace_back(it, VariantIterationOrder::LEXICOGRAPHIC);
++		return true;
+ 	default:
+ 		throw NotImplementedException("Variant type %s is not supported in variant_comparator",
+ 		                              EnumUtil::ToString(type_id));
+ 	}
++	return false;
++}
++
++//! Encodes the children of the frame on top, until one of them opens a frame. Returns whether the frame is done
++template <class SINK>
++bool EncodeVariantChildren(VariantEncodeFrame &frame, SINK &sink, vector<VariantEncodeFrame> &frames) {
++	if (frame.elements) {
++		auto &elements = *frame.elements;
++		while (frame.next_child < elements.size()) {
++			auto element = elements[frame.next_child++];
++			if (EncodeVariantNode(element, sink, frames)) {
++				return false;
++			}
++		}
++		return true;
++	}
++	auto &entries = frame.entries->GetOrderedEntries();
++	while (frame.next_child < entries.size()) {
++		auto entry = entries[frame.next_child++];
++		VariantEncodeString(sink, entry.key, true);
++		if (EncodeVariantNode(entry.value, sink, frames)) {
++			return false;
++		}
++	}
++	return true;
++}
++
++template <class SINK>
++void EncodeVariantValue(const VariantNode &root, SINK &sink, vector<VariantEncodeFrame> &frames) {
++	frames.clear();
++	if (!EncodeVariantNode(root, sink, frames)) {
++		return;
++	}
++	while (!frames.empty()) {
++		// the frame is not used after one of its children opened another, which may move it
++		if (EncodeVariantChildren(frames.back(), sink, frames)) {
++			frames.pop_back();
++			sink.Write(LIST_DELIMITER);
++		}
++	}
+ }
+ 
+ //! Encodes the *logical* value of a VARIANT into a byte-comparable sort key. VARIANT is physically a
+@@ -226,6 +274,7 @@ void CreateVariantComparator(const Vector &input, idx_t count, Vector &result) {
+ 
+ 	//! reused growable buffer, so encoding a chunk does not allocate once per value
+ 	string buffer;
++	vector<VariantEncodeFrame> frames;
+ 	for (idx_t r = 0; r < count; r++) {
+ 		auto root = variant[r];
+ 		// a VARIANT is only NULL at the root via a genuine SQL NULL (never a VARIANT_NULL value)
+@@ -238,7 +287,7 @@ void CreateVariantComparator(const Vector &input, idx_t count, Vector &result) {
+ 		// NULLs are handled via validity above, so no NULL/validity prefix byte is needed in the key.
+ 		buffer.clear();
+ 		VariantComparatorBufferSink sink(buffer);
+-		EncodeVariantValue(root, sink);
++		EncodeVariantValue(root, sink, frames);
+ 		writer.WriteValue(string_t(buffer.data(), NumericCast<uint32_t>(buffer.size())));
+ 	}
+ }
+diff --git a/src/include/duckdb/common/types/variant_iterator.hpp b/src/include/duckdb/common/types/variant_iterator.hpp
+index 2024c1a3d22..f3a6a1e0f12 100644
+--- a/src/include/duckdb/common/types/variant_iterator.hpp
++++ b/src/include/duckdb/common/types/variant_iterator.hpp
+@@ -328,6 +328,12 @@ public:
+ 		return Iterator(*this, EndPos());
+ 	}
+ 
++	//! The entries sorted by key, only for LEXICOGRAPHIC order
++	const vector<VariantObjectEntry> &GetOrderedEntries() const {
++		D_ASSERT(order == VariantIterationOrder::LEXICOGRAPHIC);
++		return ordered_entries;
++	}
++
+ private:
+ 	//! Materializes the entry at the given raw position (before missing-field skipping)
+ 	VariantObjectEntry RawEntry(idx_t raw_pos) const;
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit 00e01c291 that use the changed code.
+// Names searched (test lines using each): VariantObjectIterator (0), GetOrderedEntries (0), GetFunction (3), variant_comparator (17)
+
+// ---- test/sql/aggregate/variant/variant_group_object.test:77-85  (uses: variant_comparator)
+statement ok
+create table base (k VARCHAR, v VARIANT);
+
+statement ok
+insert into base values ('duck', {'nested': 12}::VARIANT), ('goose', [1,2,3,4]::VARIANT), ('pond', 26::VARIANT);
+
+query I
+select variant_comparator(variant_group_object(k, v)) = variant_comparator({
+    'duck': {'nested': 12},
+    'goose': [1, 2, 3, 4],
+    'pond': 26
+}::VARIANT)
+from base;
+----
+true
+
+// ---- test/sql/aggregate/variant/variant_group_object.test:89-103  (uses: variant_comparator)
+query I
+select count(*)
+from (
+    select g, variant_group_object(k, v) as obj
+    from (values
+        (1, 'z', 10::VARIANT),
+        (1, 'a', 20::VARIANT),
+        (2, 'a', 30::VARIANT)
+    ) t(g, k, v)
+    group by g
+) grouped
+where (g = 1 and variant_comparator(obj) = variant_comparator({'a': 20, 'z': 10}::VARIANT))
+   or (g = 2 and variant_comparator(obj) = variant_comparator({'a': 30}::VARIANT));
+----
+2
+
+// ---- test/sql/aggregate/variant/variant_group_object_shredded.test:33-42  (uses: variant_comparator)
+statement ok
+CREATE TABLE shredded_values(id INTEGER, k VARCHAR, v VARIANT);
+
+statement ok
+INSERT INTO shredded_values VALUES
+    (1, 'first', {'a': 1, 'b': 2}::VARIANT),
+    (2, 'second', {'a': 3}::VARIANT),
+    (3, 'null_root', NULL::VARIANT),
+    (4, 'scalar', 42::VARIANT);
+
+query I
+SELECT variant_comparator(variant_group_object(k, v)) = variant_comparator({
+    'first': {'a': 1, 'b': 2},
+    'second': {'a': 3},
+    'null_root': NULL,
+    'scalar': 42
+}::VARIANT)
+FROM shredded_values;
+----
+true
+
+// ---- test/sql/storage/types/variant/variant_comparator_stats.test:29-37  (uses: variant_comparator)
+statement ok
+CREATE TABLE ints(col VARIANT);
+
+statement ok
+INSERT INTO ints SELECT (i + 1)::INTEGER FROM range(100) t(i);
+
+# the comparator stats push the bucket (type-rank prefix) and the typed min/max, so the BLOB min/max
+# are exactly the comparator sort keys of the typed extremes (1 and 100)
+query II
+SELECT
+	s.min::VARCHAR = variant_comparator(1::INTEGER::VARIANT)::VARCHAR,
+	s.max::VARCHAR = variant_comparator(100::INTEGER::VARIANT)::VARCHAR
+FROM (SELECT stats(variant_comparator(col)) s FROM ints LIMIT 1);
+----
+true	true
+
+// ---- test/sql/storage/types/variant/variant_comparator_stats.test:72-78  (uses: variant_comparator)
+statement ok
+CREATE TABLE strs(col VARIANT);
+
+statement ok
+INSERT INTO strs VALUES ('apple'::VARIANT), ('mango'::VARIANT), ('cherry'::VARIANT);
+
+# the bucket + bounds are derived (the exact max can be a rounded-up valid upper bound when the typed
+# string stats are stored truncated - so we assert the bounds exist and filter correctly instead)
+query II
+SELECT s.min IS NOT NULL, s.max IS NOT NULL
+FROM (SELECT stats(variant_comparator(col)) s FROM strs LIMIT 1);
+----
+true	true
+
+// ---- test/api/test_function_binding.cpp:118-141  (uses: GetFunction)
+TEST_CASE("Overload selection keeps cheaper later matches and equal-cost ambiguities", "[api][function_binding]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	ScalarFunctionSet set("costs");
+	for (auto &type : {LogicalType::BIGINT, LogicalType::INTEGER, LogicalType::DOUBLE}) {
+		FunctionSignature sig;
+		sig.AddParameter("a", type);
+		sig.SetReturnType(type);
+		set.AddFunction(ScalarFunction("costs", std::move(sig), NoopExec));
+	}
+	auto selection = FunctionBinder::SelectFunction(*con.context, set, {LogicalType::INTEGER});
+	REQUIRE(selection.IsSuccess());
+	REQUIRE(selection.GetBinding().GetOverloadIndex() == 1);
+	REQUIRE(selection.GetBinding().GetFunction().GetSignature().GetReturnType() == LogicalType::INTEGER);
+
+	// A later equally good overload must still be retained.
+	FunctionSignature sig;
+	sig.AddParameter("a", LogicalType::INTEGER);
+	sig.SetReturnType(LogicalType::BIGINT);
+	set.AddFunction(ScalarFunction("costs", std::move(sig), NoopExec));
+	selection = FunctionBinder::SelectFunction(*con.context, set, {LogicalType::INTEGER});
+	REQUIRE(!selection.IsSuccess());
+	REQUIRE(selection.GetError().GetType() == FunctionBindError::Type::AMBIGUOUS_MATCH);
+}
+
+// ---- test/sql_export/sql_export_expression_functions.cpp:202-226  (uses: GetFunction)
+	Connection source(source_db);
+	Connection target(target_db);
+	const Identifier name("incremental_sql_identity");
+	auto make_function = [&](const LogicalType &type) {
+		auto function = ScalarFunction(name, {type}, type, ScalarFunction::NopFunction);
+		function.SetCatalogName(Identifier("unowned_catalog"));
+		function.SetSchemaName(Identifier("unowned_schema"));
+		return function;
+	};
+	auto register_functions = [&](DuckDB &db) {
+		ExtensionLoader loader(*db.instance, "incremental_sql_identity_extension");
+		loader.RegisterFunction(make_function(LogicalType::INTEGER));
+		auto initial = loader.GetFunction(name).functions.GetFunctionByOffset(0);
+		loader.AddFunctionOverload(make_function(LogicalType::BIGINT));
+		ScalarFunctionSet additions(name);
+		additions.AddFunction(make_function(LogicalType::SMALLINT));
+		auto renamed = make_function(LogicalType::VARCHAR);
+		renamed.SetName(Identifier("noncanonical_name"));
+		additions.AddFunction(std::move(renamed));
+		loader.AddFunctionOverload(std::move(additions));
+		auto &functions = loader.GetFunction(name).functions;
+		REQUIRE(functions.Size() == 4);
+		REQUIRE(functions.GetFunctionByOffset(0) == initial);
+		idx_t index = 0;
+		for (auto &type : {LogicalType::INTEGER, LogicalType::BIGINT, LogicalType::SMALLINT, LogicalType::VARCHAR}) {
+
+# Task
+Write 20 test programs for this pull request. Return JSON with a "tests" array; each item has "name" (short snake_case), "intent" (one sentence: what behavior it probes) and "code" (the complete C++ program).

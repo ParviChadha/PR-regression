@@ -1,22 +1,22 @@
 # Report: duckdb
 
-19 PR(s) checked, 380 programs generated, 380 in use (259 repaired by fix.py; 0 invented library #includes corrected before compiling). Numbers come only from the files on disk; see the module docstring of pipeline/report.py for each definition.
+39 PR(s) checked, 764 programs generated, 764 in use (542 repaired by fix.py; 0 invented library #includes corrected before compiling). Numbers come only from the files on disk; see the module docstring of pipeline/report.py for each definition.
 
 ## Summary
 
 | Measure | Value |
 |---|---|
-| PRs checked | 19 |
-| Compile success, as generated (new / both versions) | 44.2% / 42.1% |
-| Compile success, after fix.py (new / both versions) | 87.6% / 85.5% |
-| Deterministic on both versions | 323 of 325 compiled-on-both programs (99.4%) |
-| PRs with at least one behavioral difference | 5 of 19 (26.3%) |
-| Differences by verdict (clusters / programs) | intended 34 / 51, unintended 0 / 0, unclear 0 / 0 |
-| Regression candidates | 0 of 19 classified: none |
-| Changed-line coverage measured | 0 of 19 PRs; at least 80% reached for 0 |
-| Clean results that are INCONCLUSIVE (coverage missing or low) | 19: #27289, #27903, #28515, #28706, #28760, #28791, #28795, #28802, #28879, #28881, #28882, #28887, #28890, #28904, #28920, #28930, #28954, #28957, #28968 |
-| LLM calls (estimated) | 50 total, 2.6 per PR |
-| Wall time of the run.py stage | 937.0 s |
+| PRs checked | 39 |
+| Compile success, as generated (new / both versions) | 42.1% / 41.1% |
+| Compile success, after fix.py (new / both versions) | 83.5% / 82.5% |
+| Deterministic on both versions | 626 of 630 compiled-on-both programs (99.4%) |
+| PRs with at least one behavioral difference | 7 of 39 (17.9%) |
+| Differences by verdict (clusters / programs) | intended 40 / 57, unintended 0 / 0, unclear 0 / 0 |
+| Regression candidates | 0 of 39 classified: none |
+| Changed-line coverage measured | 0 of 39 PRs; at least 80% reached for 0 |
+| Clean results that are INCONCLUSIVE (coverage missing or low) | 39: #27289, #27903, #28465, #28515, #28681, #28687, #28695, #28706, #28718, #28720, #28741, #28742, #28752, #28760, #28768, #28779, #28788, #28791, #28795, #28798, #28802, #28803, #28804, #28810, #28813, #28820, #28862, #28879, #28881, #28882, #28885, #28887, #28890, #28904, #28920, #28930, #28954, #28957, #28968 |
+| LLM calls (estimated) | 98 total, 2.5 per PR |
+| Wall time of the run.py stage | 1736.3 s |
 
 ## Per PR
 
@@ -24,15 +24,35 @@
 |---|---|---|---|---|---|---|---|
 | #27289 | 20 (20) | 20/20 / 20/20 | output_diff 19, same 1 | 19 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 2 |
 | #27903 | 20 (20) | 20/20 / 20/20 | output_diff 16, same 4 | 16 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 4 |
+| #28465 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
 | #28515 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 1 |
+| #28681 | 20 (20) | 14/20 / 14/20 | invalid 6, output_diff 2, same 12 | 2 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 4 |
+| #28687 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 1 |
+| #28695 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 1 |
 | #28706 | 20 (20) | 4/20 / 4/20 | invalid 16, same 4 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
+| #28718 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 1 |
+| #28720 | 20 (20) | 0/20 / 0/20 | invalid 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
+| #28741 | 20 (20) | 20/20 / 20/20 | flaky 2, same 18 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 2 |
+| #28742 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 1 |
+| #28752 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 2 |
 | #28760 | 20 (20) | 0/20 / 0/20 | invalid 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
+| #28768 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
+| #28779 | 20 (20) | 2/20 / 2/20 | invalid 18, same 2 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
+| #28788 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 2 |
 | #28791 | 20 (20) | 20/20 / 20/20 | output_diff 1, same 19 | 1 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 4 |
 | #28795 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
+| #28798 | 20 (20) | 20/20 / 20/20 | output_diff 4, same 16 | 4 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 4 |
 | #28802 | 20 (20) | 20/20 / 20/20 | flaky 2, output_diff 11, same 7 | 11 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
+| #28803 | 4 (4) | 4/4 / 4/4 | same 4 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 2 |
+| #28804 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
+| #28810 | 20 (20) | 0/20 / 0/20 | invalid 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
+| #28813 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
+| #28820 | 20 (20) | 5/20 / 5/20 | invalid 15, same 5 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
+| #28862 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 1 |
 | #28879 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 1 |
 | #28881 | 20 (20) | 15/20 / 15/20 | invalid 5, same 15 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
 | #28882 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 2 |
+| #28885 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
 | #28887 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
 | #28890 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 1 |
 | #28904 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 1 |
@@ -73,7 +93,29 @@
 | C8 output_diff | 1 | intended (high) | GROUP BY queries with avg(TIMESTAMP_NS) return TIMESTAMP_NS with full nanosecond precision instead of falling back to TIMESTAMP. |
 | C9 output_diff | 1 | intended (high) | SUMMARIZE over multiple nanosecond temporal types now correctly executes and computes summary statistics using the added overloads. |
 
+## PR #28465: clusters
+
+| Cluster | Programs | Verdict | Reason |
+|---|---|---|---|
+
 ## PR #28515: clusters
+
+| Cluster | Programs | Verdict | Reason |
+|---|---|---|---|
+
+## PR #28681: clusters
+
+| Cluster | Programs | Verdict | Reason |
+|---|---|---|---|
+| C1 output_diff | 1 | intended (high) | The PR aims to normalize the VARIANT type so equality matches between types constructed via LogicalTypeId::VARIANT and LogicalType::VARIANT(). |
+| C2 output_diff | 1 | intended (high) | The PR fixes VARIANT type normalization so that different ways of constructing a VARIANT type compare equal, which is directly stated in the PR description. |
+
+## PR #28687: clusters
+
+| Cluster | Programs | Verdict | Reason |
+|---|---|---|---|
+
+## PR #28695: clusters
 
 | Cluster | Programs | Verdict | Reason |
 |---|---|---|---|
@@ -83,7 +125,47 @@
 | Cluster | Programs | Verdict | Reason |
 |---|---|---|---|
 
+## PR #28718: clusters
+
+| Cluster | Programs | Verdict | Reason |
+|---|---|---|---|
+
+## PR #28720: clusters
+
+| Cluster | Programs | Verdict | Reason |
+|---|---|---|---|
+
+## PR #28741: clusters
+
+| Cluster | Programs | Verdict | Reason |
+|---|---|---|---|
+
+## PR #28742: clusters
+
+| Cluster | Programs | Verdict | Reason |
+|---|---|---|---|
+
+## PR #28752: clusters
+
+| Cluster | Programs | Verdict | Reason |
+|---|---|---|---|
+
 ## PR #28760: clusters
+
+| Cluster | Programs | Verdict | Reason |
+|---|---|---|---|
+
+## PR #28768: clusters
+
+| Cluster | Programs | Verdict | Reason |
+|---|---|---|---|
+
+## PR #28779: clusters
+
+| Cluster | Programs | Verdict | Reason |
+|---|---|---|---|
+
+## PR #28788: clusters
 
 | Cluster | Programs | Verdict | Reason |
 |---|---|---|---|
@@ -98,6 +180,15 @@
 
 | Cluster | Programs | Verdict | Reason |
 |---|---|---|---|
+
+## PR #28798: clusters
+
+| Cluster | Programs | Verdict | Reason |
+|---|---|---|---|
+| C1 output_diff | 1 | intended (high) | The PR fixes a bug where struct column qualifications inside index expressions incorrectly lost their table qualifier when the table shares the column's name, as explicitly described in the PR description for queries like CREATE INDEX idx ON s ((s.n::VARCHAR)). |
+| C2 output_diff | 1 | intended (high) | The PR stops stripping the table name from column references inside expressions, ensuring expressions like bar.val retain their qualification when the table name matches the column name. |
+| C3 output_diff | 1 | intended (high) | The PR correctly preserves the table qualification inside function calls (e.g., lower(data.name)) when the table shares the column name. |
+| C4 output_diff | 1 | intended (high) | The PR avoids incorrectly removing table qualifications from inner expressions of indexes created on tables sharing a name with their struct columns. |
 
 ## PR #28802: clusters
 
@@ -115,6 +206,36 @@
 | C10 output_diff | 1 | intended (high) | All views created via the Relation API now have a non-empty SQL string in duckdb_views() as intended by removing the empty check. |
 | C11 output_diff | 1 | intended (high) | Views created through the Relation API now correctly render their stored query AST as SQL instead of an empty string. |
 
+## PR #28803: clusters
+
+| Cluster | Programs | Verdict | Reason |
+|---|---|---|---|
+
+## PR #28804: clusters
+
+| Cluster | Programs | Verdict | Reason |
+|---|---|---|---|
+
+## PR #28810: clusters
+
+| Cluster | Programs | Verdict | Reason |
+|---|---|---|---|
+
+## PR #28813: clusters
+
+| Cluster | Programs | Verdict | Reason |
+|---|---|---|---|
+
+## PR #28820: clusters
+
+| Cluster | Programs | Verdict | Reason |
+|---|---|---|---|
+
+## PR #28862: clusters
+
+| Cluster | Programs | Verdict | Reason |
+|---|---|---|---|
+
 ## PR #28879: clusters
 
 | Cluster | Programs | Verdict | Reason |
@@ -126,6 +247,11 @@
 |---|---|---|---|
 
 ## PR #28882: clusters
+
+| Cluster | Programs | Verdict | Reason |
+|---|---|---|---|
+
+## PR #28885: clusters
 
 | Cluster | Programs | Verdict | Reason |
 |---|---|---|---|

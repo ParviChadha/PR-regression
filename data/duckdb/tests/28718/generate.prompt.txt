@@ -1,0 +1,463 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28718: Generalize reusable dictionary output from hash joins
+
+## Description
+Hash joins can repeat build-side values, causing functions such as `list_sort` to repeat work. This broadens reusable dictionary output for scalar payloads and enables it for small builds with `LIST` or `MAP` payloads when an output chunk covers every build entry.
+
+The original proposal changed optimizer expression placement. We chose dictionary emission because existing dictionary function execution can reuse results for repeated build values without adding LIST-width costing or aggregate-expression placement rules. The same mechanism applies across eligible functions and payloads.
+
+Fixes #28179.
+
+<details>
+<summary>Previous proposal (superseded)</summary>
+
+The description below documents the original optimizer implementation and its validation.
+
+**Original title:** Avoid repeated list sorting after fan-out joins
+
+Fixes #28179.
+
+Projection pull-up and aggregate projection fusion can leave `list_sort` above a fan-out join. Add overflow-checked LIST width costing for known maximum lengths and fixed-size elements, and expose safe LIST-dependent scalar aggregate arguments to existing cost-based placement. Keep the existing 0.75 threshold and fallback for unsupported statistics; deduplicate shared arguments.
+
+Evidence against `6145a8699b` (macOS arm64, 4 threads, 2 GB, default optimizers): **2,047.5 → 82.5 ms median (24.8×)** across 10 measured runs per binary, reversing execution order; identical checksum. Profiled sort input falls from **200,000 → 2,000 rows**. Cheap scalar and bounded-string controls retain baseline medians (24/14 ms).
+
+Fresh RelWithDebInfo build; **460 assertions passed across 8 targeted test files**; clang-format and diff checks passed. Regression coverage includes placement, shared arguments without CSE, NULL/empty lists, grouping/filter bindings, and unsupported nested/string lists. Full CI and broad benchmark suites remain pending. Fork validation: [kevintruong/duckdb#3](https://github.com/kevintruong/duckdb/pull/3), [CI running](https://github.com/kevintruong/duckdb/actions/runs/43079553692).
+
+AI-assisted implementation and validation.
+
+
+</details>
+
+## Commit message
+Hash joins can repeat build-side values, causing functions such as
+`list_sort` to repeat work. This broadens reusable dictionary output for
+scalar payloads and enables it for small builds with `LIST` or `MAP`
+payloads when an output chunk covers every build entry.
+
+The original proposal changed optimizer expression placement. We chose
+dictionary emission because existing dictionary function execution can
+reuse results for repeated build values without adding LIST-width
+costing or aggregate-expression placement rules. The same mechanism
+applies across eligible functions and payloads.
+
+Fixes #28179.
+
+<details>
+<summary>Previous proposal (superseded)</summary>
+
+The description below documents the original optimizer implementation
+and its validation.
+
+**Original title:** Avoid repeated list sorting after fan-out joins
+
+Fixes #28179.
+
+Projection pull-up and aggregate projection fusion can leave `list_sort`
+above a fan-out join. Add overflow-checked LIST width costing for known
+maximum lengths and fixed-size elements, and expose safe LIST-dependent
+scalar aggregate arguments to existing cost-based placement. Keep the
+existing 0.75 threshold and fallback for unsupported statistics;
+deduplicate shared arguments.
+
+Evidence against `6145a8699b` (macOS arm64, 4 threads, 2 GB, default
+optimizers): **2,047.5 → 82.5 ms median (24.8×)** across 10 measured
+runs per binary, reversing execution order; identical checksum. Profiled
+sort input falls from **200,000 → 2,000 rows**. Cheap scalar and
+bounded-string controls retain baseline medians (24/14 ms).
+
+Fresh RelWithDebInfo build; **460 assertions passed across 8 targeted
+test files**; clang-format and diff checks passed. Regression coverage
+includes placement, shared arguments without CSE, NULL/empty lists,
+grouping/filter bindings, and unsupported nested/string lists. Full CI
+and broad benchmark suites remain pending. Fork validation:
+[kevintruong/duckdb#3](https://github.com/kevintruong/duckdb/pull/3),
+[CI
+running](https://github.
+[... truncated, 105 more characters]
+
+## Linked issue #28179: Performance regression from 1.5.6: list sorting repeated after a fan-out join
+### What happens?
+
+On 1.5.6, the query below sorts 2,000 lists before joining. On `ed0443f18a`, sorting moves above the join and executes on 200,000 rows instead.
+
+Same machine, four threads, second execution excluding data preparation:
+
+| Version / setting | Time |
+|---|---:|
+| 1.5.6 (`069cc9f9b5`) | 0.035 s |
+| `ed0443f18a`, default settings | 0.981 s |
+| `ed0443f18a`, `projection_pullup` disabled | 0.029 s |
+
+The development build is approximately **28× slower**. All executions return:
+
+```text
+28496903230666301809900
+```
+
+These are CLI wall-clock measurements. The development results refer to the tested local Release build; upstream HEAD was not rebuilt.
+
+### To Reproduce
+
+```sql
+SET threads = 4;
+SET memory_limit = '2GB';
+
+CREATE TABLE lists AS
+SELECT
+    i AS id,
+    list_transform(
+        range(128),
+        lambda x: hash(i * 128 + x)::UBIGINT
+    ) AS vals
+FROM range(2000) t(i);
+
+CREATE TABLE fanout AS
+SELECT i % 2000 AS id
+FROM range(200000) t(i);
+
+-- Run twice, then inspect with EXPLAIN ANALYZE.
+SELECT sum(sorted_values[1]::HUGEINT) AS checksum
+FROM (
+    SELECT id, list_sort(vals) AS sorted_values
+    FROM lists
+) l
+JOIN fanout f ON l.id = f.id;
+```
+
+On the development build, repeat the query after:
+
+```sql
+SET disabled_optimizers = 'projection_pullup';
+```
+
+`EXPLAIN ANALYZE` shows that disabling this optimizer moves `list_sort` back below the join, reducing its input from 200,000 rows to 2,000 rows without changing the result.
+
+### OS:
+
+macOS 27.0.1, arm64.
+
+### DuckDB Version:
+
+Homebrew 1.5.6 (`069cc9f9b5`) and local Release build `ed0443f18a` (v2.1.0-dev90926).
+
+### DuckDB Client:
+
+CLI. The development CLI was launched with `-no-agent`.
+
+### Hardware:
+
+Apple M1 Max, 32 GiB RAM. Query settings: 4 threads, memory_limit='2GB'.
+
+### Full Name:
+
+wangqiang
+
+### Affiliation:
+
+Independent
+
+### Did you include all relevant configuration (e.g., CPU architecture, Linux distribution) to reproduce the issue?
+
+- [x] Yes, I have
+
+### Did you include all code require
+[... truncated, 162 more characters]
+
+## Discussion before merge
+- lnkuiper: Hey, I've updated the PR to do something different instead: avoid the high cost during execution rather than circumventing the problem in the optimizer. If you still think that the optimizer changes are necessary, feel free to open another PR with another reproducible example that needs fixing. The linked issue is now faster with exactly the same plan due to executing `list_sort` over a small dictionary vector derived from the hash table, rather than a flat vector.
+
+## Changed functions (from changes.py)
+- duckdb::SelectionCoversDictionary(const data_ptr_t *, const SelectionVector &, idx_t, idx_t, idx_t) (private); reached from the public API through: duckdb::JoinHashTable::GatherRHS(Vector &, const SelectionVector &, const idx_t, DataChunk &, idx_t, DictionaryOwnershipCache &)
+- duckdb::HasNestedDictionary(const vector<buffer_ptr<DictionaryEntry>> &) (private); reached from the public API through: duckdb::JoinHashTable::BuildDictionaryArrays(const PhysicalHashJoin &), duckdb::JoinHashTable::GatherRHS(Vector &, const SelectionVector &, const idx_t, DataChunk &, idx_t, DictionaryOwnershipCache &)
+- duckdb::JoinHashTable::BuildDictionaryArrays(const PhysicalHashJoin &) (public)
+- duckdb::JoinHashTable::CanUseDictionaryEmission(const PhysicalHashJoin &, bool, idx_t) (public)
+- duckdb::JoinHashTable::ComputeBuildPayloadBytes(const vector<LogicalType> &) (public)
+- duckdb::JoinHashTable::GatherRHS(Vector &, const SelectionVector &, const idx_t, DataChunk &, idx_t, DictionaryOwnershipCache &) (public)
+- duckdb::JoinHashTable::GetDictSurvivingIndexWidth(idx_t, const Vector &) (public)
+- duckdb::DictionaryEmissionActivation::MAX_BUILD_PAYLOAD_BYTES (public)
+- duckdb::DictionaryEmissionActivation (public)
+- duckdb::DictionaryEmissionActivation::MIN_PROBE_ROWS (public)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/execution/join_hashtable.cpp b/src/execution/join_hashtable.cpp
+index c2eef31977b..a653579cf5f 100644
+--- a/src/execution/join_hashtable.cpp
++++ b/src/execution/join_hashtable.cpp
+@@ -548,7 +548,7 @@ bool JoinHashTable::ColumnReferencedByResidual(idx_t build_col_idx) const {
+ 
+ uint8_t JoinHashTable::GetDictSurvivingIndexWidth(idx_t build_col_idx, const Vector &incoming) const {
+ 	const auto &type = build_types[build_col_idx];
+-	// Vector::Dictionary rejects nested types
++	// Keep nested payloads in the regular row layout.
+ 	switch (type.InternalType()) {
+ 	case PhysicalType::STRUCT:
+ 	case PhysicalType::LIST:
+@@ -1815,12 +1815,41 @@ void ScanStructure::GatherResult(Vector &result, const idx_t count, const idx_t
+ 	                           *FlatVector::IncrementalSelectionVector(), nullptr);
+ }
+ 
++static bool HasNestedDictionary(const vector<buffer_ptr<DictionaryEntry>> &dictionaries) {
++	for (const auto &entry : dictionaries) {
++		if (entry->data.GetType().IsNested()) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static bool SelectionCoversDictionary(const data_ptr_t *row_ptrs, const SelectionVector &ptr_sel, idx_t count,
++                                      idx_t pointer_offset, idx_t dictionary_size) {
++	D_ASSERT(dictionary_size <= STANDARD_VECTOR_SIZE);
++	if (count < dictionary_size) {
++		return false;
++	}
++	validity_t selected_entries[ValidityMask::STANDARD_ENTRY_COUNT] = {};
++	ValidityMask selected(selected_entries, STANDARD_VECTOR_SIZE);
++	for (idx_t i = 0; i < count; i++) {
++		const auto dictionary_idx = Load<uint32_t>(row_ptrs[ptr_sel.get_index(i)] + pointer_offset);
++		D_ASSERT(dictionary_idx < dictionary_size);
++		selected.SetValid(dictionary_idx);
++	}
++	return selected.CheckAllValid(dictionary_size);
++}
++
+ void JoinHashTable::GatherRHS(Vector &row_ptrs, const SelectionVector &ptr_sel, const idx_t count, DataChunk &result,
+                               idx_t rhs_col_offset, DictionaryOwnershipCache &dictionary_state) const {
+ 	if (use_dict_emission) {
+ 		const auto ptrs = FlatVector::GetData<data_ptr_t>(row_ptrs);
+-		EmitDictVectors(ptrs, ptr_sel, count, result, rhs_col_offset, dictionary_state);
+-		return;
++		// Nested consumers may process all backing children, including those absent from the selection.
++		if (!HasNestedDictionary(dict_arrays) ||
++		    SelectionCoversDictionary(ptrs, ptr_sel, count, pointer_offset, Count())) {
++			EmitDictVectors(ptrs, ptr_sel, count, result, rhs_col_offset, dictionary_state);
++			return;
++		}
+ 	}
+ 	const auto &result_sel = *FlatVector::IncrementalSelectionVector();
+ 	const auto ptrs = FlatVector::GetData<data_ptr_t>(row_ptrs);
+@@ -2911,19 +2940,32 @@ void ProbeSpill::PrepareNextProbe() {
+ struct DictionaryEmissionActivation {
+ 	//! Caps the dict_arrays allocation; 8 MiB keeps them in L3 and bounds aux_next_ptrs
+ 	static constexpr idx_t MAX_BUILD_PAYLOAD_BYTES = 8ULL * 1024ULL * 1024ULL;
+-	//! Below this, dictionary-emission setup is not amortized by probe-side savings
+-	static constexpr idx_t MIN_PROBE_ROWS = 262144;
+ 	//! Below this ratio, per-row savings are unlikely to amortize the setup cost
+ 	static constexpr idx_t PROBE_BUILD_RATIO = 100;
+ };
+ 
+ idx_t JoinHashTable::ComputeBuildPayloadBytes(const vector<LogicalType> &rhs_output_types) const {
+-	// the size of variable-size strings isn't counted here because they are already stored in the TupleDataCollection
+-	idx_t payload_bytes_per_row = 0;
++	D_ASSERT(Count() > 0);
++	const auto limit = DictionaryEmissionActivation::MAX_BUILD_PAYLOAD_BYTES;
++	idx_t payload_bytes = 0;
++	bool has_nested = false;
+ 	for (const auto &type : rhs_output_types) {
+-		payload_bytes_per_row += GetTypeIdSize(type.InternalType());
++		const auto row_size = GetTypeIdSize(type.InternalType());
++		if (row_size > (limit - payload_bytes) / Count()) {
++			return limit + 1;
++		}
++		payload_bytes += row_size * Count();
++		has_nested |= type.IsNested();
++	}
++	// Nested gathers copy children; scalar strings continue to reference the pinned build heap.
++	if (has_nested) {
++		const auto collection_bytes = data_collection->SizeInBytes();
++		if (collection_bytes > limit - payload_bytes) {
++			return limit + 1;
++		}
++		payload_bytes += collection_bytes;
+ 	}
+-	return Count() * payload_bytes_per_row;
++	return payload_bytes;
+ }
+ 
+ bool JoinHashTable::CanUsePerfectDictionaryLookup() const {
+@@ -2950,31 +2992,33 @@ bool JoinHashTable::CanUseDictionaryEmission(const PhysicalHashJoin &op, bool ex
+ 	if (join_type == JoinType::SINGLE) {
+ 		return false;
+ 	}
+-	if (op.rhs_output_columns.col_types.empty()) {
++	// Unique LEFT joins gather directly and never emit dictionaries.
++	if (join_type == JoinType::LEFT && !chains_longer_than_one.load(std::memory_order_relaxed)) {
+ 		return false;
+ 	}
+-	if (Count() == 0) {
+-		return false;
+-	}
+-	if (probe_cardinality < Count()) {
++	if (op.rhs_output_columns.col_types.empty()) {
+ 		return false;
+ 	}
+-	const auto perfect_dictionary_lookup = CanUsePerfectDictionaryLookup();
+-	if (!perfect_dictionary_lookup && probe_cardinality < DictionaryEmissionActivation::MIN_PROBE_ROWS) {
++	if (Count() == 0 || Count() > NumericLimits<uint32_t>::Maximum()) {
+ 		return false;
+ 	}
+-	if (!perfect_dictionary_lookup && probe_cardinality < DictionaryEmissionActivation::PROBE_BUILD_RATIO * Count()) {
++	if (probe_cardinality < Count() ||
++	    (!CanUsePerfectDictionaryLookup() &&
++	     probe_cardinality / DictionaryEmissionActivation::PROBE_BUILD_RATIO < Count())) {
+ 		return false;
+ 	}
+-	// Vector::Dictionary does not support nested types
+ 	for (const auto &type : op.rhs_output_columns.col_types) {
+-		switch (type.InternalType()) {
+-		case PhysicalType::STRUCT:
+-		case PhysicalType::LIST:
+-		case PhysicalType::ARRAY:
++		if (type.InternalType() == PhysicalType::STRUCT) {
++			// STRUCT vectors apply selections to their children instead of wrapping a dictionary.
++			return false;
++		}
++		if (type.InternalType() == PhysicalType::ARRAY) {
++			// ARRAY dictionary hashing processes individual arrays instead of batching their children.
++			return false;
++		}
++		if (type.IsNested() && Count() > STANDARD_VECTOR_SIZE) {
++			// A chunk must be able to reference every nested dictionary entry.
+ 			return false;
+-		default:
+-			break;
+ 		}
+ 	}
+ 	if (ComputeBuildPayloadBytes(op.rhs_output_columns.col_types) >
+@@ -3012,6 +3056,7 @@ void JoinHashTable::BuildDictionaryArrays(const PhysicalHashJoin &op) {
+ 	const auto build_count = collection.Count();
+ 	// preconditions enforced by CanUseDictionaryEmission
+ 	D_ASSERT(build_count > 0);
++	D_ASSERT(dict_arrays.empty());
+ 	// dict index is a uint32_t; assert defensively if MAX_BUILD_PAYLOAD_BYTES is ever relaxed
+ 	D_ASSERT(build_count <= NumericLimits<uint32_t>::Maximum());
+ 
+@@ -3022,23 +3067,46 @@ void JoinHashTable::BuildDictionaryArrays(const PhysicalHashJoin &op) {
+ 	                           TupleDataPinProperties::KEEP_EVERYTHING_PINNED);
+ 	const auto collected = FillWithHTOffsets(scan_state, row_pointer_vector);
+ 	D_ASSERT(collected == build_count);
+-	(void)collected;
++	FlatVector::SetSize(row_pointer_vector, collected);
+ 	const auto row_ptrs = FlatVector::GetData<data_ptr_t>(row_pointer_vector);
+ 
+-	// LEFT / OUTER joins fill unmatched probe rows with a constant-NULL vector (NextLeftJoin), so they do not
+-	// wrap this entry on every chunk; it is only a global dictionary when every chunk goes through EmitDictVectors.
+-	const bool dict_on_every_chunk = join_type != JoinType::LEFT && join_type != JoinType::OUTER;
++	// Outer joins and partial nested selections can produce chunks without these dictionaries.
++	bool dict_on_every_chunk = join_type != JoinType::LEFT && join_type != JoinType::OUTER;
++	for (const auto &type : op.rhs_output_columns.col_types) {
++		dict_on_every_chunk &= !type.IsNested();
++	}
+ 
+ 	// gather RHS output columns into columnar dictionary arrays
+ 	const auto &sel = *FlatVector::IncrementalSelectionVector();
++	idx_t dictionary_bytes = 0;
++	vector<buffer_ptr<DictionaryEntry>> dictionaries;
+ 	for (idx_t col_idx = 0; col_idx < op.rhs_output_columns.col_types.size(); col_idx++) {
+ 		const auto &type = op.rhs_output_columns.col_types[col_idx];
+ 		auto dict_entry = dict_on_every_chunk ? DictionaryVector::CreateReusableGlobalDictionary(type, build_count)
+ 		                                      : DictionaryVector::CreateReusableDictionary(type, build_count);
++		if (dict_entry->data.GetAllocationSize() >
++		    DictionaryEmissionActivation::MAX_BUILD_PAYLOAD_BYTES - dictionary_bytes) {
++			return;
++		}
+ 		const auto output_col_idx = output_columns[col_idx];
+-		collection.Gather(row_pointer_vector, sel, build_count, output_col_idx, dict_entry->data, sel, nullptr);
+-		dict_arrays.emplace_back(std::move(dict_entry));
++		if (type.IsNested()) {
++			D_ASSERT(build_count <= STANDARD_VECTOR_SIZE);
++			Vector gathered(type, build_count);
++			FlatVector::SetSize(gathered, build_count);
++			collection.Gather(row_pointer_vector, sel, build_count, output_col_idx, gathered, sel, nullptr);
++			// Own nested string heaps independently of the scratch vector.
++			VectorOperations::Copy(gathered, dict_entry->data, build_count, 0, 0);
++		} else {
++			collection.Gather(row_pointer_vector, sel, build_count, output_col_idx, dict_entry->data, sel, nullptr);
++		}
++		const auto allocation_size = dict_entry->data.GetAllocationSize();
++		if (allocation_size > DictionaryEmissionActivation::MAX_BUILD_PAYLOAD_BYTES - dictionary_bytes) {
++			return;
++		}
++		dictionary_bytes += allocation_size;
++		dictionaries.emplace_back(std::move(dict_entry));
+ 	}
++	dict_arrays = std::move(dictionaries);
+ 
+ 	// save chain pointers before overwriting NEXT_PTR; GetNextPointer reads them back.
+ 	// One extra slot is reserved at the end and left null so that `dead_end` has an index
+@@ -3062,7 +3130,8 @@ void JoinHashTable::BuildDictionaryArrays(const PhysicalHashJoin &op) {
+ 	}
+ 
+ 	use_dict_emission = true;
+-	if (CanUsePerfectDictionaryLookup()) {
++	// Nested output can fall back to native gathering, which needs the original row pointers.
++	if (CanUsePerfectDictionaryLookup() && !HasNestedDictionary(dict_arrays)) {
+ 		perfect_hash_table->ConvertToDictionary(pointer_offset);
+ 		DUCKDB_LOG(context, PhysicalOperatorLogType, op, "PhysicalHashJoin", "DictionaryLookup", {});
+ 	}
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit b468c567f that use the changed code.
+// Names searched (test lines using each): BuildDictionaryArrays (0), CanUseDictionaryEmission (0), ComputeBuildPayloadBytes (0), GatherRHS (0), GetDictSurvivingIndexWidth (0), MAX_BUILD_PAYLOAD_BYTES (0), DictionaryEmissionActivation (0), MIN_PROBE_ROWS (0), SelectionCoversDictionary (0), HasNestedDictionary (0); no SQL name matched, so SQL tests were picked by the changed files' paths
+
+// ---- test/fuzzer/afl/random_join.test:8-10  (uses: path:join)
+statement ok
+CREATE TABLE t1(c1 INT);
+
+query II
+SELECT * FROM (SELECT 1) JOIN t1 ON random();
+----
+
+// ---- test/fuzzer/duckfuzz/complex_join_cardinality_assert.test:8-10  (uses: path:join)
+statement ok
+create table integers(i int);
+
+query I
+SELECT NULL FROM integers AS t1 RIGHT JOIN integers AS t2 ON (NULL) WHERE EXISTS(SELECT NULL FROM integers AS t3 INNER JOIN integers ON ((t3.i + t1.i)) , (SELECT t2.i AS c0))
+----
+
+# Task
+Write 20 test programs for this pull request. Return JSON with a "tests" array; each item has "name" (short snake_case), "intent" (one sentence: what behavior it probes) and "code" (the complete C++ program).

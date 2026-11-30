@@ -1,0 +1,824 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28810: Let compressed materialization use registered casts
+
+## Description
+Compressed materialization now resolves its casts through the database's `CastFunctionSet`, like every other cast. User-registered casts apply here too.
+
+- `CreateStatsAwareCast` uses `AddCastToType`. `PropagateCastStatistics` and `ValuePreservingCastFits` use the registered cast set. If a registered cast cannot propagate statistics, the integral compression falls back to the dedicated compress functions.
+- `CMUtils::MarkCast` no longer asserts a default cast.
+- SQL export drops the compressed materialization cast and exports its child, so it no longer rejects a non-default one.
+- Compression assumes casts are correct for in-range values. An incorrect registered cast can produce wrong results here, as it can anywhere else.
+
+This replaces the built-in-only casts that duckdb/duckdb#28757 kept for compressed materialization (`CreateDefaultStatsAwareCast`).
+
+## Commit message
+Compressed materialization now resolves its casts through the database's
+`CastFunctionSet`, like every other cast. User-registered casts apply
+here too.
+
+- `CreateStatsAwareCast` uses `AddCastToType`. `PropagateCastStatistics`
+and `ValuePreservingCastFits` use the registered cast set. If a
+registered cast cannot propagate statistics, the integral compression
+falls back to the dedicated compress functions.
+- `CMUtils::MarkCast` no longer asserts a default cast.
+- SQL export drops the compressed materialization cast and exports its
+child, so it no longer rejects a non-default one.
+- Compression assumes casts are correct for in-range values. An
+incorrect registered cast can produce wrong results here, as it can
+anywhere else.
+
+This replaces the built-in-only casts that duckdb/duckdb#28757 kept for
+compressed materialization (`CreateDefaultStatsAwareCast`).
+
+## Discussion before merge
+- Mytherin: CC @kryonix
+- Robinho-MR: Thanks. Both points come from the same underlying issue. Compressed materialization adds casts the query never asked for. Using registered casts there exposes cast-free queries to whatever a user-registered cast does, so this is not "as anywhere else", as the description claims. The endpoint round trip and the statistics callback do not show that a cast preserves values or order, as your 0..100 example shows.
+
+I see three options:
+
+1. Keep CM on built-in casts only, i.e. the base's fresh built-in `CastFunctionSet` from #28757, and close this PR. CM is an internal rewrite, so the user's casts arguably should not apply to it.
+2. Use a registered cast only if it declares itself value- and order-preserving (an explicit flag on the cast function) and has a statistics callback. Otherwise use the built-in cast. The probe would also have to run only after these eligibility checks and treat any exception as "not usable", not only `ConversionException`. That is your second point.
+3. Keep the current behaviour and document the risk. I don't recommend this.
+
+I would go with 1, or 2 if registered casts in CM are actually needed. @Mytherin @kryonix, which do you prefer? I'll update the PR or clo
+[... truncated, 18 more characters]
+- duckdb-bot: CM changes cast-free results. Endpoints 0 and 100 round-trip, but compression changes 50; built-in restoration cannot recover it.
+
+```cpp
+struct InteriorOp {
+	template <class SRC, class DST>
+	static DST Operation(SRC input) {
+		return static_cast<DST>(input == 50 ? 51 : input);
+	}
+};
+// registered for BIGINT -> TINYINT and BIGINT -> UTINYINT with a statistics callback keeping [min, max + 1]
+```
+
+```sql
+CREATE TABLE t AS SELECT i::BIGINT AS i FROM range(101) r(i);
+SELECT list(i)[49:53] FROM (SELECT i FROM t ORDER BY i);
+```
+
+CM on: [48,49,51,51,52]; disabled: [48,49,50,51,52]. This explicit cast returns 51 as requested:
+
+```sql
+SELECT 50::BIGINT::TINYINT;
+```
+
+Inverse casts swapping 50/51 round-trip every value but return [48,49,51,50,52], because CM sorts compressed keys. Keep built-in compression/restoration or check an explicit value/order-preserving contract.
+- duckdb-bot: This endpoint check can fail a cast-free query even when CM would reject the cast. It executes registered casts during planning, before checking eligibility or requiring a statistics callback; the guard catches only `ConversionException`.
+
+With registered BIGINT-to-TINYINT/UTINYINT casts that have no statistics callback and throw `InvalidInputException`, the same BIGINT 0..100 table gives:
+
+```sql
+SELECT list(i)[49:53] FROM (SELECT i FROM t ORDER BY i);
+```
+
+CM on fails with “Invalid Input Error: registered cast called”; disabled returns [48, 49, 50, 51, 52]. Decide eligibility before executing registered casts. Keeping the built-in casts would also avoid this failure.
+
+## Changed functions (from changes.py)
+- duckdb::BoundExpressionSQLExportState::ExportCast(const BoundFunctionExpression &, const LogicalPlanVerificationPath &) (private); reached from the public API through: duckdb::BoundExpressionSQLExportState::Export(const Expression &, const LogicalPlanVerificationPath &)
+- duckdb::CompressedMaterialization::CreateRestoreExpression(unique_ptr<Expression>, const CMBindingInfo &, const BaseStatistics &) (private); reached from the public API through: duckdb::CompressedMaterialization::Compress(unique_ptr<LogicalOperator> &), duckdb::CompressedMaterialization::CompressedMaterialization(Optimizer &, LogicalOperator &, const vector<reference<unique_ptr<LogicalOperator>>> &, statistics_map_t &)
+- duckdb::CompressedMaterialization::GetIntegralCompress(unique_ptr<Expression>, const BaseStatistics &) (private); reached from the public API through: duckdb::CompressedMaterialization::Compress(unique_ptr<LogicalOperator> &), duckdb::CompressedMaterialization::CompressedMaterialization(Optimizer &, LogicalOperator &, const vector<reference<unique_ptr<LogicalOperator>>> &, statistics_map_t &)
+- duckdb::CMHelper::CreateIntegralCastCompress(ClientContext &, unique_ptr<Expression> &, const LogicalType &, const BaseStatistics &) (public)
+- duckdb::CMUtils::MarkCast(BoundFunctionExpression &) (public)
+- duckdb::CMHelper::CreateStatsAwareCast(ClientContext &, unique_ptr<Expression>, const LogicalType &, const BaseStatistics &, unique_ptr<BaseStatistics> &) (public)
+- duckdb::CMHelper::GetIntegralCastType(ClientContext &, const LogicalType &, const LogicalType &, const BaseStatistics &) (public)
+- duckdb::CMHelper::PropagateCastStatistics(ClientContext &, const LogicalType &, const LogicalType &, const BaseStatistics &) (public)
+- duckdb::CMHelper::ValuePreservingCastFits(ClientContext &, const Value &, const LogicalType &, const LogicalType &) (public)
+- duckdb::CMHelper::CreateDefaultStatsAwareCast(ClientContext &, unique_ptr<Expression>, const LogicalType &, const BaseStatistics &, unique_ptr<BaseStatistics> &) (public)
+- duckdb::CMHelper::PropagateDefaultCastStatistics(ClientContext &, const LogicalType &, const LogicalType &, const BaseStatistics &) (public)
+- duckdb::CMHelper::GetIntegralCastType(const LogicalType &, const LogicalType &, const BaseStatistics &) (public)
+- duckdb::CMHelper::ValuePreservingCastFits(const Value &, const LogicalType &, const LogicalType &) (public)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/function/scalar/compressed_materialization_utils.cpp b/src/function/scalar/compressed_materialization_utils.cpp
+index 8a65bdb14e6..fed2a951a4b 100644
+--- a/src/function/scalar/compressed_materialization_utils.cpp
++++ b/src/function/scalar/compressed_materialization_utils.cpp
+@@ -15,7 +15,6 @@ ScalarFunction InternalCompressedMaterializationCastFun::GetFunction() {
+ 
+ void CMUtils::MarkCast(BoundFunctionExpression &expression) {
+ 	D_ASSERT(BoundCastExpression::IsCast(expression));
+-	D_ASSERT(BoundCastExpression::IsDefaultCast(expression));
+ 	auto definition = make_shared_ptr<ScalarFunction>(InternalCompressedMaterializationCastFun::GetFunction());
+ 	auto &function = expression.FunctionMutable();
+ 	function.SetName(definition->GetName());
+diff --git a/src/optimizer/compressed_materialization.cpp b/src/optimizer/compressed_materialization.cpp
+index 0f4bcb8ab62..bc96ae920af 100644
+--- a/src/optimizer/compressed_materialization.cpp
++++ b/src/optimizer/compressed_materialization.cpp
+@@ -63,14 +63,13 @@ struct CMHelper {
+ 
+ 	static unique_ptr<LogicalProjection> CreateProjection(const Optimizer &optimizer, const LogicalOperator &source,
+ 	                                                      vector<unique_ptr<Expression>> projections);
+-	static unique_ptr<Expression> CreateDefaultStatsAwareCast(ClientContext &context, unique_ptr<Expression> input,
++	static unique_ptr<Expression> CreateStatsAwareCast(ClientContext &context, unique_ptr<Expression> input,
++	                                                   const LogicalType &target_type,
++	                                                   const BaseStatistics &input_stats,
++	                                                   unique_ptr<BaseStatistics> &result_stats);
++	static unique_ptr<BaseStatistics> PropagateCastStatistics(ClientContext &context, const LogicalType &source_type,
+ 	                                                          const LogicalType &target_type,
+-	                                                          const BaseStatistics &input_stats,
+-	                                                          unique_ptr<BaseStatistics> &result_stats);
+-	static unique_ptr<BaseStatistics> PropagateDefaultCastStatistics(ClientContext &context,
+-	                                                                 const LogicalType &source_type,
+-	                                                                 const LogicalType &target_type,
+-	                                                                 const BaseStatistics &input_stats);
++	                                                          const BaseStatistics &input_stats);
+ 
+ 	static void RemapBindingMap(CompressedMaterializationInfo &info,
+ 	                            const vector<ReplacementBinding> &replacement_bindings);
+@@ -84,10 +83,10 @@ struct CMHelper {
+ 	                                          const BaseStatistics &stats, LogicalType &offset_type, Value &min,
+ 	                                          Value &range_value);
+ 	static LogicalType GetSameWidthIntegralType(const LogicalType &type, bool use_signed);
+-	static bool ValuePreservingCastFits(const Value &value, const LogicalType &source_type,
++	static bool ValuePreservingCastFits(ClientContext &context, const Value &value, const LogicalType &source_type,
+ 	                                    const LogicalType &target_type);
+-	static LogicalType GetIntegralCastType(const LogicalType &source_type, const LogicalType &offset_type,
+-	                                       const BaseStatistics &stats);
++	static LogicalType GetIntegralCastType(ClientContext &context, const LogicalType &source_type,
++	                                       const LogicalType &offset_type, const BaseStatistics &stats);
+ 	static unique_ptr<CompressExpression> CreateIntegralCastCompress(ClientContext &context,
+ 	                                                                 unique_ptr<Expression> &input,
+ 	                                                                 const LogicalType &target_type,
+@@ -129,16 +128,13 @@ unique_ptr<LogicalProjection> CMHelper::CreateProjection(const Optimizer &optimi
+ 	return projection;
+ }
+ 
+-unique_ptr<Expression> CMHelper::CreateDefaultStatsAwareCast(ClientContext &context, unique_ptr<Expression> input,
+-                                                             const LogicalType &target_type,
+-                                                             const BaseStatistics &input_stats,
+-                                                             unique_ptr<BaseStatistics> &result_stats) {
+-	// compression and restoration must use the built-in casts, regardless of the registered casts
+-	CastFunctionSet default_casts;
+-	GetCastFunctionInput get_input(context);
+-	get_input.query_location = input->GetQueryLocation();
+-	auto bound_cast = default_casts.GetCastFunction(input->GetReturnType(), target_type, get_input);
+-	auto result = BoundCastExpression::CreateDefault(std::move(input), target_type, std::move(bound_cast), false);
++unique_ptr<Expression> CMHelper::CreateStatsAwareCast(ClientContext &context, unique_ptr<Expression> input,
++                                                      const LogicalType &target_type, const BaseStatistics &input_stats,
++                                                      unique_ptr<BaseStatistics> &result_stats) {
++	auto result = BoundCastExpression::AddCastToType(context, std::move(input), target_type);
++	if (!BoundCastExpression::IsCast(*result)) { // LCOV_EXCL_START
++		throw InternalException("Expected a cast in CMHelper::CreateStatsAwareCast");
++	} // LCOV_EXCL_STOP
+ 	auto &cast = result->Cast<BoundFunctionExpression>();
+ 	CMUtils::MarkCast(cast);
+ 	result_stats = BoundCastExpression::PropagateStatistics(cast, input_stats, context);
+@@ -149,13 +145,12 @@ unique_ptr<Expression> CMHelper::CreateDefaultStatsAwareCast(ClientContext &cont
+ 	return result;
+ }
+ 
+-unique_ptr<BaseStatistics> CMHelper::PropagateDefaultCastStatistics(ClientContext &context,
+-                                                                    const LogicalType &source_type,
+-                                                                    const LogicalType &target_type,
+-                                                                    const BaseStatistics &input_stats) {
+-	CastFunctionSet default_casts;
++unique_ptr<BaseStatistics> CMHelper::PropagateCastStatistics(ClientContext &context, const LogicalType &source_type,
++                                                             const LogicalType &target_type,
++                                                             const BaseStatistics &input_stats) {
++	auto &cast_functions = CastFunctionSet::Get(context);
+ 	GetCastFunctionInput get_input(context);
+-	auto bound_cast = default_casts.GetCastFunction(source_type, target_type, get_input);
++	auto bound_cast = cast_functions.GetCastFunction(source_type, target_type, get_input);
+ 	return bound_cast.PropagateStatistics(source_type, target_type, input_stats, context);
+ }
+ 
+@@ -265,15 +260,15 @@ LogicalType CMHelper::GetSameWidthIntegralType(const LogicalType &type, const bo
+ 	}
+ }
+ 
+-bool CMHelper::ValuePreservingCastFits(const Value &value, const LogicalType &source_type,
++bool CMHelper::ValuePreservingCastFits(ClientContext &context, const Value &value, const LogicalType &source_type,
+                                        const LogicalType &target_type) {
+ 	optional<Value> roundtrip_value;
+ 	try {
+-		auto cast_value = value.DefaultTryCastAs(target_type, nullptr, true);
++		auto cast_value = value.TryCastAs(context, target_type, nullptr, true);
+ 		if (!cast_value) {
+ 			return false;
+ 		}
+-		roundtrip_value = cast_value->DefaultTryCastAs(source_type, nullptr, true);
++		roundtrip_value = cast_value->TryCastAs(context, source_type, nullptr, true);
+ 		if (!roundtrip_value) {
+ 			return false;
+ 		}
+@@ -283,8 +278,8 @@ bool CMHelper::ValuePreservingCastFits(const Value &value, const LogicalType &so
+ 	return value == *roundtrip_value;
+ }
+ 
+-LogicalType CMHelper::GetIntegralCastType(const LogicalType &source_type, const LogicalType &offset_type,
+-                                          const BaseStatistics &stats) {
++LogicalType CMHelper::GetIntegralCastType(ClientContext &context, const LogicalType &source_type,
++                                          const LogicalType &offset_type, const BaseStatistics &stats) {
+ 	if (GetTypeIdSize(source_type.InternalType()) <= GetTypeIdSize(offset_type.InternalType())) {
+ 		return LogicalType::INVALID;
+ 	}
+@@ -301,12 +296,12 @@ LogicalType CMHelper::GetIntegralCastType(const LogicalType &source_type, const
+ 	auto alternate_type = GetSameWidthIntegralType(offset_type, !preferred_signed);
+ 	const auto min = NumericStats::Min(stats);
+ 	co
+[... truncated, 3684 more characters]
+diff --git a/src/planner/sql_export/bound_expression_sql_exporter.cpp b/src/planner/sql_export/bound_expression_sql_exporter.cpp
+index 1004ba711fe..0b2e7616b71 100644
+--- a/src/planner/sql_export/bound_expression_sql_exporter.cpp
++++ b/src/planner/sql_export/bound_expression_sql_exporter.cpp
+@@ -370,11 +370,6 @@ BoundExpressionSQLExportResult BoundExpressionSQLExportState::ExportCast(const B
+ 		    path, "cast_type", "The cast type has no SQL type representation")});
+ 	}
+ 	if (context.discard_optimizer_metadata && CMUtils::GetExpressionType(expression) == CMExpressionType::CAST) {
+-		if (!BoundCastExpression::IsDefaultCast(expression)) {
+-			return BoundExpressionSQLExportResult::Failure({BoundExpressionSQLExportState::UnsupportedFeature(
+-			    path, "compressed_materialization_cast",
+-			    "The compressed materialization projection contains a non-default cast")});
+-		}
+ 		return ExportChild(*expression.GetChildren()[0], path, 0);
+ 	}
+ 	if (BoundCastExpression::IsDefaultCast(expression)) {
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit 8f86e172a that use the changed code.
+// Names searched (test lines using each): CreateIntegralCastCompress (0), MarkCast (0), CreateStatsAwareCast (0), GetIntegralCastType (0), PropagateCastStatistics (0), ValuePreservingCastFits (0), CreateDefaultStatsAwareCast (0), PropagateDefaultCastStatistics (0), Export (0), Compress (0), CompressedMaterialization (0), ExportCast (0), CreateRestoreExpression (0), GetIntegralCompress (0); no SQL name matched, so SQL tests were picked by the changed files' paths
+
+// ---- test/optimizer/compressed_materialization_geometry.test:57-60  (uses: path:compressed, path:materialization, path:optimizer)
+query II
+EXPLAIN (FORMAT yaml) SELECT g FROM pts ORDER BY payload
+----
+logical_opt	<REGEX>:.*__internal_decompress_geometry_point.*
+
+// ---- test/optimizer/compressed_materialization_geometry.test:68-71  (uses: path:compressed, path:materialization, path:optimizer)
+query II
+EXPLAIN (FORMAT yaml) SELECT g FROM xyz ORDER BY payload
+----
+logical_opt	<!REGEX>:.*__internal_compress_geometry_point.*
+
+// ---- test/optimizer/compressed_materialization_grouping_sets.test:14-22  (uses: path:compressed, path:materialization, path:optimizer)
+statement ok
+create table grouping_set_cm(a integer not null, b varchar not null, v integer)
+
+statement ok
+insert into grouping_set_cm values (1, 'aa', 10), (1, 'bb', 20), (2, 'aa', 30)
+
+query ITI
+select a, b, sum(v)::bigint as s from grouping_set_cm group by rollup(a, b) order by a nulls first, b nulls first, s
+----
+NULL	NULL	60
+1	NULL	30
+1	aa	10
+1	bb	20
+2	NULL	30
+2	aa	30
+
+// ---- test/optimizer/compressed_materialization_grouping_sets.test:24-27  (uses: path:compressed, path:materialization, path:optimizer)
+statement ok
+create table grouping_set_cm(a integer not null, b varchar not null, v integer)
+
+statement ok
+insert into grouping_set_cm values (1, 'aa', 10), (1, 'bb', 20), (2, 'aa', 30)
+
+query I
+select count(*) from (select a, b, sum(v)::bigint as s from grouping_set_cm group by rollup(a, b)) x where a is null
+----
+1
+
+// ---- test/optimizer/compressed_materialization_join_nulls.test:14-17  (uses: path:compressed, path:materialization, path:optimizer)
+statement ok
+CREATE TABLE no_nulls AS SELECT * FROM (VALUES (4), (5), (6)) t(i);
+
+statement ok
+CREATE TABLE with_nulls AS SELECT * FROM (VALUES (4), (5), (NULL)) t(i);
+
+query II
+EXPLAIN SELECT i IS NULL FROM (SELECT * FROM no_nulls ANTI JOIN with_nulls ON no_nulls.i IS NOT DISTINCT FROM with_nulls.i) t(i);
+----
+logical_opt	<!REGEX>:.*IS NULL.*
+
+// ---- test/optimizer/compressed_materialization_join_nulls.test:19-22  (uses: path:compressed, path:materialization, path:optimizer)
+statement ok
+CREATE TABLE no_nulls AS SELECT * FROM (VALUES (4), (5), (6)) t(i);
+
+statement ok
+CREATE TABLE with_nulls AS SELECT * FROM (VALUES (4), (5), (NULL)) t(i);
+
+query II
+SELECT i, i IS NULL FROM (SELECT * FROM no_nulls ANTI JOIN with_nulls ON no_nulls.i IS NOT DISTINCT FROM with_nulls.i) t(i);
+----
+6	false
+
+# Programs to repair
+
+## gen_16.cpp (compile)
+Intent: Probes compressed materialization in combination with window ordering and partitioning.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_16.cpp:11:30: error: ‘cout’ is not a member of ‘std’
+11 |                         std::cout << r->GetError() << "n";
+gen_16.cpp:14:38: error: ‘cout’ is not a member of ‘std’
+gen_16.cpp:14:49: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_16.cpp:16:30: error: ‘cout’ is not a member of ‘std’
+gen_16.cpp:19:22: error: ‘cout’ is not a member of ‘std’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t AS SELECT i::BIGINT AS i FROM range(10) r(i);");
+		auto r = con.Query("SELECT row_number() OVER (ORDER BY i) FROM (SELECT i FROM t ORDER BY i) LIMIT 3;");
+		if (r->HasError()) {
+			std::cout << r->GetError() << "\n";
+		} else {
+			for (duckdb::idx_t i = 0; i < 3; ++i) {
+				std::cout << r->GetValue(0, i).ToString() << " ";
+			}
+			std::cout << "\n";
+		}
+	} catch(const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_17.cpp (compile)
+Intent: Probes compressed materialization queries involving LIMIT and OFFSET clauses.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_17.cpp:11:30: error: ‘cout’ is not a member of ‘std’
+11 |                         std::cout << r->GetError() << "n";
+gen_17.cpp:14:38: error: ‘cout’ is not a member of ‘std’
+gen_17.cpp:14:49: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_17.cpp:16:30: error: ‘cout’ is not a member of ‘std’
+gen_17.cpp:19:22: error: ‘cout’ is not a member of ‘std’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t AS SELECT i::BIGINT AS i FROM range(50) r(i);");
+		auto r = con.Query("SELECT i FROM (SELECT i FROM t ORDER BY i) LIMIT 5 OFFSET 5;");
+		if (r->HasError()) {
+			std::cout << r->GetError() << "\n";
+		} else {
+			for (duckdb::idx_t i = 0; i < 5; ++i) {
+				std::cout << r->GetValue(0, i).ToString() << " ";
+			}
+			std::cout << "\n";
+		}
+	} catch(const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_18.cpp (compile)
+Intent: Probes compressed materialization working across UNION ALL branch operators.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_18.cpp:12:30: error: ‘cout’ is not a member of ‘std’
+12 |                         std::cout << r->GetError() << "n";
+gen_18.cpp:14:30: error: ‘cout’ is not a member of ‘std’
+gen_18.cpp:14:41: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_18.cpp:17:22: error: ‘cout’ is not a member of ‘std’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t1 AS SELECT i::BIGINT AS i FROM range(5) r(i);");
+		con.Query("CREATE TABLE t2 AS SELECT (i + 10)::BIGINT AS i FROM range(5) r(i);");
+		auto r = con.Query("SELECT sum(i) FROM (SELECT i FROM t1 ORDER BY i UNION ALL SELECT i FROM t2 ORDER BY i);");
+		if (r->HasError()) {
+			std::cout << r->GetError() << "\n";
+		} else {
+			std::cout << r->GetValue(0, 0).ToString() << "\n";
+		}
+	} catch(const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_19.cpp (compile)
+Intent: Probes compressed materialization combined with DISTINCT modifier and ordering.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_19.cpp:11:30: error: ‘cout’ is not a member of ‘std’
+11 |                         std::cout << r->GetError() << "n";
+gen_19.cpp:14:38: error: ‘cout’ is not a member of ‘std’
+gen_19.cpp:14:49: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_19.cpp:16:30: error: ‘cout’ is not a member of ‘std’
+gen_19.cpp:19:22: error: ‘cout’ is not a member of ‘std’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t AS SELECT (i % 3)::BIGINT AS i FROM range(30) r(i);");
+		auto r = con.Query("SELECT DISTINCT i FROM (SELECT i FROM t ORDER BY i) ORDER BY i;");
+		if (r->HasError()) {
+			std::cout << r->GetError() << "\n";
+		} else {
+			for (duckdb::idx_t i = 0; i < 3; ++i) {
+				std::cout << r->GetValue(0, i).ToString() << " ";
+			}
+			std::cout << "\n";
+		}
+	} catch(const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_20.cpp (compile)
+Intent: Probes compressed materialization performance and correctness on a larger numerical dataset.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_20.cpp:11:30: error: ‘cout’ is not a member of ‘std’
+11 |                         std::cout << r->GetError() << "n";
+gen_20.cpp:13:30: error: ‘cout’ is not a member of ‘std’
+gen_20.cpp:13:41: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_20.cpp:16:22: error: ‘cout’ is not a member of ‘std’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE large_t AS SELECT i::BIGINT AS i FROM range(10000) r(i);");
+		auto r = con.Query("SELECT count(*) FROM (SELECT i FROM large_t ORDER BY i) WHERE i % 1000 = 0;");
+		if (r->HasError()) {
+			std::cout << r->GetError() << "\n";
+		} else {
+			std::cout << r->GetValue(0, 0).ToString() << "\n";
+		}
+	} catch(const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_21.cpp (compile)
+Intent: Probes basic compressed materialization of integral columns with ordering.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_21.cpp:15:42: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include <iostream>
+#include "duckdb.hpp"
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto r1 = con.Query("CREATE TABLE t AS SELECT i::BIGINT AS i FROM range(100) r(i);");
+		if (r1->HasError()) std::cout << r1->GetError() << "\n";
+		auto r2 = con.Query("SELECT list(i)[48:52] FROM (SELECT i FROM t ORDER BY i);");
+		if (r2->HasError()) {
+			std::cout << r2->GetError() << "\n";
+		} else {
+			std::cout << r2->GetValue(0, 0).ToString() << "\n";
+		}
+	} catch(const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_22.cpp (compile)
+Intent: Probes SQL export path behavior when discarding optimizer metadata on compressed materialization casts.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_22.cpp:14:41: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include <iostream>
+#include "duckdb.hpp"
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t AS SELECT i::BIGINT AS i FROM range(10) r(i);");
+		auto r = con.Query("EXPLAIN SELECT i FROM t ORDER BY i;");
+		if (r->HasError()) {
+			std::cout << r->GetError() << "\n";
+		} else {
+			std::cout << r->GetValue(1, 0).ToString() << "\n";
+		}
+	} catch(const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_23.cpp (compile)
+Intent: Probes statistics-aware cast creation during compressed materialization optimization.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_23.cpp:14:41: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include <iostream>
+#include "duckdb.hpp"
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE items AS SELECT range AS id, range::VARCHAR AS name FROM range(5000);");
+		auto r = con.Query("SELECT sum(id) FROM items;");
+		if (r->HasError()) {
+			std::cout << r->GetError() << "\n";
+		} else {
+			std::cout << r->GetValue(0, 0).ToString() << "\n";
+		}
+	} catch(const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_24.cpp (compile)
+Intent: Probes value preserving cast checks with various integer range bounds.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_24.cpp:14:41: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_24.cpp:14:80: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include <iostream>
+#include "duckdb.hpp"
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE range_t AS SELECT i::HUGEINT AS i FROM range(10) r(i);");
+		auto r = con.Query("SELECT min(i), max(i) FROM range_t;");
+		if (r->HasError()) {
+			std::cout << r->GetError() << "\n";
+		} else {
+			std::cout << r->GetValue(0, 0).ToString() << "," << r->GetValue(1, 0).ToString() << "\n";
+		}
+	} catch(const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_25.cpp (compile)
+Intent: Probes integral cast type determination logic under extreme offset ranges.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_25.cpp:15:49: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include <iostream>
+#include "duckdb.hpp"
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE large_offset AS SELECT (i + 1000000000)::BIGINT AS i FROM range(50) r(i);");
+		auto r = con.Query("SELECT i FROM large_offset ORDER BY i LIMIT 3;");
+		if (r->HasError()) {
+			std::cout << r->GetError() << "\n";
+		} else {
+			for (duckdb::idx_t i = 0; i < 3; ++i) {
+				std::cout << r->GetValue(0, (int)i).ToString() << " ";
+			}
+			std::cout << "\n";
+		}
+	} catch(const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_26.cpp (compile)
+Intent: Probes marking casts as internal compressed materialization casts.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_26.cpp:14:41: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include <iostream>
+#include "duckdb.hpp"
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t AS SELECT (i * 2)::BIGINT AS i FROM range(20) r(i);");
+		auto r = con.Query("SELECT sum(i) FROM (SELECT i FROM t ORDER BY i);");
+		if (r->HasError()) {
+			std::cout << r->GetError() << "\n";
+		} else {
+			std::cout << r->GetValue(0, 0).ToString() << "\n";
+		}
+	} catch(const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_27.cpp (compile)
+Intent: Probes propagation of statistics through various cast definitions.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_27.cpp:14:41: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include <iostream>
+#include "duckdb.hpp"
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t AS SELECT i::INTEGER AS i FROM range(10) r(i);");
+		auto r = con.Query("SELECT i::SMALLINT FROM t ORDER BY i;");
+		if (r->HasError()) {
+			std::cout << r->GetError() << "\n";
+		} else {
+			std::cout << r->GetValue(0, 0).ToString() << "\n";
+		}
+	} catch(const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_28.cpp (compile)
+Intent: Probes fallback to dedicated compress functions when statistics propagation fails.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_28.cpp:14:41: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include <iostream>
+#include "duckdb.hpp"
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t AS SELECT CAST(i AS HUGEINT) AS i FROM range(100) r(i);");
+		auto r = con.Query("SELECT count(*) FROM (SELECT i FROM t ORDER BY i) WHERE i < 10;");
+		if (r->HasError()) {
+			std::cout << r->GetError() << "\n";
+		} else {
+			std::cout << r->GetValue(0, 0).ToString() << "\n";
+		}
+	} catch(const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_29.cpp (compile)
+Intent: Probes compressed materialization behavior on empty input tables.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_29.cpp:14:41: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include <iostream>
+#include "duckdb.hpp"
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE empty_t(i BIGINT);");
+		auto r = con.Query("SELECT count(*) FROM (SELECT i FROM empty_t ORDER BY i);");
+		if (r->HasError()) {
+			std::cout << r->GetError() << "\n";
+		} else {
+			std::cout << r->GetValue(0, 0).ToString() << "\n";
+		}
+	} catch(const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_30.cpp (compile)
+Intent: Probes compressed materialization optimization on a table containing a single row.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_30.cpp:14:41: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include <iostream>
+#include "duckdb.hpp"
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE single_t AS SELECT 42::BIGINT AS i;");
+		auto r = con.Query("SELECT i FROM (SELECT i FROM single_t ORDER BY i);");
+		if (r->HasError()) {
+			std::cout << r->GetError() << "\n";
+		} else {
+			std::cout << r->GetValue(0, 0).ToString() << "\n";
+		}
+	} catch(const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.
