@@ -1,0 +1,343 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28669: Buffer managed indexes 5a (deletion port) lookup in leaf
+
+## Description
+https://github.com/duckdblabs/duckdb-internal/issues/11019
+
+First step for porting ART deletion. Ports HasByte and the prefix walk in LookupInLeaf to pinned const handles. Delete uses HasByte, LookupInLeaf is used by the insert gate check and the insert/delete debug verification. LookupInLeaf now also throws on unknown node types instead of looping. Also removes the unused legacy Prefix::Iterator, superseded by ConstPrefixHandle::Iterator.
+
+## Commit message
+https://github.com/duckdblabs/duckdb-internal/issues/11019
+
+First step for porting ART deletion. Ports HasByte and the prefix walk
+in LookupInLeaf to pinned const handles. Delete uses HasByte,
+LookupInLeaf is used by the insert gate check and the insert/delete
+debug verification. LookupInLeaf now also throws on unknown node types
+instead of looping. Also removes the unused legacy Prefix::Iterator,
+superseded by ConstPrefixHandle::Iterator.
+
+## Changed functions (from changes.py)
+- duckdb::Prefix::TransformToDeprecatedAppend(ART &, FixedSizeAllocator &, uint8_t) (private); reached from the public API through: duckdb::ConstNodeHandle::ConstNodeHandle(const ART &, const NodePtr), duckdb::NodeChildren::NodeChildren(array_ptr<uint8_t>, array_ptr<NodePtr>), duckdb::NodeHandle::NodeHandle(ART &, const NodePtr), duckdb::NodeHandle::NodeHandle(FixedSizeAllocator &, const NodePtr, NType), duckdb::NodePtr::DeleteChild(ART &, NodePtr &, NodePtr &, const uint8_t, const GateStatus, const ARTKey &), duckdb::NodePtr::FreeNode(ART &, NodePtr &), duckdb::NodePtr::FreeTree(ART &, NodePtr &), duckdb::NodePtr::GetChild(ART &, const uint8_t), duckdb::NodePtr::GetChildMutable(NodeHandle &, const uint8_t), duckdb::NodePtr::GetChildMutableUnsafe(ART &, const uint8_t, const bool)
+- duckdb::Prefix::Iterator(ART &, reference<NODE> &, const bool, const bool, F &&) (private); reached from the public API through: duckdb::ConstNodeHandle::ConstNodeHandle(const ART &, const NodePtr), duckdb::NodeChildren::NodeChildren(array_ptr<uint8_t>, array_ptr<NodePtr>), duckdb::NodeHandle::NodeHandle(ART &, const NodePtr), duckdb::NodeHandle::NodeHandle(FixedSizeAllocator &, const NodePtr, NType), duckdb::NodePtr::DeleteChild(ART &, NodePtr &, NodePtr &, const uint8_t, const GateStatus, const ARTKey &), duckdb::NodePtr::FreeNode(ART &, NodePtr &), duckdb::NodePtr::FreeTree(ART &, NodePtr &), duckdb::NodePtr::GetChild(ART &, const uint8_t), duckdb::NodePtr::GetChildMutable(NodeHandle &, const uint8_t), duckdb::NodePtr::GetChildMutableUnsafe(ART &, const uint8_t, const bool)
+- duckdb::ARTOperator::LookupInLeaf(const ART &, const NodePtr &, const ARTKey &) (public)
+- duckdb::NodePtr::HasByte(const ART &, const uint8_t) (public)
+- duckdb::Prefix (public)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/execution/index/art/node.cpp b/src/execution/index/art/node.cpp
+index 19e6ae1c2b0..9e3e5bc05f1 100644
+--- a/src/execution/index/art/node.cpp
++++ b/src/execution/index/art/node.cpp
+@@ -318,15 +318,16 @@ bool NodePtr::HasByte(const ART &art, const uint8_t byte) const {
+ 	D_ASSERT(HasMetadata());
+ 
+ 	auto type = GetType();
++	ConstNodeHandle handle(art, *this);
+ 	switch (type) {
+ 	case NType::NODE_7_LEAF:
+-		return Ref<const Node7Leaf>(art, *this, NType::NODE_7_LEAF).HasByte(byte);
++		return handle.Get<Node7Leaf>().HasByte(byte);
+ 	case NType::NODE_15_LEAF:
+-		return Ref<const Node15Leaf>(art, *this, NType::NODE_15_LEAF).HasByte(byte);
++		return handle.Get<Node15Leaf>().HasByte(byte);
+ 	case NType::NODE_256_LEAF:
+-		return Ref<const Node256Leaf>(art, *this, NType::NODE_256_LEAF).HasByte(byte);
++		return handle.Get<Node256Leaf>().HasByte(byte);
+ 	default:
+-		throw InternalException("Invalid node type for GetNextByte: %d.", type);
++		throw InternalException("Invalid node type for HasByte: %d.", type);
+ 	}
+ }
+diff --git a/src/include/duckdb/execution/index/art/art_operator.hpp b/src/include/duckdb/execution/index/art/art_operator.hpp
+index 40a987c3685..52bb0e81b99 100644
+--- a/src/include/duckdb/execution/index/art/art_operator.hpp
++++ b/src/include/duckdb/execution/index/art/art_operator.hpp
+@@ -74,7 +74,7 @@ public:
+ 				return current_ptr.GetRowId() == rowid.GetRowId();
+ 			}
+ 			case NType::LEAF: {
+-				throw InternalException("Invalid node type (LEAF) for ARTOperator::NestedLookup.");
++				throw InternalException("Invalid node type (LEAF) for ARTOperator::LookupInLeaf.");
+ 			}
+ 			case NType::NODE_7_LEAF:
+ 			case NType::NODE_15_LEAF:
+@@ -99,16 +99,21 @@ public:
+ 				return false;
+ 			}
+ 			case NType::PREFIX: {
+-				Prefix prefix(art, current_ptr);
+-				for (idx_t i = 0; i < prefix.data[art.PrefixCount()]; i++) {
+-					if (prefix.data[i] != rowid[depth]) {
++				ConstNodeHandle handle(art, current_ptr);
++				auto data = handle.GetPtr();
++				NodePtr child_ptr = ConstPrefixHandle::ChildRef(art, handle);
++				for (idx_t i = 0; i < data[art.PrefixCount()]; i++) {
++					if (data[i] != rowid[depth]) {
+ 						// The key and the prefix don't match.
+ 						return false;
+ 					}
+ 					depth++;
+ 				}
+-				current_ptr = *prefix.child_slot;
++				current_ptr = child_ptr;
++				break;
+ 			}
++			default:
++				throw InternalException("Invalid node type for ARTOperator::LookupInLeaf: %d.", type);
+ 			}
+ 		}
+ 		return false;
+diff --git a/src/include/duckdb/execution/index/art/prefix.hpp b/src/include/duckdb/execution/index/art/prefix.hpp
+index 4789125b157..b3de613ba60 100644
+--- a/src/include/duckdb/execution/index/art/prefix.hpp
++++ b/src/include/duckdb/execution/index/art/prefix.hpp
+@@ -69,20 +69,5 @@ private:
+ 	Prefix Append(ART &art, const uint8_t byte);
+ 	void Append(ART &art, NodePtr other_ptr);
+ 	Prefix TransformToDeprecatedAppend(ART &art, FixedSizeAllocator &allocator, uint8_t byte);
+-
+-private:
+-	template <class F, class NODE>
+-	static void Iterator(ART &art, reference<NODE> &node_ptr_ref, const bool exit_gate, const bool is_mutable,
+-	                     F &&lambda) {
+-		while (node_ptr_ref.get().HasMetadata() && node_ptr_ref.get().GetType() == PREFIX) {
+-			Prefix prefix(art, node_ptr_ref, is_mutable);
+-			lambda(prefix);
+-
+-			node_ptr_ref = *prefix.child_slot;
+-			if (exit_gate && node_ptr_ref.get().GetGateStatus() == GateStatus::GATE_SET) {
+-				break;
+-			}
+-		}
+-	}
+ };
+ } // namespace duckdb
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit 979254359 that use the changed code.
+// Names searched (test lines using each): LookupInLeaf (0), HasByte (0), Prefix (13), ConstNodeHandle (0), NodeChildren (0), NodeHandle (0), DeleteChild (0), FreeNode (0), FreeTree (0), GetChild (22), GetChildMutable (0), GetChildMutableUnsafe (0), TransformToDeprecatedAppend (0), Iterator (0); no SQL name matched, so SQL tests were picked by the changed files' paths
+
+// ---- test/sql/index/art/nodes/test_art_node_16.test:28-31  (uses: path:art, path:index, path:node)
+statement ok
+CREATE TABLE integers(i integer)
+
+statement ok
+INSERT INTO integers VALUES ({i} + 1);
+
+query I
+SELECT COUNT(*) FROM integers WHERE i = {i} + 1
+----
+1
+
+// ---- test/sql/index/art/nodes/test_art_node_16.test:37-40  (uses: path:art, path:index, path:node)
+statement ok
+CREATE TABLE integers(i integer)
+
+statement ok
+INSERT INTO integers VALUES ({i} + 1);
+
+query I
+SELECT sum(i) FROM integers WHERE i <= 2
+----
+3
+
+// ---- test/sql/index/art/nodes/test_art_node_256.test:28-31  (uses: path:art, path:index, path:node)
+statement ok
+CREATE TABLE integers(i integer)
+
+statement ok
+INSERT INTO integers VALUES ({i} + 1);
+
+query I
+SELECT COUNT(*) FROM integers WHERE i = {i} + 1
+----
+1
+
+// ---- test/sql/index/art/nodes/test_art_node_256.test:37-40  (uses: path:art, path:index, path:node)
+statement ok
+CREATE TABLE integers(i integer)
+
+statement ok
+INSERT INTO integers VALUES ({i} + 1);
+
+query I
+SELECT sum(i) FROM integers WHERE i <= 2
+----
+3
+
+// ---- test/sql/index/art/nodes/test_art_node_4.test:28-31  (uses: path:art, path:index, path:node)
+statement ok
+CREATE TABLE integers(i integer)
+
+statement ok
+INSERT INTO integers VALUES ({i} + 1);
+
+query I
+SELECT COUNT(*) FROM integers WHERE i = {i} + 1
+----
+1
+
+// ---- test/sql/index/art/nodes/test_art_node_4.test:37-40  (uses: path:art, path:index, path:node)
+statement ok
+CREATE TABLE integers(i integer)
+
+statement ok
+INSERT INTO integers VALUES ({i} + 1);
+
+query I
+SELECT sum(i) FROM integers WHERE i <= 2
+----
+3
+
+// ---- test/sql/index/art/nodes/test_art_node_48.test:28-31  (uses: path:art, path:index, path:node)
+statement ok
+CREATE TABLE integers(i integer)
+
+statement ok
+INSERT INTO integers VALUES ({i} + 1);
+
+query I
+SELECT COUNT(*) FROM integers WHERE i = {i} + 1
+----
+1
+
+// ---- test/sql/index/art/nodes/test_art_node_48.test:37-40  (uses: path:art, path:index, path:node)
+statement ok
+CREATE TABLE integers(i integer)
+
+statement ok
+INSERT INTO integers VALUES ({i} + 1);
+
+query I
+SELECT sum(i) FROM integers WHERE i <= 2
+----
+3
+
+// ---- test/sql/filter/prefix_range_filter_lookup.cpp:19-31  (uses: Prefix)
+TEST_CASE("Prefix range filter lookup is bounded by the filter count", "[filter][prefix_range]") {
+	constexpr idx_t VECTOR_ROWS = STANDARD_VECTOR_SIZE;
+	constexpr idx_t FILTER_ROWS = VECTOR_ROWS >= 64 ? VECTOR_ROWS / 64 : 1;
+	constexpr idx_t NULL_ROW = FILTER_ROWS - 1;
+	constexpr idx_t MAX_BITS = 1ULL << 26;
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto &context = *con.context;
+
+	Vector keys(LogicalType::BIGINT, VECTOR_ROWS);
+	auto key_data = FlatVector::GetDataMutable<int64_t>(keys);
+	FlatVector::SetSize(keys, count_t(VECTOR_ROWS));
+
+// ---- test/sql/filter/prefix_range_filter_lookup.cpp:85-133  (uses: Prefix)
+TEST_CASE("Prefix range filter prune handles all-NULL and missing statistics", "[filter][prefix_range]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto &context = *con.context;
+
+	Vector keys(LogicalType::BIGINT, 2);
+	auto key_data = FlatVector::GetDataMutable<int64_t>(keys);
+	FlatVector::SetSize(keys, count_t(2));
+	key_data[0] = 1;
+	key_data[1] = 100;
+
+	auto filter = PrefixRangeFilter::CreatePrefixRangeFilter(LogicalType::BIGINT);
+	filter->Initialize(context, 2, Value::BIGINT(1), Value::BIGINT(100), 1ULL << 26);
+	auto build_state = filter->InitializeBuildState(context);
+	filter->InsertKeys(keys, *build_state);
+	filter->MergeBuildState(*build_state);
+	REQUIRE(filter->IsInitialized());
+
+	auto make_expr = [](optional_ptr<PrefixRangeFilter> prf, bool filters_null_values) {
+		vector<unique_ptr<Expression>> children;
+		children.push_back(make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0ULL));
+		return make_uniq<BoundFunctionExpression>(
+		    BoundScalarFunction(PrefixRangeScalarFun::GetFunction(LogicalType::BIGINT)), std::move(children),
+		    make_uniq<PrefixRangeFunctionData>(prf, filters_null_values, "k", LogicalType::BIGINT, 0.0f, 0ULL));
+	};
+
+	auto prune = [](BoundFunctionExpression &expr, optional_ptr<const BaseStatistics> stats) {
+		vector<optional_ptr<const BaseStatistics>> child_stats;
+		child_stats.push_back(stats);
+		FunctionStatisticsPruneInput input(expr, expr.BindInfo().get(), child_stats);
+		return PrefixRangeScalarFun::FilterPrune(input);
+	};
+
+	auto all_null = BaseStatistics::CreateEmpty(LogicalType::BIGINT);
+	all_null.SetHasNull();
+	auto unknown = BaseStatistics::CreateUnknown(LogicalType::BIGINT);
+
+	auto null_rejecting = make_expr(filter.get(), true);
+	REQUIRE(prune(*null_rejecting, &all_null) == FilterPropagateResult::FILTER_ALWAYS_FALSE);
+	REQUIRE(prune(*null_rejecting, &unknown) == FilterPropagateResult::NO_PRUNING_POSSIBLE);
+	REQUIRE(prune(*null_rejecting, nullptr) == FilterPropagateResult::NO_PRUNING_POSSIBLE);
+
+	auto null_keeping = make_expr(filter.get(), false);
+	REQUIRE(prune(*null_keeping, &all_null) == FilterPropagateResult::NO_PRUNING_POSSIBLE);
+
+	auto uninitialized = PrefixRangeFilter::CreatePrefixRangeFilter(LogicalType::BIGINT);
+	auto no_build = make_expr(uninitialized.get(), true);
+	REQUIRE(prune(*no_build, &all_null) == FilterPropagateResult::NO_PRUNING_POSSIBLE);
+}
+
+// ---- test/api/test_grammar_extension.cpp:3357-3371  (uses: Prefix)
+TEST_CASE("Prepared list groups do not collapse to a present named prefix", "[api][grammar_extension]") {
+	// Program <- Middle 'WHERE'?   Middle <- 'NOT'? Inner   Inner <- Atom 'FROM'?   Atom <- 'SELECT'
+	CompiledGrammarRule atom_rule("Atom", nullptr), prefix_rule("Prefix", nullptr), inner_rule("Inner", nullptr),
+	    middle_rule("Middle", nullptr), outer_rule("Program", nullptr);
+	GroupKeywordTestMatcher atom("SELECT"), not_keyword("NOT"), from_keyword("FROM"), where_keyword("WHERE");
+	atom.SetRule(atom_rule);
+	OptionalMatcher optional_not(not_keyword), optional_from(from_keyword), optional_where(where_keyword);
+	for (auto optional : {&optional_not, &optional_from, &optional_where}) {
+		optional->SetStructural();
+	}
+	// the prefix carries a rule, so its result passes the named-result guard of the collapse
+	optional_not.SetRule(prefix_rule);
+	MatcherAllocator allocator;
+	auto &inner = allocator.Allocate(make_uniq<ListMatcher>()).Cast<ListMatcher>();
+	auto &middle = allocator.Allocate(make_uniq<ListMatcher>()).Cast<ListMatcher>();
+
+# Task
+Write 20 test programs for this pull request. Return JSON with a "tests" array; each item has "name" (short snake_case), "intent" (one sentence: what behavior it probes) and "code" (the complete C++ program).

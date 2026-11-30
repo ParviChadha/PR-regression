@@ -1,0 +1,719 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28737: Read v1.x plans of approx_quantile over DECIMAL
+
+## Description
+A plan that DuckDB versions before 2.0 serialized for `approx_quantile` over a DECIMAL column no longer deserializes: "Failed to find function approx_quantile(BIGINT)", or another integer type, depending on the DECIMAL's width.
+
+In v1.x, `BindApproxQuantileDecimal` erased the quantile argument and then replaced the whole function with the one for the DECIMAL's physical type, which dropped `original_arguments`, so these plans record only the shortened argument list. v1.x read them through a fallback in `AggregateFunctionSet::GetFunctionByArguments` that took the first overload whose leading parameters had the recorded types; #25991 removed it. The existing `erased_arg_approx_quantile` case does not catch this, because its DECIMAL call does carry original arguments.
+
+For an aggregate in a plan written before v2.0.0 without original arguments, when no overload matches, this selects the first overload whose leading parameter types and return type match the plan and completes the argument list with its remaining parameters. Matching the return type keeps a scalar call from picking a list overload. The new `erased_arg_approx_quantile_decimal` case was serialized by v1.5.6.
+
+This is a regression for plans written by v1.x, could it get the `backport v2.0-cyanoptera` label?
+
+## Commit message
+A plan that DuckDB versions before 2.0 serialized for `approx_quantile`
+over a DECIMAL column no longer deserializes: "Failed to find function
+approx_quantile(BIGINT)", or another integer type, depending on the
+DECIMAL's width.
+
+In v1.x, `BindApproxQuantileDecimal` erased the quantile argument and
+then replaced the whole function with the one for the DECIMAL's physical
+type, which dropped `original_arguments`, so these plans record only the
+shortened argument list. v1.x read them through a fallback in
+`AggregateFunctionSet::GetFunctionByArguments` that took the first
+overload whose leading parameters had the recorded types; #25991 removed
+it. The existing `erased_arg_approx_quantile` case does not catch this,
+because its DECIMAL call does carry original arguments.
+
+For an aggregate in a plan written before v2.0.0 without original
+arguments, when no overload matches, this selects the first overload
+whose leading parameter types and return type match the plan and
+completes the argument list with its remaining parameters. Matching the
+return type keeps a scalar call from picking a list overload. The new
+`erased_arg_approx_quantile_decimal` case was serialized by v1.5.6.
+
+This is a regression for plans written by v1.x, could it get the
+`backport v2.0-cyanoptera` label?
+
+## Discussion before merge
+- Mytherin: Thanks!
+
+## Changed functions (from changes.py)
+- duckdb::FunctionSerializer::Deserialize(Deserializer &, CatalogType, vector<unique_ptr<Expression>> &, LogicalType) (public)
+- duckdb::FunctionSerializer (public)
+- duckdb::FunctionSerializer::SelectByLeadingArguments(const FUNCTION_SET &, vector<LogicalType> &, const LogicalType &) (public)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/include/duckdb/function/function_serialization.hpp b/src/include/duckdb/function/function_serialization.hpp
+index 60b222cd474..ae7ad0b9536 100644
+--- a/src/include/duckdb/function/function_serialization.hpp
++++ b/src/include/duckdb/function/function_serialization.hpp
+@@ -166,6 +166,30 @@ public:
+ 		}
+ 	}
+ 
++	//! Selects the overload of a v1.x aggregate whose bind lost the erased arguments, by its leading parameter types
++	template <class FUNCTION_SET>
++	static optional_idx SelectByLeadingArguments(const FUNCTION_SET &functions, vector<LogicalType> &arguments,
++	                                             const LogicalType &return_type) {
++		for (idx_t offset = 0; offset < functions.functions.size(); offset++) {
++			auto &signature = functions.functions[offset]->GetSignature();
++			if (signature.GetParameterCount() <= arguments.size() ||
++			    signature.GetReturnType().id() != return_type.id()) {
++				continue;
++			}
++			bool leading = true;
++			for (idx_t i = 0; i < arguments.size() && leading; i++) {
++				leading = signature.GetParameter(i).GetType().id() == arguments[i].id();
++			}
++			if (leading) {
++				for (idx_t i = arguments.size(); i < signature.GetParameterCount(); i++) {
++					arguments.push_back(signature.GetParameter(i).GetType());
++				}
++				return offset;
++			}
++		}
++		return optional_idx();
++	}
++
+ 	//! Splits the argument types a plan recorded into those passed by position and those passed by name
+ 	static void SplitArgumentTypes(const QualifiedName &qualified_name, const vector<LogicalType> &arguments,
+ 	                               idx_t positional_count, const vector<Identifier> &named_arguments,
+@@ -363,6 +387,7 @@ public:
+ 		auto positional_count = deserializer.ReadPropertyWithDefault<idx_t>(508, "positional_arguments");
+ 		auto named_arguments = deserializer.ReadPropertyWithDefault<vector<Identifier>>(509, "named_arguments");
+ 
++		const bool legacy_without_original_arguments = original_arguments.empty() && positional_count == 0;
+ 		RestoreErasedArguments(arguments, original_arguments);
+ 
+ 		if (arguments.empty() && !children.empty()) {
+@@ -421,14 +446,22 @@ public:
+ 		FunctionBinder binder(context);
+ 		binder.arguments_collated = true;
+ 		const auto func_idx = FunctionBinder::SelectFunction(context, functions, {positional_types, keyword_types});
++		optional_idx overload;
++		if (func_idx.IsSuccess()) {
++			overload = func_idx.GetBinding().GetOverloadIndex();
++		} else if (catalog_type == CatalogType::AGGREGATE_FUNCTION_ENTRY && legacy_without_original_arguments &&
++		           named_arguments.empty() && !arguments.empty()) {
++			overload = SelectByLeadingArguments(functions, arguments, return_type);
++			positional_count = arguments.size();
++		}
+ 
+ 		// Ensure the function overload was found
+-		if (!func_idx.IsSuccess()) {
++		if (!overload.IsValid()) {
+ 			throw SerializationException("Failed to find function %s(%s)\n%s", qualified_name.ToString(),
+ 			                             StringUtil::ToString(arguments, ","), func_idx.GetError().RawMessage());
+ 		}
+ 
+-		const auto function = functions.GetFunctionByOffset(func_idx.GetBinding().GetOverloadIndex());
++		const auto function = functions.GetFunctionByOffset(overload.GetIndex());
+ 
+ 		// Does this function support serializing its bound data?
+ 		if (!has_serialize) {
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit e54bd57cc that use the changed code.
+// Names searched (test lines using each): Deserialize (4), FunctionSerializer (0), SelectByLeadingArguments (0), approx_quantile (112)
+
+// ---- test/serialize/vector_deserialize_test.cpp:12-36  (uses: Deserialize)
+static unique_ptr<Vector> DeserializeVectorReturn(const LogicalType &type, idx_t count, FUNC write) {
+	Allocator allocator;
+	MemoryStream stream(allocator);
+	BinarySerializer serializer(stream);
+	serializer.Begin();
+	write(serializer);
+	serializer.End();
+	stream.Rewind();
+
+	BinaryDeserializer deserializer(stream);
+	deserializer.Begin();
+	auto result = make_uniq<Vector>(type, MaxValue<idx_t>(count, STANDARD_VECTOR_SIZE));
+	result->Deserialize(deserializer, count);
+	deserializer.End();
+	return result;
+}
+
+//! Deserializes a vector of the given type from data written by write
+template <class FUNC>
+static void DeserializeVector(const LogicalType &type, idx_t count, FUNC write) {
+	DeserializeVectorReturn(type, count, write);
+}
+
+static void WriteFlatHeader(Serializer &serializer, VectorType vector_type = VectorType::FLAT_VECTOR) {
+	serializer.WriteProperty(90, "vector_type", vector_type);
+
+// ---- test/common/test_lazy_vector.cpp:272-287  (uses: Deserialize)
+	SECTION("Empty serialization needs no payload") {
+		MemoryStream stream(Allocator::DefaultAllocator());
+		BinarySerializer serializer(stream);
+		serializer.Begin();
+		source.Serialize(serializer);
+		serializer.End();
+		REQUIRE(allocations.allocations == 0);
+		stream.Rewind();
+		BinaryDeserializer deserializer(stream);
+		deserializer.Begin();
+		Vector result(source.GetType());
+		result.Deserialize(deserializer, 0);
+		deserializer.End();
+		REQUIRE(result.size() == 0);
+		REQUIRE(result.GetType() == source.GetType());
+	}
+
+// ---- test/extension/loadable_extension_optimizer_demo.cpp:119-143  (uses: Deserialize)
+			idx_t chunk_len;
+			ReadChecked(sockfd, &chunk_len, sizeof(idx_t));
+			auto buffer = malloc(chunk_len);
+			D_ASSERT(buffer);
+			ReadChecked(sockfd, buffer, chunk_len);
+
+			MemoryStream source(data_ptr_cast(buffer), chunk_len);
+			DataChunk chunk;
+
+			BinaryDeserializer deserializer(source);
+
+			deserializer.Begin();
+			chunk.Deserialize(deserializer);
+			deserializer.End();
+			chunk_collection->Initialize(chunk.GetTypes());
+			chunk_collection->Append(chunk);
+			free(buffer);
+		}
+
+		auto types = chunk_collection->Types();
+		plan = make_uniq<LogicalColumnDataGet>(TableIndex(0), types, std::move(chunk_collection));
+
+		len = 0;
+		(void)len;
+		WriteChecked(sockfd, &len, sizeof(idx_t));
+
+// ---- test/sql_export/sql_export_expression_functions.cpp:681-719  (uses: Deserialize)
+TEST_CASE("Function deserialization restores enclosing context after callback exceptions",
+          "[sql_export][serialization]") {
+	DuckDB db;
+	Connection connection(db);
+	ExtensionLoader loader(*db.instance, "sql_export_deserialization_context");
+	ScalarFunction function("throwing_deserializer", {LogicalType::INTEGER}, LogicalType::INTEGER,
+	                        ScalarFunction::NopFunction);
+	function.SetSerializeCallback([](Serializer &, const optional_ptr<FunctionData>, const BoundScalarFunction &) {});
+	function.SetDeserializeCallback([](Deserializer &deserializer, BoundScalarFunction &) -> unique_ptr<FunctionData> {
+		REQUIRE(deserializer.Get<const LogicalType &>() == LogicalType::INTEGER);
+		auto &children = deserializer.Get<const const_expression_list_t &>();
+		REQUIRE(children.size() == 1);
+		REQUIRE(children[0].get().GetReturnType() == LogicalType::INTEGER);
+		throw InvalidInputException("Synthetic deserialization failure");
+	});
+	loader.RegisterFunction(std::move(function));
+	connection.BeginTransaction();
+	auto plan = BindExportQuery(connection, "SELECT throwing_deserializer(7::INTEGER)");
+	auto expression = FindExpression(*plan, [](const Expression &candidate) {
+		return candidate.GetExpressionType() == ExpressionType::BOUND_FUNCTION;
+	});
+	REQUIRE(expression);
+	MemoryStream stream(Allocator::Get(*connection.context));
+	BinarySerializer::Serialize(*expression, stream);
+	stream.Rewind();
+	BinaryDeserializer deserializer(stream);
+	bound_parameter_map_t parameters;
+	deserializer.Set<ClientContext &>(*connection.context);
+	deserializer.Set<bound_parameter_map_t &>(parameters);
+	const LogicalType enclosing_type = LogicalType::VARCHAR;
+	auto enclosing_child = Constant(Value::BIGINT(42));
+	const const_expression_list_t enclosing_children {*enclosing_child};
+	deserializer.Set<const LogicalType &>(enclosing_type);
+	deserializer.Set<const const_expression_list_t &>(enclosing_children);
+	REQUIRE_THROWS_AS(deserializer.Deserialize<Expression>(), InvalidInputException);
+	REQUIRE(&deserializer.Get<const LogicalType &>() == &enclosing_type);
+	REQUIRE(&deserializer.Get<const const_expression_list_t &>() == &enclosing_children);
+	connection.Rollback();
+}
+
+// ---- test/sql/aggregate/aggregate_state_export/approx_quantile_export_state.test:5-9  (uses: approx_quantile)
+# empty input exports a NULL state
+query I
+SELECT approx_quantile(i, 0.5) EXPORT_STATE FROM (SELECT 1 AS i WHERE false) t;
+----
+NULL
+
+// ---- test/sql/aggregate/aggregate_state_export/approx_quantile_export_state.test:11-14  (uses: approx_quantile)
+query I
+SELECT finalize(approx_quantile(i, 0.5) EXPORT_STATE) FROM (SELECT 1 AS i WHERE false) t;
+----
+NULL
+
+// ---- test/sql/aggregate/aggregate_state_export/combine_aggr_count_overflow.test:25-29  (uses: approx_quantile)
+statement error
+WITH s AS (SELECT approx_quantile(x, 0.5) EXPORT_STATE st FROM (VALUES (1), (2), (2), (7)) v(x))
+SELECT finalize(combine_aggr(st, 4611686018427387904)) FROM s;
+----
+Overflow in aggregate state combine
+
+// ---- test/sql/aggregate/aggregate_state_export/ordered_aggregate_export_state.test:138-146  (uses: approx_quantile)
+query I
+SELECT count(*) FROM (
+    SELECT g, approx_quantile(v, 0.5 ORDER BY v) AS direct FROM approx_t GROUP BY g
+) d JOIN (
+    SELECT g, finalize(approx_quantile(v, 0.5 ORDER BY v) EXPORT_STATE) AS exported FROM approx_t GROUP BY g
+) e USING (g)
+WHERE d.direct IS DISTINCT FROM e.exported;
+----
+0
+
+// ---- test/sql/aggregate/aggregates/approx_quantile_arena_cleanup.test:13-16  (uses: approx_quantile)
+statement error
+SELECT sum(q) FROM (SELECT approx_quantile(i, 0.5) AS q FROM range(1000000) t(i) GROUP BY i % 100000);
+----
+Out of Memory
+
+// ---- test/sql/aggregate/aggregates/approx_quantile_arena_cleanup.test:21-24  (uses: approx_quantile)
+query I
+SELECT count(*) FROM (SELECT approx_quantile(i, 0.5) AS q FROM range(100000) t(i) GROUP BY i % 1000) WHERE q IS NOT NULL;
+----
+1000
+
+// ---- test/sql/aggregate/aggregates/approx_quantile_decimal_scalar.test:11-14  (uses: approx_quantile)
+query I
+SELECT approx_quantile(x, 0.5) FROM (VALUES (0.25::DECIMAL(18,2)), (0.25), (0.25)) v(x);
+----
+0.25
+
+# Programs to repair
+
+## gen_01.cpp (compile)
+Intent: Probes basic functionality of approx_quantile over a DECIMAL column.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_01.cpp:13:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT approx_quantile(x, 0.5) FROM (VALUES (0.25::DECIMAL(18,2)), (0.50::DECIMAL(18,2)), (0.75::DECIMAL(18,2))) v(x);");
+  if (result->HasError()) {
+    std::cout << result->GetError() << "\n";
+  } else {
+    for (idx_t r = 0; r < result->RowCount(); r++) {
+      std::cout << result->GetValue(0, r).ToString() << "\n";
+    }
+  }
+  return 0;
+}
+```
+
+## gen_02.cpp (compile)
+Intent: Examines approx_quantile with different decimal widths and precisions.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_02.cpp:13:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_02.cpp:13:73: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT approx_quantile(a, 0.5), approx_quantile(b, 0.9) FROM (VALUES (1.1::DECIMAL(4,1), 100.45::DECIMAL(9,2)), (2.2::DECIMAL(4,1), 200.55::DECIMAL(9,2))) v(a, b);");
+  if (result->HasError()) {
+    std::cout << result->GetError() << "\n";
+  } else {
+    for (idx_t r = 0; r < result->RowCount(); r++) {
+      std::cout << result->GetValue(0, r).ToString() << ", " << result->GetValue(1, r).ToString() << "\n";
+    }
+  }
+  return 0;
+}
+```
+
+## gen_03.cpp (compile)
+Intent: Checks approx_quantile behavior over standard integer columns.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_03.cpp:13:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT approx_quantile(i, 0.5) FROM generate_series(1, 100) t(i) ORDER BY 1;");
+  if (result->HasError()) {
+    std::cout << result->GetError() << "\n";
+  } else {
+    for (idx_t r = 0; r < result->RowCount(); r++) {
+      std::cout << result->GetValue(0, r).ToString() << "\n";
+    }
+  }
+  return 0;
+}
+```
+
+## gen_04.cpp (compile)
+Intent: Evaluates approx_quantile on floating point types.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_04.cpp:13:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT approx_quantile(x::DOUBLE, 0.75) FROM (VALUES (1.5), (2.5), (3.5), (4.5)) v(x);");
+  if (result->HasError()) {
+    std::cout << result->GetError() << "\n";
+  } else {
+    for (idx_t r = 0; r < result->RowCount(); r++) {
+      std::cout << result->GetValue(0, r).ToString() << "\n";
+    }
+  }
+  return 0;
+}
+```
+
+## gen_05.cpp (compile)
+Intent: Probes approx_quantile with empty table inputs returning NULL.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_05.cpp:13:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT approx_quantile(x, 0.5) FROM (SELECT 1::DECIMAL(9,2) AS x WHERE false) t;");
+  if (result->HasError()) {
+    std::cout << result->GetError() << "\n";
+  } else {
+    for (idx_t r = 0; r < result->RowCount(); r++) {
+      std::cout << result->GetValue(0, r).IsNull() << "\n";
+    }
+  }
+  return 0;
+}
+```
+
+## gen_06.cpp (compile)
+Intent: Tests approx_quantile with GROUP BY clause over DECIMAL columns.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_06.cpp:13:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_06.cpp:13:73: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT g, approx_quantile(val, 0.5) FROM (VALUES (1, 10.5::DECIMAL(9,2)), (1, 20.5::DECIMAL(9,2)), (2, 30.5::DECIMAL(9,2)), (2, 40.5::DECIMAL(9,2))) v(g, val) GROUP BY g ORDER BY g;");
+  if (result->HasError()) {
+    std::cout << result->GetError() << "\n";
+  } else {
+    for (idx_t r = 0; r < result->RowCount(); r++) {
+      std::cout << result->GetValue(0, r).ToString() << ": " << result->GetValue(1, r).ToString() << "\n";
+    }
+  }
+  return 0;
+}
+```
+
+## gen_07.cpp (compile)
+Intent: Probes multiple distinct quantile arguments if supported or verifies failure/behavior.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_07.cpp:13:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_07.cpp:13:73: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT approx_quantile(x, 0.1), approx_quantile(x, 0.9) FROM (VALUES (1.0::DECIMAL(10,2)), (2.0), (3.0), (4.0), (5.0)) v(x);");
+  if (result->HasError()) {
+    std::cout << result->GetError() << "\n";
+  } else {
+    for (idx_t r = 0; r < result->RowCount(); r++) {
+      std::cout << result->GetValue(0, r).ToString() << ", " << result->GetValue(1, r).ToString() << "\n";
+    }
+  }
+  return 0;
+}
+```
+
+## gen_08.cpp (compile)
+Intent: Tests handling of NULL values within approx_quantile over decimals.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_08.cpp:13:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT approx_quantile(x, 0.5) FROM (VALUES (1.1::DECIMAL(5,2)), (NULL::DECIMAL(5,2)), (3.3::DECIMAL(5,2))) v(x);");
+  if (result->HasError()) {
+    std::cout << result->GetError() << "\n";
+  } else {
+    for (idx_t r = 0; r < result->RowCount(); r++) {
+      std::cout << result->GetValue(0, r).ToString() << "\n";
+    }
+  }
+  return 0;
+}
+```
+
+## gen_09.cpp (compile)
+Intent: Tests approx_quantile with a large precision DECIMAL(38, 10).
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_09.cpp:13:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT approx_quantile(x, 0.5) FROM (VALUES (123456789.1234567890::DECIMAL(38,10)), (987654321.0987654321::DECIMAL(38,10))) v(x);");
+  if (result->HasError()) {
+    std::cout << result->GetError() << "\n";
+  } else {
+    for (idx_t r = 0; r < result->RowCount(); r++) {
+      std::cout << result->GetValue(0, r).ToString() << "\n";
+    }
+  }
+  return 0;
+}
+```
+
+## gen_10.cpp (compile)
+Intent: Tests export state of approx_quantile on decimal values.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_10.cpp:13:29: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT approx_quantile(x, 0.5) EXPORT_STATE FROM (VALUES (1.0::DECIMAL(9,2)), (2.0::DECIMAL(9,2))) v(x);");
+  if (result->HasError()) {
+    std::cout << result->GetError() << "\n";
+  } else {
+    for (idx_t r = 0; r < result->RowCount(); r++) {
+      std::cout << (result->GetValue(0, r).IsNull() ? "NULL" : "NOT_NULL") << "\n";
+    }
+  }
+  return 0;
+}
+```
+
+## gen_13.cpp (compile)
+Intent: Tests behavior of approx_quantile with out-of-range quantile parameters.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_13.cpp:12:26: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT approx_quantile(x, 1.5) FROM (VALUES (1.0::DECIMAL(9,2))) v(x);");
+  if (result->HasError()) {
+    std::cout << "Error caught for out of bounds quantile\n";
+  } else {
+    std::cout << result->GetValue(0, 0).ToString() << "\n";
+  }
+  return 0;
+}
+```
+
+## gen_14.cpp (compile)
+Intent: Probes approx_quantile behavior over a single-row decimal input.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_14.cpp:13:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT approx_quantile(x, 0.5) FROM (VALUES (42.42::DECIMAL(10,2))) v(x);");
+  if (result->HasError()) {
+    std::cout << result->GetError() << "\n";
+  } else {
+    for (idx_t r = 0; r < result->RowCount(); r++) {
+      std::cout << result->GetValue(0, r).ToString() << "\n";
+    }
+  }
+  return 0;
+}
+```
+
+## gen_15.cpp (compile)
+Intent: Tests approx_quantile with negative decimal values.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_15.cpp:13:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT approx_quantile(x, 0.5) FROM (VALUES (-10.5::DECIMAL(9,2)), (-5.2::DECIMAL(9,2)), (0.0::DECIMAL(9,2))) v(x);");
+  if (result->HasError()) {
+    std::cout << result->GetError() << "\n";
+  } else {
+    for (idx_t r = 0; r < result->RowCount(); r++) {
+      std::cout << result->GetValue(0, r).ToString() << "\n";
+    }
+  }
+  return 0;
+}
+```
+
+## gen_16.cpp (compile)
+Intent: Tests approx_quantile with an explicit ORDER BY clause.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_16.cpp:13:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT approx_quantile(x, 0.5 ORDER BY x) FROM (VALUES (1.0::DECIMAL(9,2)), (2.0::DECIMAL(9,2)), (3.0::DECIMAL(9,2))) v(x);");
+  if (result->HasError()) {
+    std::cout << result->GetError() << "\n";
+  } else {
+    for (idx_t r = 0; r < result->RowCount(); r++) {
+      std::cout << result->GetValue(0, r).ToString() << "\n";
+    }
+  }
+  return 0;
+}
+```
+
+## gen_17.cpp (compile)
+Intent: Probes approx_quantile inside a subquery context with decimals.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_17.cpp:13:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT * FROM (SELECT approx_quantile(x, 0.5) AS q FROM (VALUES (5.5::DECIMAL(9,2)), (6.6::DECIMAL(9,2))) v(x)) sub ORDER BY q;");
+  if (result->HasError()) {
+    std::cout << result->GetError() << "\n";
+  } else {
+    for (idx_t r = 0; r < result->RowCount(); r++) {
+      std::cout << result->GetValue(0, r).ToString() << "\n";
+    }
+  }
+  return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

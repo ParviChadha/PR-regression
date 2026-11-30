@@ -1,0 +1,840 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #27979: Demote a global dictionary column in the operator cache when its dictionary changes
+
+## Description
+Fixes #27940.
+
+The report’s query (a hash join of positions to rates, a CASE whose ELSE branch is the build-side column fx_rate, and a selective filter on the result) fails with INTERNAL "dict-surviving cache: global dictionary column 1 changed identity after being seeded for dictionary caching" and invalidates the database. The same happens with threads=1, with IF(...), or with the branches swapped. With SET enable_caching_operators=false the result is 31. The second reproduction in the report (CAST(JSON AS VARCHAR)) already works on main, since the cache matches global dictionaries by id.
+
+The dictionary-aware operator cache (AppendToCache in src/execution/physical_operator.cpp) pins a column’s global dictionary on the first small chunk and accumulates selection indices for the following chunks. If a later chunk carried a different dictionary or none, a global dictionary threw, on the assumption that a producer emits the same global dictionary for its whole lifetime. An expression above the producer breaks that assumption: the CASE returns the join’s dictionary vector unchanged for a chunk in which every row takes the ELSE branch, a constant for an all-THEN chunk, and a flat vector for a mixed chunk, so the filter’s cache saw the dictionary for some chunks only. The hash join build already handles this on its side: BuildColumnIsComputed treats a projection-computed column as one that may arrive as a dictionary for some chunks only and does not narrow it.
+
+The fix removes the throw and demotes the column to flat (materialize the rows cached so far, then append flat). The cache has had that demotion path for a rotating non-global dictionary, but only global dictionaries are ever seeded, so it was never taken before. A flat column is what the sinks receive without the cache. Other operators forward a global dictionary for some chunks only as well (an external hash join’s spilled probe rows come back flat, a cross product forwards a column as a reference or as a constant depending on chunk sizes), so the early check produced false positives for legitimate shapes. The hash join build’s own checks still protect its row store.
+
+Added test/sql/join/hash_join/dict_cache_computed_column.test (55 assertions): the report’s tables and query, IF, the swapped CASE, sum/min/max of the demoted column, a GROUP BY sink, a VARCHAR dictionary column, a switch between two global dictionaries from two joins, window and ORDER BY LIMIT sinks, and a 500k-row case with threads=1 where two dictionary columns go through several cache cycles and only one is demoted and re-seeded. Expected values come from runs with enable_caching_operators=false.
+
+Verified on join (incl. hash_join), cte, aggregate, optimizer, filter, parallelism, window, types/nested, subquery, projection and types/string suites. The new test was run under disable_optimizer, verify_fetch_row, force_external, vector_size_512, verify_serializer, shredded_vector, verify_statement_prepare, verify_statement_copy and disable_caching_operators.
+
+## Commit message
+Fixes #27940.
+
+The report’s query (a hash join of positions to rates, a CASE whose ELSE
+branch is the build-side column fx_rate, and a selective filter on the
+result) fails with INTERNAL "dict-surviving cache: global dictionary
+column 1 changed identity after being seeded for dictionary caching" and
+invalidates the database. The same happens with threads=1, with IF(...),
+or with the branches swapped. With SET enable_caching_operators=false
+the result is 31. The second reproduction in the report (CAST(JSON AS
+VARCHAR)) already works on main, since the cache matches global
+dictionaries by id.
+
+The dictionary-aware operator cache (AppendToCache in
+src/execution/physical_operator.cpp) pins a column’s global dictionary
+on the first small chunk and accumulates selection indices for the
+following chunks. If a later chunk carried a different dictionary or
+none, a global dictionary threw, on the assumption that a producer emits
+the same global dictionary for its whole lifetime. An expression above
+the producer breaks that assumption: the CASE returns the join’s
+dictionary vector unchanged for a chunk in which every row takes the
+ELSE branch, a constant for an all-THEN chunk, and a flat vector for a
+mixed chunk, so the filter’s cache saw the dictionary for some chunks
+only. The hash join build already handles this on its side:
+BuildColumnIsComputed treats a projection-computed column as one that
+may arrive as a dictionary for some chunks only and does not narrow it.
+
+The fix removes the throw and demotes the column to flat (materialize
+the rows cached so far, then append flat). The cache has had that
+demotion path for a rotating non-global dictionary, but only global
+dictionaries are ever seeded, so it was never taken before. A flat
+column is what the sinks receive without the cache. Other operators
+forward a global dictionary for some chunks only as well (an external
+hash join’s spilled probe rows come back flat, a cross product forwards
+a column as a reference or as a const
+[... truncated, 1031 more characters]
+
+## Linked issue #27940: INTERNAL Error "dict-surviving cache: global dictionary column N changed identity" when a CASE passes a joined global dictionary through for some chunks only (v2.0.0 regression)
+### What happens?
+
+A query joins two tables, computes a column with a CASE whose ELSE branch is a column from the join's build side, and filters selectively on the result. It throws an internal error and invalidates the database:
+
+```
+INTERNAL Error: dict-surviving cache: global dictionary column 1 changed identity after being seeded for dictionary caching
+```
+
+In the reproduction under "To Reproduce", a hash join of `positions` to `rates` emits the build-side column `rates.fx_rate` as a global dictionary vector. The CASE returns that vector unchanged for a chunk in which no row takes the THEN branch, a constant vector for a chunk in which every row does, and a flat vector for a mixed chunk. So the CASE's result is a global dictionary in some chunks only. The filter keeps about 2 rows per chunk, so its operator cache is seeded in dictionary mode on the first small chunk and throws on the next small chunk whose column is a constant or flat vector.
+
+The comment above the throw in `AppendToCache` (src/execution/physical_operator.cpp) says "A global dictionary wraps the same entry for the producer's lifetime". That does not hold once an expression passes the vector through for some chunks only.
+
+This is a different path from #27205 (a cross product emitting constants) and from #27150 (Vector::Reinterpret making a new entry per chunk); neither change covers it. A second reproduction for the Reinterpret path is below.
+
+v1.5.6 returns the right answer. `SET enable_caching_operators = false` returns the right answer on v2.0.0.
+
+### To Reproduce
+
+Fresh in-memory database, DuckDB CLI:
+
+```sql
+CREATE TABLE positions AS
+SELECT i AS k, i % 10 AS day,
+       CASE (i // 2048) % 3 WHEN 0 THEN 'EUR' WHEN 1 THEN 'USD' ELSE ['USD', 'EUR'][1 + i % 2] END AS currency
+  FROM range(30000) t(i);
+CREATE TABLE rates AS SELECT i AS day, 1.0 + i / 100 AS fx_rate FROM range(10) t(i);
+SELECT count(*)
+  FROM (SELECT k, CASE WHEN currency = 'USD' THEN 1.0::DOUBLE ELSE fx_rate END AS rate
+         
+[... truncated, 2689 more characters]
+
+## Changed functions (from changes.py)
+- duckdb::AppendToCache(CachingOperatorState &, DataChunk &, ClientContext &) (private); reached from the public API through: duckdb::CachingPhysicalOperator::Execute(ExecutionContext &, DataChunk &, DataChunk &, GlobalOperatorState &, OperatorState &)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/execution/physical_operator.cpp b/src/execution/physical_operator.cpp
+index f2d9a020ebc..2cc863f73a8 100644
+--- a/src/execution/physical_operator.cpp
++++ b/src/execution/physical_operator.cpp
+@@ -532,13 +532,8 @@ static void AppendToCache(CachingOperatorState &state, DataChunk &source, Client
+ 				}
+ 				continue;
+ 			}
+-			// A global dictionary wraps the same entry for the producer's lifetime, so a change is a producer bug
+-			// that would desync the downstream sink layout -> fail loudly. A non-global dict rotating is normal.
+-			if (slot.entry->global_dictionary) {
+-				throw InternalException("dict-surviving cache: global dictionary column %llu changed identity "
+-				                        "after being seeded for dictionary caching",
+-				                        static_cast<uint64_t>(col_idx));
+-			}
++			// an operator above the producer may forward its global dictionary for some chunks only (a CASE branch, a
++			// spilled probe, a cross product): demote the column to flat
+ 			FlattenDictColumn(state, cache, col_idx, base);
+ 		}
+ 		// reached by originally-flat and just-demoted columns
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit 736e1d504 that use the changed code.
+// Names searched (test lines using each): Execute (268), AppendToCache (0); no SQL name matched, so SQL tests were picked by the changed files' paths
+
+// ---- test/sql/execution/physical_verify_vector.test:8-15  (uses: path:execution, path:physical)
+query II
+SELECT i, CASE WHEN i % 2 = 0 THEN NULL ELSE i::VARCHAR END
+FROM range(4) t(i)
+----
+0	NULL
+1	1
+2	NULL
+3	3
+
+// ---- test/sql/execution/physical_verify_vector.test:20-27  (uses: path:execution, path:physical)
+query II
+SELECT i, i % 2
+FROM range(4) t(i)
+----
+0	0
+1	1
+2	0
+3	1
+
+// ---- test/optimizer/eager_aggregate_execution.test:39-42  (uses: path:execution)
+statement ok
+CREATE TABLE t AS (SELECT * FROM range(8192) _(i), LATERAL (select (i*2) as j));
+
+query II
+EXPLAIN SELECT count(*), min(i), max(i) FROM t
+----
+physical_plan	<!REGEX>:.*AGGREGATE.*
+
+// ---- test/optimizer/eager_aggregate_execution.test:44-47  (uses: path:execution)
+statement ok
+CREATE TABLE t AS (SELECT * FROM range(8192) _(i), LATERAL (select (i*2) as j));
+
+query II
+EXPLAIN SELECT count(*), min(i), max(i) FROM t GROUP BY i
+----
+physical_plan	<REGEX>:.*GROUP_BY.*
+
+// ---- test/optimizer/partitioned_execution_coverage.test:28-31  (uses: path:execution)
+query II
+EXPLAIN SELECT i FROM test ORDER BY i ASC;
+----
+logical_opt	<REGEX>:.*UNION.*
+
+// ---- test/optimizer/partitioned_execution_coverage.test:33-36  (uses: path:execution)
+query II
+EXPLAIN SELECT i FROM test ORDER BY i DESC;
+----
+logical_opt	<REGEX>:.*UNION.*
+
+// ---- test/sql/aggregate/count_execution_paths.test:16-19  (uses: path:execution)
+statement ok
+CREATE TABLE count_validity AS
+SELECT i,
+       CASE
+           WHEN i < 64 THEN i
+           WHEN i < 128 THEN NULL
+           WHEN i % 2 = 0 THEN i
+           ELSE NULL
+       END AS v
+FROM range(192) t(i);
+
+query I
+SELECT count(v) FROM count_validity;
+----
+96
+
+// ---- test/sql/aggregate/count_execution_paths.test:21-29  (uses: path:execution)
+query I
+SELECT sum(c) FROM (
+    SELECT count(*) FILTER (WHERE i % 3 = 0) OVER (
+        ORDER BY i ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW
+    ) AS c
+    FROM range(10) t(i)
+);
+----
+12
+
+// ---- test/api/capi/v1/test_capi_pending.cpp:7-30  (uses: Execute)
+TEST_CASE("Test pending statements in C API", "[capi]") {
+	CAPITester tester;
+	CAPIPrepared prepared;
+	CAPIPending pending;
+	duckdb::unique_ptr<CAPIResult> result;
+
+	// open the database in in-memory mode
+	REQUIRE(tester.OpenDatabase(nullptr));
+	REQUIRE(prepared.Prepare(tester, "SELECT SUM(i) FROM range(1000000) tbl(i)"));
+	REQUIRE(pending.Pending(prepared));
+
+	while (true) {
+		auto state = pending.ExecuteTask();
+		REQUIRE(state != DUCKDB_PENDING_ERROR);
+		if (duckdb_pending_execution_is_finished(state)) {
+			break;
+		}
+	}
+
+	result = pending.Execute();
+	REQUIRE(result);
+	REQUIRE(!result->HasError());
+	REQUIRE(result->Fetch<int64_t>(0, 0) == 499999500000LL);
+}
+
+// ---- test/api/capi/v1/test_capi_pending.cpp:32-57  (uses: Execute)
+TEST_CASE("Test polling a pending statement that the workers already finished", "[capi]") {
+	// A statement whose store is retained at submission finishes without the consumer stepping it.
+	// Polling it then reports the result as ready, not as an error
+	CAPITester tester;
+	CAPIPrepared prepared;
+	CAPIPending pending;
+
+	REQUIRE(tester.OpenDatabase(nullptr));
+	REQUIRE(prepared.Prepare(tester, "CREATE TABLE polled AS SELECT i FROM range(10) t(i)"));
+	REQUIRE(pending.Pending(prepared));
+
+	// Bounded: a state that never becomes ready fails the test instead of hanging the suite
+	duckdb_pending_state state = DUCKDB_PENDING_RESULT_NOT_READY;
+	for (idx_t i = 0; i < 1000000 && state != DUCKDB_PENDING_RESULT_READY; i++) {
+		state = pending.CheckState();
+		REQUIRE(state != DUCKDB_PENDING_ERROR);
+	}
+	REQUIRE(state == DUCKDB_PENDING_RESULT_READY);
+
+	auto result = pending.Execute();
+	REQUIRE(result);
+	REQUIRE(!result->HasError());
+
+	result = tester.Query("SELECT count(*) FROM polled");
+	REQUIRE(result->Fetch<int64_t>(0, 0) == 10);
+}
+
+// ---- test/api/capi/v1/test_capi_prepared.cpp:938-962  (uses: Execute)
+	REQUIRE(result.Fetch<string>(0, 0) == "ams");
+	REQUIRE(result.Fetch<int64_t>(1, 0) == 10);
+	REQUIRE(result.Fetch<int64_t>(2, 1) == 40);
+}
+
+static void RequirePendingPivotRows(CAPIPending &pending) {
+	Deadline deadline;
+	duckdb_pending_state state;
+	while (!duckdb_pending_execution_is_finished(state = pending.ExecuteTask())) {
+		REQUIRE(!deadline.Passed());
+	}
+	REQUIRE(state == DUCKDB_PENDING_RESULT_READY);
+	RequirePivotRows(*pending.Execute());
+}
+
+TEST_CASE("Preparing a dynamic PIVOT in the C API", "[capi][expanding_statements]") {
+	CAPITester tester;
+	CAPIPrepared prepared;
+	REQUIRE(tester.OpenDatabase(nullptr));
+	CreateSales(tester);
+
+	REQUIRE(prepared.Prepare(tester, SALES_PIVOT));
+	REQUIRE(duckdb_prepared_statement_type(prepared.prepared) == DUCKDB_STATEMENT_TYPE_MULTI);
+	REQUIRE(duckdb_prepared_statement_column_count(prepared.prepared) == 1);
+	REQUIRE(duckdb_prepared_statement_column_type(prepared.prepared, 0) == DUCKDB_TYPE_INVALID);
+
+// ---- test/api/capi/v1/test_capi_profiling.cpp:270-299  (uses: Execute)
+TEST_CASE("Test profiling after throwing an error", "[capi]") {
+	CAPITester tester;
+	auto main_db = TestCreatePath("profiling_error.db");
+	REQUIRE(tester.OpenDatabase(main_db.c_str()));
+
+	auto path = TestCreatePath("profiling_error.db");
+	REQUIRE_NO_FAIL(tester.Query("ATTACH IF NOT EXISTS '" + path + "' (TYPE DUCKDB)"));
+	REQUIRE_NO_FAIL(tester.Query("CREATE TABLE profiling_error.tbl AS SELECT range AS id FROM range(10)"));
+
+	REQUIRE_NO_FAIL(tester.Query("SET enable_profiling = 'no_output'"));
+	REQUIRE_NO_FAIL(tester.Query("SET profiling_mode = 'standard'"));
+
+	CAPIPrepared prepared_q1;
+	CAPIPending pending_q1;
+	REQUIRE(prepared_q1.Prepare(tester, "SELECT * FROM profiling_error.tbl"));
+	REQUIRE(pending_q1.Pending(prepared_q1));
+	auto result = pending_q1.Execute();
+	REQUIRE(result);
+	REQUIRE(!result->HasError());
+
+	auto info = duckdb_get_profiling_info(tester.connection);
+	REQUIRE(info != nullptr);
+
+	CAPIPrepared prepared_q2;
+	REQUIRE(!prepared_q2.Prepare(tester, "SELECT * FROM profiling_error.does_not_exist"));
+	info = duckdb_get_profiling_info(tester.connection);
+	REQUIRE(info == nullptr);
+
+	tester.Cleanup();
+}
+
+// ---- test/api/test_expanding_statements.cpp:1628-1636  (uses: Execute)
+	SECTION("a PIVOT") {
+		auto result = PrepareGroup(con, SALES_PIVOT)->Execute();
+		REQUIRE_NO_FAIL(*result);
+		REQUIRE(result->GetStatementType() == StatementType::MULTI_STATEMENT);
+		REQUIRE(Names(*result) == vector<string> {"city", "2023", "2024"});
+		REQUIRE(CHECK_COLUMN(result, 0, {"ams", "rtm"}));
+		REQUIRE(CHECK_COLUMN(result, 1, {10, 30}));
+		REQUIRE(CHECK_COLUMN(result, 2, {20, 40}));
+	}
+
+# Programs to repair
+
+## gen_16.cpp (compile)
+Intent: Probes UNION ALL combining branches with caching operators and global dictionaries.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_16.cpp:16:43: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t1 AS SELECT i AS id, i % 4 AS k FROM range(2000) t(i);");
+		con.Query("CREATE TABLE t2 AS SELECT i AS k, i * 10.0 AS v FROM range(4) t(i);");
+		auto res = con.Query("SELECT count(*) FROM ((SELECT id, CASE WHEN id % 2 = 0 THEN v ELSE 0.0 END AS val FROM t1 JOIN t2 USING (k)) UNION ALL (SELECT id, 1.0 AS val FROM t1)) WHERE val > 0.0 ORDER BY 1;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			std::cout << res->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_17.cpp (compile)
+Intent: Probes a correlated or uncorrelated subquery involving cached dictionary columns.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_17.cpp:16:43: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t1 AS SELECT i AS id, i % 5 AS k FROM range(3000) t(i);");
+		con.Query("CREATE TABLE t2 AS SELECT i AS k, i * 2.0 AS v FROM range(5) t(i);");
+		auto res = con.Query("SELECT count(*) FROM (SELECT id, CASE WHEN id % 2 = 0 THEN v ELSE 0.0 END AS val FROM t1 JOIN t2 USING (k)) WHERE val IN (SELECT v FROM t2) ORDER BY 1;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			std::cout << res->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_18.cpp (compile)
+Intent: Probes explicit casting of expressions passing global dictionaries through caching operators.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_18.cpp:16:43: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t1 AS SELECT i AS id, i % 4 AS k FROM range(4000) t(i);");
+		con.Query("CREATE TABLE t2 AS SELECT i AS k, i AS v FROM range(4) t(i);");
+		auto res = con.Query("SELECT count(*) FROM (SELECT id, CAST(CASE WHEN id % 2 = 0 THEN v ELSE 0 END AS VARCHAR) AS sval FROM t1 JOIN t2 USING (k)) WHERE sval != '0' ORDER BY id;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			std::cout << res->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_19.cpp (compile)
+Intent: Probes string concatenation involving global dictionaries and operator cache demotion.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_19.cpp:17:43: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t1 AS SELECT i AS id, i % 3 AS k FROM range(3000) t(i);");
+		con.Query("CREATE TABLE t2 AS SELECT i AS k, 'text_' || i AS txt FROM range(3) t(i);");
+		auto res = con.Query(
+		    "SELECT count(*) FROM (SELECT id, CASE WHEN id % 2 = 0 THEN txt ELSE 'default' END AS combined FROM t1 JOIN t2 USING (k)) WHERE combined != 'default' ORDER BY id;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			std::cout << res->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_20.cpp (compile)
+Intent: Probes multiple chained filters exercising operator caching and chunk re-seeding.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_20.cpp:16:43: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t1 AS SELECT i AS id, i % 5 AS k FROM range(8000) t(i);");
+		con.Query("CREATE TABLE t2 AS SELECT i AS k, i * 10.0 AS val FROM range(5) t(i);");
+		auto res = con.Query("SELECT count(*) FROM (SELECT id, val, CASE WHEN id % 2 = 0 THEN val ELSE 0.0 END AS v2 FROM t1 JOIN t2 USING (k)) WHERE val > 10.0 AND v2 > 5.0 ORDER BY id;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			std::cout << res->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_21.cpp (compile)
+Intent: Probes a hash join where a CASE expression passes the build-side global dictionary through for some chunks only, triggering the operator cache demotion path.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_21.cpp:18:42: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto r1 = con.Query("CREATE TABLE positions AS SELECT i AS k, i % 10 AS day, CASE (i // 2048) % 3 WHEN 0 THEN 'EUR' WHEN 1 THEN 'USD' ELSE ['USD', 'EUR'][1 + i % 2] END AS currency FROM range(30000) t(i);");
+		if (r1->HasError()) std::cout << r1->GetError() << std::endl;
+		auto r2 = con.Query("CREATE TABLE rates AS SELECT i AS day, 1.0 + i / 100 AS fx_rate FROM range(10) t(i);");
+		if (r2->HasError()) std::cout << r2->GetError() << std::endl;
+		auto r3 = con.Query("SELECT count(*) FROM (SELECT k, CASE WHEN currency = 'USD' THEN 1.0::DOUBLE ELSE fx_rate END AS rate FROM positions JOIN rates USING (day)) tbl WHERE rate > 1.05 ORDER BY k;");
+		if (r3->HasError()) {
+			std::cout << r3->GetError() << std::endl;
+		} else {
+			std::cout << r3->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_22.cpp (compile)
+Intent: Probes an IF condition passing a global dictionary through for selective filter chunks.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_22.cpp:16:43: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE a AS SELECT i AS id, i % 5 AS grp FROM range(10000) t(i);");
+		con.Query("CREATE TABLE b AS SELECT i AS grp, i * 2.5 AS val FROM range(5) t(i);");
+		auto res = con.Query("SELECT count(*) FROM (SELECT id, IF(grp = 2, 0.0, val) AS v FROM a JOIN b USING (grp)) WHERE v > 3.0 ORDER BY id;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			std::cout << res->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_23.cpp (compile)
+Intent: Probes a CASE expression with swapped branches testing global dictionary cache demotion.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_23.cpp:16:43: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE positions AS SELECT i AS k, i % 10 AS day FROM range(10000) t(i);");
+		con.Query("CREATE TABLE rates AS SELECT i AS day, 1.0 + i AS fx_rate FROM range(10) t(i);");
+		auto res = con.Query("SELECT count(*) FROM (SELECT k, CASE WHEN day < 3 THEN fx_rate ELSE 0.0 END AS rate FROM positions JOIN rates USING (day)) WHERE rate > 0.0 ORDER BY k;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			std::cout << res->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_24.cpp (compile)
+Intent: Probes sum, min, and max aggregations over a demoted global dictionary column.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_24.cpp:16:43: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_24.cpp:16:84: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_24.cpp:16:125: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t1 AS SELECT i AS id, i % 4 AS k FROM range(5000) t(i);");
+		con.Query("CREATE TABLE t2 AS SELECT i AS k, i * 10.0 AS score FROM range(4) t(i);");
+		auto res = con.Query("SELECT sum(s), min(s), max(s) FROM (SELECT id, CASE WHEN id % 2 = 0 THEN score ELSE 0.0 END AS s FROM t1 JOIN t2 USING (k)) WHERE s >= 0.0;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			std::cout << res->GetValue(0, 0).ToString() << " " << res->GetValue(1, 0).ToString() << " " << res->GetValue(2, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_25.cpp (compile)
+Intent: Probes a GROUP BY sink consuming a demoted global dictionary column from a join-projection.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_25.cpp:17:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_25.cpp:17:92: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t1 AS SELECT i AS id, i % 3 AS k FROM range(6000) t(i);");
+		con.Query("CREATE TABLE t2 AS SELECT i AS k, 'val_' || i AS txt FROM range(3) t(i);");
+		auto res = con.Query("SELECT txt, count(*) FROM (SELECT id, CASE WHEN id % 10 = 0 THEN txt ELSE 'none' END AS txt FROM t1 JOIN t2 USING (k)) WHERE id < 500 GROUP BY txt ORDER BY txt;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			for (duckdb::idx_t i = 0; i < res->RowCount(); ++i) {
+				std::cout << res->GetValue(0, i).ToString() << ":" << res->GetValue(1, i).ToString() << std::endl;
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_26.cpp (compile)
+Intent: Probes a VARCHAR dictionary column going through operator caching and potential demotion.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_26.cpp:16:43: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE items AS SELECT i AS id, i % 5 AS cat FROM range(4000) t(i);");
+		con.Query("CREATE TABLE cats AS SELECT i AS cat, 'category_' || i AS name FROM range(5) t(i);");
+		auto res = con.Query("SELECT count(*) FROM (SELECT id, CASE WHEN id % 2 = 0 THEN name ELSE 'unknown' END AS name FROM items JOIN cats USING (cat)) WHERE id < 1000 ORDER BY id;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			std::cout << res->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_27.cpp (compile)
+Intent: Probes a query switching between two global dictionaries coming from two distinct hash joins.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_27.cpp:17:43: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t AS SELECT i AS id, i % 2 AS a, i % 3 AS b FROM range(5000) t(i);");
+		con.Query("CREATE TABLE j1 AS SELECT i AS a, 'one_' || i AS val1 FROM range(2) t(i);");
+		con.Query("CREATE TABLE j2 AS SELECT i AS b, 'two_' || i AS val2 FROM range(3) t(i);");
+		auto res = con.Query("SELECT count(*) FROM (SELECT id, CASE WHEN id % 4 = 0 THEN val1 ELSE val2 END AS combined FROM t JOIN j1 USING (a) JOIN j2 USING (b)) WHERE id < 1000 ORDER BY id;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			std::cout << res->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_28.cpp (compile)
+Intent: Probes a window function sink following a filtered caching operator with global dictionaries.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_28.cpp:16:43: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE base AS SELECT i AS id, i % 5 AS k FROM range(3000) t(i);");
+		con.Query("CREATE TABLE ref AS SELECT i AS k, i * 1.5 AS v FROM range(5) t(i);");
+		auto res = con.Query("SELECT sum(rn) FROM (SELECT id, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM (SELECT id, k, CASE WHEN id % 2 = 0 THEN v ELSE 0.0 END AS val FROM base JOIN ref USING (k)) WHERE val >= 0.0) ORDER BY 1;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			std::cout << res->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_29.cpp (compile)
+Intent: Probes an ORDER BY and LIMIT sink receiving a demoted global dictionary column.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_29.cpp:17:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t1 AS SELECT i AS id, i % 4 AS k FROM range(4000) t(i);");
+		con.Query("CREATE TABLE t2 AS SELECT i AS k, i * 10 AS score FROM range(4) t(i);");
+		auto res = con.Query("SELECT score FROM (SELECT id, CASE WHEN id % 3 = 0 THEN score ELSE -1 END AS score FROM t1 JOIN t2 USING (k)) WHERE score >= 0 ORDER BY id LIMIT 5;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			for (duckdb::idx_t i = 0; i < res->RowCount(); ++i) {
+				std::cout << res->GetValue(0, i).ToString() << std::endl;
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_30.cpp (compile)
+Intent: Probes execution with threads=1 forcing sequential processing and cache chunk cycling.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_30.cpp:17:43: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("SET threads = 1;");
+		con.Query("CREATE TABLE t1 AS SELECT i AS id, i % 10 AS k FROM range(10000) t(i);");
+		con.Query("CREATE TABLE t2 AS SELECT i AS k, i * 1.1 AS rate FROM range(10) t(i);");
+		auto res = con.Query("SELECT count(*) FROM (SELECT id, CASE WHEN id % 2 = 0 THEN rate ELSE 0.0 END AS r FROM t1 JOIN t2 USING (k)) WHERE r > 1.0 ORDER BY id;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			std::cout << res->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

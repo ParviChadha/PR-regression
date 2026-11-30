@@ -1,0 +1,159 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28654: Validate more Parquet values and metadata
+
+## Description
+Fix corrupt input handling in the Parquet reader:
+
+- Check Boolean PLAIN bounds before reading a value. A truncated page could otherwise return values from padding or read beyond the buffer.
+- Reject DELTA_BYTE_ARRAY encoding for types other than BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY, rather than passing reconstructed byte-array data to an incompatible reader.
+- Reject NULL VARIANT metadata before decoding it. A non-NULL object with NULL metadata could otherwise cause an invalid memory read.
+- Upgrade row-group column-count mismatches in `parquet_metadata()` from an `InternalException` to `DataCorruptionException`
+
+## Commit message
+Fix corrupt input handling in the Parquet reader:
+
+- Check Boolean PLAIN bounds before reading a value. A truncated page
+could otherwise return values from padding or read beyond the buffer.
+- Reject DELTA_BYTE_ARRAY encoding for types other than BYTE_ARRAY and
+FIXED_LEN_BYTE_ARRAY, rather than passing reconstructed byte-array data
+to an incompatible reader.
+- Reject NULL VARIANT metadata before decoding it. A non-NULL object
+with NULL metadata could otherwise cause an invalid memory read.
+- Upgrade row-group column-count mismatches in `parquet_metadata()` from
+an `InternalException` to `DataCorruptionException`
+
+## Discussion before merge
+- Mytherin: Thanks!
+
+## Changed functions (from changes.py)
+- duckdb::ParquetVariantIterator::GetMetadata() (public)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/common/types/variant/parquet_variant_iterator.cpp b/src/common/types/variant/parquet_variant_iterator.cpp
+index 3aca0962308..95a443da97e 100644
+--- a/src/common/types/variant/parquet_variant_iterator.cpp
++++ b/src/common/types/variant/parquet_variant_iterator.cpp
+@@ -387,7 +387,11 @@ void ParquetVariantIterator::BeginRow(idx_t row) {
+ 
+ const VariantMetadata &ParquetVariantIterator::GetMetadata() const {
+ 	if (!current_metadata) {
+-		current_metadata = make_uniq<VariantMetadata>(metadata[current_row].GetValueUnsafe());
++		auto metadata_entry = metadata[current_row];
++		if (!metadata_entry.IsValid()) {
++			throw DataCorruptionException("VARIANT metadata cannot be NULL");
++		}
++		current_metadata = make_uniq<VariantMetadata>(metadata_entry.GetValue());
+ 	}
+ 	return *current_metadata;
+ }
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit d729ed014 that use the changed code.
+// Names searched (test lines using each): GetMetadata (0); no SQL name matched, so SQL tests were picked by the changed files' paths
+
+// ---- test/optimizer/compressed_materialization_variant.test:59-62  (uses: path:variant)
+query II
+EXPLAIN (FORMAT yaml) SELECT v FROM tv ORDER BY payload
+----
+logical_opt	<REGEX>:.*AS VARIANT.*
+
+// ---- test/optimizer/compressed_materialization_variant.test:64-72  (uses: path:variant)
+query I
+SELECT v FROM tv ORDER BY payload LIMIT 6
+----
+0
+1
+2
+3
+NULL
+5
+
+// ---- test/optimizer/pushdown/join_filter_pushdown_cast_variant.test:61-64  (uses: path:variant)
+statement ok
+CREATE TABLE build_direct_variant AS SELECT b::VARIANT AS b FROM (VALUES (10), (20), (30), (50)) t(b);
+
+query II
+EXPLAIN ANALYZE SELECT COUNT(*) FROM probe_direct_variant JOIN build_direct_variant ON probe_direct_variant.a = build_direct_variant.b;
+----
+analyzed_plan	<REGEX>:.*Dynamic Filters.*
+
+// ---- test/optimizer/pushdown/join_filter_pushdown_cast_variant.test:66-69  (uses: path:variant)
+statement ok
+CREATE TABLE build_direct_variant AS SELECT b::VARIANT AS b FROM (VALUES (10), (20), (30), (50)) t(b);
+
+query I
+SELECT COUNT(*) FROM probe_direct_variant JOIN build_direct_variant ON probe_direct_variant.a = build_direct_variant.b;
+----
+4
+
+// ---- test/sql/aggregate/variant/variant_group_object.test:6-9  (uses: path:variant)
+query I
+select variant_group_object('duck', 'goose'::VARIANT);
+----
+{'duck': goose}
+
+// ---- test/sql/aggregate/variant/variant_group_object.test:11-14  (uses: path:variant)
+query I
+select variant_group_object('duck', NULL::VARIANT);
+----
+{'duck': NULL}
+
+// ---- test/sql/aggregate/variant/variant_group_object_fallible.test:32-37  (uses: path:variant)
+query I rowsort
+SELECT variant_group_object(k, v::VARIANT) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW)
+FROM (VALUES ('a', 1), ('b', 2)) t(k, v);
+----
+{'a': 1}
+{'b': 2}
+
+// ---- test/sql/aggregate/variant/variant_group_object_fallible.test:44-47  (uses: path:variant)
+query I
+SELECT variant_group_object(k, v::VARIANT) FROM (VALUES ('a', 1), ('b', 2)) t(k, v);
+----
+{'a': 1, 'b': 2}
+
+# Task
+Write 20 test programs for this pull request. Return JSON with a "tests" array; each item has "name" (short snake_case), "intent" (one sentence: what behavior it probes) and "code" (the complete C++ program).

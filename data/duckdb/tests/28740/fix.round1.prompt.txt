@@ -1,0 +1,817 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28740: Read v1.x plans of struct_pack whose field lost its alias
+
+## Description
+A plan that DuckDB versions before 2.0 serialized for a struct with a `count(*)` field in a correlated subquery, for example `SELECT x, (SELECT {'y': t.y, 'n': count(*), 'b': t.b} FROM o WHERE o.k = t.x) FROM t`, no longer deserializes: "Failed to find function struct_pack(VARCHAR,BIGINT,BOOLEAN)", which "takes no positional arguments".
+
+Plans written before v2.0.0 carry the argument names of `struct_pack` only as the aliases of its arguments, and `RestoreNamesFromAliases` takes the names from the trailing aliases, stopping at the first argument without one. v1.x decorrelation (`RewriteCountAggregates`) replaces the reference to the count with `CASE WHEN x IS NULL THEN 0 ELSE x END` without keeping the reference's alias, so that argument has none and the arguments before it stay positional.
+
+The fields of the recorded STRUCT return type are the argument names of a v1.x `struct_pack`, so for a function that takes only keyword arguments and returns a STRUCT with one field per argument, this takes the names from the return type. The new `struct_pack_count_subquery` case was serialized by v1.5.6.
+
+This is a regression for plans written by v1.x, could it get the `backport v2.0-cyanoptera` label?
+
+## Commit message
+A plan that DuckDB versions before 2.0 serialized for a struct with a
+`count(*)` field in a correlated subquery, for example `SELECT x,
+(SELECT {'y': t.y, 'n': count(*), 'b': t.b} FROM o WHERE o.k = t.x) FROM
+t`, no longer deserializes: "Failed to find function
+struct_pack(VARCHAR,BIGINT,BOOLEAN)", which "takes no positional
+arguments".
+
+Plans written before v2.0.0 carry the argument names of `struct_pack`
+only as the aliases of its arguments, and `RestoreNamesFromAliases`
+takes the names from the trailing aliases, stopping at the first
+argument without one. v1.x decorrelation (`RewriteCountAggregates`)
+replaces the reference to the count with `CASE WHEN x IS NULL THEN 0
+ELSE x END` without keeping the reference's alias, so that argument has
+none and the arguments before it stay positional.
+
+The fields of the recorded STRUCT return type are the argument names of
+a v1.x `struct_pack`, so for a function that takes only keyword
+arguments and returns a STRUCT with one field per argument, this takes
+the names from the return type. The new `struct_pack_count_subquery`
+case was serialized by v1.5.6.
+
+This is a regression for plans written by v1.x, could it get the
+`backport v2.0-cyanoptera` label?
+
+## Discussion before merge
+- Mytherin: Thanks!
+
+## Changed functions (from changes.py)
+- duckdb::FunctionSerializer::Deserialize(Deserializer &, CatalogType, vector<unique_ptr<Expression>> &, LogicalType) (public)
+- duckdb::FunctionSerializer::RestoreNamesFromAliases(const FUNCTION_SET &, const vector<unique_ptr<Expression>> &, const LogicalType &, idx_t &, vector<Identifier> &) (public)
+- duckdb::FunctionSerializer::RestoreNamesFromAliases(const FUNCTION_SET &, const vector<unique_ptr<Expression>> &, idx_t &, vector<Identifier> &) (public)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/include/duckdb/function/function_serialization.hpp b/src/include/duckdb/function/function_serialization.hpp
+index ae7ad0b9536..9db57431ba7 100644
+--- a/src/include/duckdb/function/function_serialization.hpp
++++ b/src/include/duckdb/function/function_serialization.hpp
+@@ -335,7 +335,8 @@ public:
+ 	//! a trailing alias there is a genuine alias, not an argument name.
+ 	template <class FUNCTION_SET>
+ 	static void RestoreNamesFromAliases(const FUNCTION_SET &functions, const vector<unique_ptr<Expression>> &children,
+-	                                    idx_t &positional_count, vector<Identifier> &named_arguments) {
++	                                    const LogicalType &return_type, idx_t &positional_count,
++	                                    vector<Identifier> &named_arguments) {
+ 		bool takes_named = false;
+ 		idx_t standard_count = 0;
+ 		for (auto &function : functions.functions) {
+@@ -349,6 +350,15 @@ public:
+ 		if (!takes_named || children.size() != positional_count) {
+ 			return;
+ 		}
++		// the fields of a v1.x struct_pack are its argument names, also where a rewrite dropped an argument's alias
++		if (standard_count == 0 && return_type.id() == LogicalTypeId::STRUCT &&
++		    StructType::GetChildCount(return_type) == children.size()) {
++			for (idx_t i = 0; i < children.size(); i++) {
++				named_arguments.push_back(StructType::GetChildName(return_type, i));
++			}
++			positional_count = 0;
++			return;
++		}
+ 		idx_t named_offset = children.size();
+ 		while (named_offset > standard_count && !children[named_offset - 1]->GetAlias().empty()) {
+ 			named_offset--;
+@@ -417,7 +427,7 @@ public:
+ 			const bool argument_names_serialized = positional_count != 0;
+ 			positional_count = arguments.size();
+ 			if (!argument_names_serialized) {
+-				RestoreNamesFromAliases(functions, children, positional_count, named_arguments);
++				RestoreNamesFromAliases(functions, children, return_type, positional_count, named_arguments);
+ 			}
+ 		}
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit 1d050a840 that use the changed code.
+// Names searched (test lines using each): Deserialize (4), RestoreNamesFromAliases (0), struct_pack (242)
+
+// ---- test/serialize/vector_deserialize_test.cpp:12-36  (uses: Deserialize)
+static unique_ptr<Vector> DeserializeVectorReturn(const LogicalType &type, idx_t count, FUNC write) {
+	Allocator allocator;
+	MemoryStream stream(allocator);
+	BinarySerializer serializer(stream);
+	serializer.Begin();
+	write(serializer);
+	serializer.End();
+	stream.Rewind();
+
+	BinaryDeserializer deserializer(stream);
+	deserializer.Begin();
+	auto result = make_uniq<Vector>(type, MaxValue<idx_t>(count, STANDARD_VECTOR_SIZE));
+	result->Deserialize(deserializer, count);
+	deserializer.End();
+	return result;
+}
+
+//! Deserializes a vector of the given type from data written by write
+template <class FUNC>
+static void DeserializeVector(const LogicalType &type, idx_t count, FUNC write) {
+	DeserializeVectorReturn(type, count, write);
+}
+
+static void WriteFlatHeader(Serializer &serializer, VectorType vector_type = VectorType::FLAT_VECTOR) {
+	serializer.WriteProperty(90, "vector_type", vector_type);
+
+// ---- test/common/test_lazy_vector.cpp:272-287  (uses: Deserialize)
+	SECTION("Empty serialization needs no payload") {
+		MemoryStream stream(Allocator::DefaultAllocator());
+		BinarySerializer serializer(stream);
+		serializer.Begin();
+		source.Serialize(serializer);
+		serializer.End();
+		REQUIRE(allocations.allocations == 0);
+		stream.Rewind();
+		BinaryDeserializer deserializer(stream);
+		deserializer.Begin();
+		Vector result(source.GetType());
+		result.Deserialize(deserializer, 0);
+		deserializer.End();
+		REQUIRE(result.size() == 0);
+		REQUIRE(result.GetType() == source.GetType());
+	}
+
+// ---- test/extension/loadable_extension_optimizer_demo.cpp:119-143  (uses: Deserialize)
+			idx_t chunk_len;
+			ReadChecked(sockfd, &chunk_len, sizeof(idx_t));
+			auto buffer = malloc(chunk_len);
+			D_ASSERT(buffer);
+			ReadChecked(sockfd, buffer, chunk_len);
+
+			MemoryStream source(data_ptr_cast(buffer), chunk_len);
+			DataChunk chunk;
+
+			BinaryDeserializer deserializer(source);
+
+			deserializer.Begin();
+			chunk.Deserialize(deserializer);
+			deserializer.End();
+			chunk_collection->Initialize(chunk.GetTypes());
+			chunk_collection->Append(chunk);
+			free(buffer);
+		}
+
+		auto types = chunk_collection->Types();
+		plan = make_uniq<LogicalColumnDataGet>(TableIndex(0), types, std::move(chunk_collection));
+
+		len = 0;
+		(void)len;
+		WriteChecked(sockfd, &len, sizeof(idx_t));
+
+// ---- test/sql_export/sql_export_expression_functions.cpp:681-719  (uses: Deserialize)
+TEST_CASE("Function deserialization restores enclosing context after callback exceptions",
+          "[sql_export][serialization]") {
+	DuckDB db;
+	Connection connection(db);
+	ExtensionLoader loader(*db.instance, "sql_export_deserialization_context");
+	ScalarFunction function("throwing_deserializer", {LogicalType::INTEGER}, LogicalType::INTEGER,
+	                        ScalarFunction::NopFunction);
+	function.SetSerializeCallback([](Serializer &, const optional_ptr<FunctionData>, const BoundScalarFunction &) {});
+	function.SetDeserializeCallback([](Deserializer &deserializer, BoundScalarFunction &) -> unique_ptr<FunctionData> {
+		REQUIRE(deserializer.Get<const LogicalType &>() == LogicalType::INTEGER);
+		auto &children = deserializer.Get<const const_expression_list_t &>();
+		REQUIRE(children.size() == 1);
+		REQUIRE(children[0].get().GetReturnType() == LogicalType::INTEGER);
+		throw InvalidInputException("Synthetic deserialization failure");
+	});
+	loader.RegisterFunction(std::move(function));
+	connection.BeginTransaction();
+	auto plan = BindExportQuery(connection, "SELECT throwing_deserializer(7::INTEGER)");
+	auto expression = FindExpression(*plan, [](const Expression &candidate) {
+		return candidate.GetExpressionType() == ExpressionType::BOUND_FUNCTION;
+	});
+	REQUIRE(expression);
+	MemoryStream stream(Allocator::Get(*connection.context));
+	BinarySerializer::Serialize(*expression, stream);
+	stream.Rewind();
+	BinaryDeserializer deserializer(stream);
+	bound_parameter_map_t parameters;
+	deserializer.Set<ClientContext &>(*connection.context);
+	deserializer.Set<bound_parameter_map_t &>(parameters);
+	const LogicalType enclosing_type = LogicalType::VARCHAR;
+	auto enclosing_child = Constant(Value::BIGINT(42));
+	const const_expression_list_t enclosing_children {*enclosing_child};
+	deserializer.Set<const LogicalType &>(enclosing_type);
+	deserializer.Set<const const_expression_list_t &>(enclosing_children);
+	REQUIRE_THROWS_AS(deserializer.Deserialize<Expression>(), InvalidInputException);
+	REQUIRE(&deserializer.Get<const LogicalType &>() == &enclosing_type);
+	REQUIRE(&deserializer.Get<const const_expression_list_t &>() == &enclosing_children);
+	connection.Rollback();
+}
+
+// ---- test/common/test_cast_struct.test:5-8  (uses: struct_pack)
+statement error
+SELECT struct_pack(b => 42)::STRUCT(a INT);
+----
+<REGEX>:Binder Error.*STRUCT to STRUCT cast must have at least one matching member.*
+
+// ---- test/common/test_cast_struct.test:10-13  (uses: struct_pack)
+statement error
+SELECT struct_extract(struct_pack(b => 42)::STRUCT(a INT), 'a');
+----
+<REGEX>:Binder Error.*STRUCT to STRUCT cast must have at least one matching member.*
+
+// ---- test/fuzzer/pedro/returning_clause_with_rowid.test:54-55  (uses: struct_pack)
+statement ok
+select struct_pack(row_id := 42);
+
+// ---- test/issues/general/test_21492.test:56-60  (uses: struct_pack)
+# folding is semantics-preserving for struct_pack that is not a table subscript
+query I
+SELECT struct_extract(struct_pack(a := 40, b := 2), 'a')
+----
+40
+
+// ---- test/issues/general/test_21492.test:62-65  (uses: struct_pack)
+query I
+SELECT struct_pack(a := 40, b := 2)['b']
+----
+2
+
+// ---- test/issues/general/test_2416.test:158-159  (uses: struct_pack)
+statement ok
+CREATE MACRO my_specific_struct_extract(field) AS struct_pack(a => 1, b => 2, c => 3, d => 4)[field]
+
+// ---- test/optimizer/materialized_cte_sibling_column_pruning.test:25-43  (uses: struct_pack)
+statement ok
+CREATE TABLE v(id INTEGER PRIMARY KEY);
+
+statement ok
+INSERT INTO v VALUES (1), (2), (3), (4);
+
+query II
+EXPLAIN SELECT b.value
+FROM (SELECT id AS k, 0 AS domain FROM v) a
+JOIN LATERAL (
+    WITH t AS MATERIALIZED (SELECT a.k AS n)
+    SELECT n FROM t
+) q ON true
+JOIN (
+    SELECT b.k, b.domain, b.value
+    FROM (
+        SELECT id AS k, 0 AS domain,
+               struct_pack(id := id) AS unused_payload,
+               id AS value
+        FROM v
+    ) b
+) b ON b.k = q.n AND b.domain IS NOT DISTINCT FROM a.domain
+WHERE a.k = 1;
+----
+logical_opt	<!REGEX>:.*unused_payload.*
+
+// ---- test/sql/order/test_limit_percent.test:217-220  (uses: struct_pack)
+query T
+SELECT STRUCT_PACK(a := 42, b := 43)
+----
+{'a': 42, 'b': 43}
+
+# Programs to repair
+
+## gen_01.cpp (compile)
+Intent: Tests basic creation and string representation of a simple struct pack with named arguments.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_01.cpp:10:15: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+10 |       duckdb::Printf("Error: %n", result->GetError().c_str());
+gen_01.cpp:13:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_01.cpp:13:40: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_01.cpp:17:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  try {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT struct_pack(a := 42, b := 'hello') ORDER BY 1");
+    if (result->HasError()) {
+      duckdb::Printf("Error: %s\n", result->GetError().c_str());
+    } else {
+      for (duckdb::idx_t i = 0; i < result->RowCount(); i++) {
+        duckdb::Printf("%s\n", result->GetValue(0, i).ToString().c_str());
+      }
+    }
+  } catch (const std::exception &e) {
+    duckdb::Printf("Exception: %s\n", e.what());
+  }
+  return 0;
+}
+```
+
+## gen_02.cpp (compile)
+Intent: Tests struct_pack containing nested structs and mixed types.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_02.cpp:10:15: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+10 |       duckdb::Printf("Error: %n", result->GetError().c_str());
+gen_02.cpp:13:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_02.cpp:13:40: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_02.cpp:17:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  try {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT struct_pack(x := struct_pack(p := 1), y := [1, 2, 3]) ORDER BY 1");
+    if (result->HasError()) {
+      duckdb::Printf("Error: %s\n", result->GetError().c_str());
+    } else {
+      for (duckdb::idx_t i = 0; i < result->RowCount(); i++) {
+        duckdb::Printf("%s\n", result->GetValue(0, i).ToString().c_str());
+      }
+    }
+  } catch (const std::exception &e) {
+    duckdb::Printf("Exception: %s\n", e.what());
+  }
+  return 0;
+}
+```
+
+## gen_03.cpp (compile)
+Intent: Tests behavior when constructing an empty or single-element struct via struct_pack.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_03.cpp:10:15: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+10 |       duckdb::Printf("Error: %n", result->GetError().c_str());
+gen_03.cpp:13:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_03.cpp:13:40: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_03.cpp:17:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  try {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT struct_pack(single_elem := 99.99) ORDER BY 1");
+    if (result->HasError()) {
+      duckdb::Printf("Error: %s\n", result->GetError().c_str());
+    } else {
+      for (duckdb::idx_t i = 0; i < result->RowCount(); i++) {
+        duckdb::Printf("%s\n", result->GetValue(0, i).ToString().c_str());
+      }
+    }
+  } catch (const std::exception &e) {
+    duckdb::Printf("Exception: %s\n", e.what());
+  }
+  return 0;
+}
+```
+
+## gen_04.cpp (compile)
+Intent: Probes a correlated subquery containing a struct_pack with count(*) and nullable fields, mirroring the PR description.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_04.cpp:14:15: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+14 |       duckdb::Printf("Error: %n", result->GetError().c_str());
+gen_04.cpp:17:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_04.cpp:17:57: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_04.cpp:17:100: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_04.cpp:21:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  try {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("CREATE TABLE t(x INT, y VARCHAR, b BOOLEAN);");
+    con.Query("CREATE TABLE o(k INT, val INT);");
+    con.Query("INSERT INTO t VALUES (1, 'hello', true), (2, 'world', false);");
+    con.Query("INSERT INTO o VALUES (1, 10), (1, 20), (2, 30);");
+    auto result = con.Query("SELECT x, (SELECT struct_pack(y := t.y, n := count(*), b := t.b) FROM o WHERE o.k = t.x) FROM t ORDER BY x;");
+    if (result->HasError()) {
+      duckdb::Printf("Error: %s\n", result->GetError().c_str());
+    } else {
+      for (duckdb::idx_t i = 0; i < result->RowCount(); i++) {
+        duckdb::Printf("Row %lu: %s | %s\n", i, result->GetValue(0, i).ToString().c_str(), result->GetValue(1, i).ToString().c_str());
+      }
+    }
+  } catch (const std::exception &e) {
+    duckdb::Printf("Exception: %s\n", e.what());
+  }
+  return 0;
+}
+```
+
+## gen_05.cpp (compile)
+Intent: Exercises struct field resolution when an argument lacks an explicit alias but matches return type shape.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_05.cpp:10:15: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+10 |       duckdb::Printf("Error: %n", result->GetError().c_str());
+gen_05.cpp:13:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_05.cpp:13:40: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_05.cpp:17:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  try {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT CAST(struct_pack(42, 'test') AS STRUCT(a INT, b VARCHAR)) ORDER BY 1;");
+    if (result->HasError()) {
+      duckdb::Printf("Error: %s\n", result->GetError().c_str());
+    } else {
+      for (duckdb::idx_t i = 0; i < result->RowCount(); i++) {
+        duckdb::Printf("%s\n", result->GetValue(0, i).ToString().c_str());
+      }
+    }
+  } catch (const std::exception &e) {
+    duckdb::Printf("Exception: %s\n", e.what());
+  }
+  return 0;
+}
+```
+
+## gen_06.cpp (compile)
+Intent: Tests struct_pack handling of NULL values within named arguments.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_06.cpp:10:15: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+10 |       duckdb::Printf("Error: %n", result->GetError().c_str());
+gen_06.cpp:13:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_06.cpp:13:40: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_06.cpp:17:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  try {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT struct_pack(a := NULL::INTEGER, b := 'present') ORDER BY 1;");
+    if (result->HasError()) {
+      duckdb::Printf("Error: %s\n", result->GetError().c_str());
+    } else {
+      for (duckdb::idx_t i = 0; i < result->RowCount(); i++) {
+        duckdb::Printf("%s\n", result->GetValue(0, i).ToString().c_str());
+      }
+    }
+  } catch (const std::exception &e) {
+    duckdb::Printf("Exception: %s\n", e.what());
+  }
+  return 0;
+}
+```
+
+## gen_07.cpp (compile)
+Intent: Tests struct_pack with a larger number of fields to ensure scalability and proper positional/named mapping.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_07.cpp:10:15: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+10 |       duckdb::Printf("Error: %n", result->GetError().c_str());
+gen_07.cpp:13:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_07.cpp:13:40: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_07.cpp:17:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  try {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT struct_pack(f1 := 1, f2 := 2, f3 := 3, f4 := 4, f5 := 5, f6 := 6) ORDER BY 1;");
+    if (result->HasError()) {
+      duckdb::Printf("Error: %s\n", result->GetError().c_str());
+    } else {
+      for (duckdb::idx_t i = 0; i < result->RowCount(); i++) {
+        duckdb::Printf("%s\n", result->GetValue(0, i).ToString().c_str());
+      }
+    }
+  } catch (const std::exception &e) {
+    duckdb::Printf("Exception: %s\n", e.what());
+  }
+  return 0;
+}
+```
+
+## gen_08.cpp (compile)
+Intent: Extracts individual fields from a created struct_pack and verifies outputs.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_08.cpp:10:15: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+10 |       duckdb::Printf("Error: %n", result->GetError().c_str());
+gen_08.cpp:13:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_08.cpp:13:40: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_08.cpp:17:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  try {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT struct_extract(struct_pack(alpha := 100, beta := 'xyz'), 'beta') ORDER BY 1;");
+    if (result->HasError()) {
+      duckdb::Printf("Error: %s\n", result->GetError().c_str());
+    } else {
+      for (duckdb::idx_t i = 0; i < result->RowCount(); i++) {
+        duckdb::Printf("%s\n", result->GetValue(0, i).ToString().c_str());
+      }
+    }
+  } catch (const std::exception &e) {
+    duckdb::Printf("Exception: %s\n", e.what());
+  }
+  return 0;
+}
+```
+
+## gen_09.cpp (compile)
+Intent: Tests bracket subscript access on struct_pack expressions.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_09.cpp:10:15: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+10 |       duckdb::Printf("Error: %n", result->GetError().c_str());
+gen_09.cpp:13:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_09.cpp:13:40: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_09.cpp:17:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  try {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT struct_pack(foo := 55, bar := 66)['foo'] ORDER BY 1;");
+    if (result->HasError()) {
+      duckdb::Printf("Error: %s\n", result->GetError().c_str());
+    } else {
+      for (duckdb::idx_t i = 0; i < result->RowCount(); i++) {
+        duckdb::Printf("%s\n", result->GetValue(0, i).ToString().c_str());
+      }
+    }
+  } catch (const std::exception &e) {
+    duckdb::Printf("Exception: %s\n", e.what());
+  }
+  return 0;
+}
+```
+
+## gen_10.cpp (compile)
+Intent: Tests struct_pack populated with computed arithmetic and string expressions.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_10.cpp:10:15: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+10 |       duckdb::Printf("Error: %n", result->GetError().c_str());
+gen_10.cpp:13:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_10.cpp:13:40: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_10.cpp:17:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  try {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT struct_pack(sum_val := 10 + 20, concat_val := 'a' || 'b') ORDER BY 1;");
+    if (result->HasError()) {
+      duckdb::Printf("Error: %s\n", result->GetError().c_str());
+    } else {
+      for (duckdb::idx_t i = 0; i < result->RowCount(); i++) {
+        duckdb::Printf("%s\n", result->GetValue(0, i).ToString().c_str());
+      }
+    }
+  } catch (const std::exception &e) {
+    duckdb::Printf("Exception: %s\n", e.what());
+  }
+  return 0;
+}
+```
+
+## gen_11.cpp (compile)
+Intent: Tests struct_pack referencing columns directly from a table scan.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_11.cpp:12:15: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+12 |       duckdb::Printf("Error: %n", result->GetError().c_str());
+gen_11.cpp:15:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_11.cpp:15:52: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_11.cpp:19:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  try {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("CREATE TABLE items(id INT, name VARCHAR);");
+    con.Query("INSERT INTO items VALUES (1, 'pencil'), (2, 'eraser');");
+    auto result = con.Query("SELECT struct_pack(i := id, n := name) FROM items ORDER BY id;");
+    if (result->HasError()) {
+      duckdb::Printf("Error: %s\n", result->GetError().c_str());
+    } else {
+      for (duckdb::idx_t i = 0; i < result->RowCount(); i++) {
+        duckdb::Printf("Row %lu: %s\n", i, result->GetValue(0, i).ToString().c_str());
+      }
+    }
+  } catch (const std::exception &e) {
+    duckdb::Printf("Exception: %s\n", e.what());
+  }
+  return 0;
+}
+```
+
+## gen_12.cpp (compile)
+Intent: Tests aggregate count query scenario that undergoes internal expression rewriting without explicit field aliases.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_12.cpp:14:15: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+14 |       duckdb::Printf("Error: %n", result->GetError().c_str());
+gen_12.cpp:17:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_12.cpp:17:57: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_12.cpp:17:100: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_12.cpp:21:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  try {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("CREATE TABLE groups(gid INT);");
+    con.Query("CREATE TABLE members(gid INT);");
+    con.Query("INSERT INTO groups VALUES (1), (2);");
+    con.Query("INSERT INTO members VALUES (1), (1), (2);");
+    auto result = con.Query("SELECT gid, (SELECT count(*) FROM members WHERE members.gid = groups.gid) FROM groups ORDER BY gid;");
+    if (result->HasError()) {
+      duckdb::Printf("Error: %s\n", result->GetError().c_str());
+    } else {
+      for (duckdb::idx_t i = 0; i < result->RowCount(); i++) {
+        duckdb::Printf("Row %lu: %s | %s\n", i, result->GetValue(0, i).ToString().c_str(), result->GetValue(1, i).ToString().c_str());
+      }
+    }
+  } catch (const std::exception &e) {
+    duckdb::Printf("Exception: %s\n", e.what());
+  }
+  return 0;
+}
+```
+
+## gen_13.cpp (compile)
+Intent: Tests behavior and error reporting when mixing named and unnamed or incorrect argument styles in struct_pack.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_13.cpp:10:15: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+10 |       duckdb::Printf("Error caught successfully: %n", result->GetError().c_str());
+gen_13.cpp:12:15: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_13.cpp:15:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  try {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT struct_pack(1, 2);");
+    if (result->HasError()) {
+      duckdb::Printf("Error caught successfully: %s\n", result->GetError().c_str());
+    } else {
+      duckdb::Printf("Unexpected success\n");
+    }
+  } catch (const std::exception &e) {
+    duckdb::Printf("Exception: %s\n", e.what());
+  }
+  return 0;
+}
+```
+
+## gen_14.cpp (compile)
+Intent: Tests casting struct_pack output to a structural type with incompatible field names or types.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_14.cpp:10:15: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+10 |       duckdb::Printf("Cast error caught: %n", result->GetError().c_str());
+gen_14.cpp:12:15: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_14.cpp:15:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  try {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT struct_pack(a := 1)::STRUCT(b VARCHAR);");
+    if (result->HasError()) {
+      duckdb::Printf("Cast error caught: %s\n", result->GetError().c_str());
+    } else {
+      duckdb::Printf("Unexpected cast success\n");
+    }
+  } catch (const std::exception &e) {
+    duckdb::Printf("Exception: %s\n", e.what());
+  }
+  return 0;
+}
+```
+
+## gen_15.cpp (compile)
+Intent: Tests case sensitivity handling in struct field names created by struct_pack.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_15.cpp:8:66: error: inconsistent user-defined literal suffixes ‘A’ and ‘b’ in string literal
+gen_15.cpp:8:76: error: unable to find string literal operator ‘operator""A’ with ‘const char [66]’, ‘long unsigned int’ arguments
+gen_15.cpp:10:15: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+10 |       duckdb::Printf("Error: %n", result->GetError().c_str());
+gen_15.cpp:13:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_15.cpp:17:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  try {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT struct_extract(struct_pack("A" := 1, "b" := 2), 'A') ORDER BY 1;");
+    if (result->HasError()) {
+      duckdb::Printf("Error: %s\n", result->GetError().c_str());
+    } else {
+      for (duckdb::idx_t i = 0; i < result->RowCount(); i++) {
+        duckdb::Printf("%s\n", result->GetValue(0, i).ToString().c_str());
+      }
+    }
+  } catch (const std::exception &e) {
+    duckdb::Printf("Exception: %s\n", e.what());
+  }
+  return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

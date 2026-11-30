@@ -1,0 +1,420 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28716: Cap the estimate of a pushed down partial aggregate by its input and group domains
+
+## Description
+Partial aggregate pushdown gives the new lower aggregate the estimate of the aggregate above the join. That estimate is often the join estimate itself, and it can exceed the lower aggregate's own input. The build side optimizer then sees a huge aggregate and builds the other side of the join instead.
+
+Example, TPC-H q10 at SF3000:
+- The lower `GROUP BY o_custkey` has 63M groups but was estimated at 1385M rows.
+- So all 450M customer rows were built without a runtime filter.
+- The top join took 156 instead of 24 thread-seconds.
+
+The lower aggregate's estimate is now capped at both its input estimate and the product of the current domains of its groups. The cap never raises an estimate.
+
+At SF1000 the only plan change is the build side of one join in TPC-DS q74. The q10 case shows up with filter selectivity sampling (#28664), whose estimates make the original estimate larger than the input.
+
+## Commit message
+Partial aggregate pushdown gives the new lower aggregate the estimate of
+the aggregate above the join. That estimate is often the join estimate
+itself, and it can exceed the lower aggregate's own input. The build
+side optimizer then sees a huge aggregate and builds the other side of
+the join instead.
+
+Example, TPC-H q10 at SF3000:
+- The lower `GROUP BY o_custkey` has 63M groups but was estimated at
+1385M rows.
+- So all 450M customer rows were built without a runtime filter.
+- The top join took 156 instead of 24 thread-seconds.
+
+The lower aggregate's estimate is now capped at both its input estimate
+and the product of the current domains of its groups. The cap never
+raises an estimate.
+
+At SF1000 the only plan change is the build side of one join in TPC-DS
+q74. The q10 case shows up with filter selectivity sampling (#28664),
+whose estimates make the original estimate larger than the input.
+
+## Discussion before merge
+- lnkuiper: Thanks!
+
+## Changed functions (from changes.py)
+- duckdb::PartialAggregatePushdown::TryPushdownAggregate(unique_ptr<LogicalOperator> &) (private); reached from the public API through: duckdb::PartialAggregatePushdown::VisitOperator(unique_ptr<LogicalOperator> &)
+- duckdb::CapLowerAggregateCardinality(ClientContext &, LogicalAggregate &) (private); reached from the public API through: duckdb::PartialAggregatePushdown::VisitOperator(unique_ptr<LogicalOperator> &)
+- duckdb::CreateLowerAggregate(ClientContext &, LogicalAggregate &, LogicalComparisonJoin &, PartialAggregatePushdownInfo &, vector<unique_ptr<Expression>>) (private); reached from the public API through: duckdb::PartialAggregatePushdown::VisitOperator(unique_ptr<LogicalOperator> &)
+- duckdb::CreateLowerAggregate(LogicalAggregate &, LogicalComparisonJoin &, PartialAggregatePushdownInfo &, vector<unique_ptr<Expression>>) (private); reached from the public API through: duckdb::PartialAggregatePushdown::VisitOperator(unique_ptr<LogicalOperator> &)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/optimizer/partial_aggregate_pushdown.cpp b/src/optimizer/partial_aggregate_pushdown.cpp
+index 5d7b127d4a9..c476886f961 100644
+--- a/src/optimizer/partial_aggregate_pushdown.cpp
++++ b/src/optimizer/partial_aggregate_pushdown.cpp
+@@ -498,7 +498,32 @@ static bool BindPushdownAggregates(ClientContext &context, LogicalAggregate &agg
+ 	return true;
+ }
+ 
+-static unique_ptr<LogicalAggregate> CreateLowerAggregate(LogicalAggregate &aggr, LogicalComparisonJoin &join,
++//! The lower aggregate has at most one row per input row and per combination of its group values
++static void CapLowerAggregateCardinality(ClientContext &context, LogicalAggregate &lower_aggr) {
++	auto &input = *lower_aggr.children[0];
++	if (!input.has_estimated_cardinality) {
++		return;
++	}
++	auto cardinality = input.estimated_cardinality;
++	if (lower_aggr.has_estimated_cardinality) {
++		cardinality = MinValue(cardinality, lower_aggr.estimated_cardinality);
++	}
++	idx_t group_count = 1;
++	for (auto &group : lower_aggr.groups) {
++		ColumnBinding binding;
++		auto stats = GetColumnBinding(*group, binding) ? GetBaseColumnStatistics(context, input, binding) : nullptr;
++		auto distinct_count = stats ? stats->GetDistinctCount() : 0;
++		if (distinct_count == 0 || group_count > cardinality / distinct_count) {
++			group_count = cardinality;
++			break;
++		}
++		group_count *= distinct_count;
++	}
++	lower_aggr.SetEstimatedCardinality(MinValue(cardinality, group_count));
++}
++
++static unique_ptr<LogicalAggregate> CreateLowerAggregate(ClientContext &context, LogicalAggregate &aggr,
++                                                         LogicalComparisonJoin &join,
+                                                          PartialAggregatePushdownInfo &info,
+                                                          vector<unique_ptr<Expression>> lower_aggregates) {
+ 	auto lower_aggr =
+@@ -507,6 +532,7 @@ static unique_ptr<LogicalAggregate> CreateLowerAggregate(LogicalAggregate &aggr,
+ 	lower_aggr->children.push_back(std::move(join.children[info.aggregate_side]));
+ 	lower_aggr->ResolveOperatorTypes();
+ 	CopyCardinality(*lower_aggr, aggr);
++	CapLowerAggregateCardinality(context, *lower_aggr);
+ 	return lower_aggr;
+ }
+ 
+@@ -1224,7 +1250,7 @@ bool PartialAggregatePushdown::TryPushdownAggregate(unique_ptr<LogicalOperator>
+ 		return false;
+ 	}
+ 
+-	auto lower_aggr = CreateLowerAggregate(*aggr, *join, info, std::move(lower_aggregates));
++	auto lower_aggr = CreateLowerAggregate(optimizer.context, *aggr, *join, info, std::move(lower_aggregates));
+ 	auto new_join = CreateJoin(*join, info, std::move(lower_aggr));
+ 	auto upper_aggr = CreateUpperAggregate(*aggr, std::move(new_join), info, std::move(upper_aggregates));
+ 	auto final_projection =
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit 993183469 that use the changed code.
+// Names searched (test lines using each): VisitOperator (17), TryPushdownAggregate (0), CapLowerAggregateCardinality (0), CreateLowerAggregate (0); no SQL name matched, so SQL tests were picked by the changed files' paths
+
+// ---- test/optimizer/partial_aggregate_pushdown.test:26-33  (uses: path:optimizer, path:partial, path:pushdown)
+statement ok
+CREATE TABLE fact AS SELECT
+  i % 1000 AS dim_key,
+  (i * 17) % 100 AS measure
+FROM range(100000) _(i);
+
+statement ok
+CREATE TABLE dim AS SELECT
+  i AS dim_key,
+  (i % 7)  AS d_a,
+  (i % 11) AS d_b,
+  (i % 13) AS d_c,
+  (i % 17) AS d_d
+FROM range(1000) _(i);
+
+query I
+SELECT round(sum(s)::DOUBLE) FROM (
+  SELECT d_a, d_b, d_c, d_d, sum(measure) AS s
+  FROM fact JOIN dim USING (dim_key)
+  GROUP BY d_a, d_b, d_c, d_d
+)
+----
+4950000
+
+// ---- test/optimizer/partial_aggregate_pushdown.test:35-42  (uses: path:optimizer, path:partial, path:pushdown)
+statement ok
+CREATE TABLE fact AS SELECT
+  i % 1000 AS dim_key,
+  (i * 17) % 100 AS measure
+FROM range(100000) _(i);
+
+statement ok
+CREATE TABLE dim AS SELECT
+  i AS dim_key,
+  (i % 7)  AS d_a,
+  (i % 11) AS d_b,
+  (i % 13) AS d_c,
+  (i % 17) AS d_d
+FROM range(1000) _(i);
+
+query I
+SELECT count(*) FROM (
+  SELECT d_a, d_b, d_c, d_d, sum(measure) AS s
+  FROM fact JOIN dim USING (dim_key)
+  GROUP BY d_a, d_b, d_c, d_d
+)
+----
+1000
+
+// ---- test/optimizer/partial_aggregate_pushdown_serialized_plan.test:30-33  (uses: path:optimizer, path:partial, path:pushdown)
+query I
+SELECT content LIKE '%combine_aggr%' FROM read_text('{TEST_DIR}/serialized_plan.json')
+----
+true
+
+// ---- test/optimizer/partial_aggregate_pushdown_throwing_argument.test:44-61  (uses: path:optimizer, path:partial, path:pushdown)
+statement ok
+CREATE TABLE dim AS SELECT i AS id, i % 5 AS a, i % 3 AS b FROM range(100) t(i) WHERE i <> 50;
+
+query III
+SELECT a, b, sum(TRY_CAST(v AS INTEGER)) FROM fact JOIN dim ON fact.id = dim.id GROUP BY a, b ORDER BY a, b
+----
+0	0	2100
+0	1	1800
+0	2	1802
+1	0	2100
+1	1	2100
+1	2	1798
+2	0	1796
+2	1	2100
+2	2	2100
+3	0	2100
+3	1	1801
+3	2	2100
+4	0	2100
+4	1	2100
+4	2	1799
+
+// ---- test/optimizer/partial_aggregate_pushdown_throwing_argument.test:74-91  (uses: path:optimizer, path:partial, path:pushdown)
+statement ok
+CREATE TABLE dim AS SELECT i AS id, i % 5 AS a, i % 3 AS b FROM range(100) t(i) WHERE i <> 50;
+
+query III
+SELECT a, b, sum(v * 2) FROM fact_wide JOIN dim ON fact_wide.id = dim.id GROUP BY a, b ORDER BY a, b
+----
+0	0	630
+0	1	570
+0	2	600
+1	0	714
+1	1	644
+1	2	582
+2	0	594
+2	1	728
+2	2	658
+3	0	672
+3	1	606
+3	2	742
+4	0	756
+4	1	686
+4	2	618
+
+// ---- test/optimizer/csv_pushdown.test:58-64  (uses: path:optimizer, path:pushdown)
+query III
+SELECT l_orderkey, l_partkey, l_extendedprice FROM read_csv('{DATA_DIR}/csv/real/lineitem_sample.csv', delim='|', columns={'l_orderkey': 'INTEGER','l_partkey': 'INTEGER','l_suppkey': 'INTEGER','l_linenumber': 'INTEGER','l_quantity': 'INTEGER','l_extendedprice': 'SMALLINT','l_discount': 'DECIMAL(15,2)','l_tax': 'DECIMAL(15,2)','l_returnflag': 'VARCHAR','l_linestatus': 'VARCHAR','l_shipdate': 'DATE','l_commitdate': 'DATE','l_receiptdate': 'DATE','l_shipinstruct': 'DATE','l_shipmode': 'VARCHAR','l_comment': 'VARCHAR'}, ignore_errors=true, header = 0);
+----
+1	15519	24387
+1	6370	10211
+1	214	31198
+1	2403	31330
+
+// ---- test/optimizer/csv_pushdown.test:71-82  (uses: path:optimizer, path:pushdown)
+query III
+SELECT l_orderkey, l_partkey, l_extendedprice FROM read_csv('{DATA_DIR}/csv/real/lineitem_sample.csv', delim='|', columns={'l_orderkey': 'INTEGER','l_partkey': 'INTEGER','l_suppkey': 'INTEGER','l_linenumber': 'INTEGER','l_quantity': 'INTEGER','l_extendedprice': 'USMALLINT','l_discount': 'DECIMAL(15,2)','l_tax': 'DECIMAL(15,2)','l_returnflag': 'VARCHAR','l_linestatus': 'VARCHAR','l_shipdate': 'DATE','l_commitdate': 'DATE','l_receiptdate': 'DATE','l_shipinstruct': 'DATE','l_shipmode': 'VARCHAR','l_comment': 'VARCHAR'}, ignore_errors=true, header = 0);
+----
+1	15519	24387
+1	6731	58958
+1	6370	10211
+1	214	31198
+1	2403	31330
+1	1564	46898
+2	10617	58049
+3	430	59869
+3	12845	47462
+
+// ---- test/optimizer/build_probe_side_optimizer.cpp:75-99  (uses: VisitOperator)
+		projection_expressions.push_back(
+		    make_uniq<BoundColumnRefExpression>(anchor_cross->types[column_idx], anchor_bindings[column_idx]));
+	}
+	auto anchor_projection = make_uniq<LogicalProjection>(TableIndex(1000), std::move(projection_expressions));
+	anchor_projection->children.push_back(std::move(anchor));
+	recursive_cte->children[0] = std::move(anchor_projection);
+
+	SetAsymmetricCrossProductEstimates(*anchor_cross);
+	SetAsymmetricCrossProductEstimates(*nested_cross);
+	auto anchor_domain = anchor_cross->children[1].get();
+	auto nested_left = nested_cross->children[0].get();
+	BuildProbeSideOptimizer recursive_optimizer(*connection.context, *recursive_plan);
+	recursive_optimizer.VisitOperator(*recursive_plan);
+	REQUIRE(anchor_cross->children[1].get() == anchor_domain);
+	REQUIRE(nested_cross->children[1].get() == nested_left);
+	auto correlated_result = connection.Query(correlated_query);
+	REQUIRE_NO_FAIL(*correlated_result);
+	CHECK_COLUMN(correlated_result, 0, {2, 3});
+	CHECK_COLUMN(correlated_result, 1, {3000, 4000});
+
+	const string recursive_query = R"(
+		WITH RECURSIVE t(i, j) AS (
+			SELECT i, j FROM (VALUES (1)) a(i), range(1000) b(j)
+			UNION ALL
+			SELECT i, j FROM t WHERE false
+
+// ---- test/optimizer/build_probe_side_optimizer.cpp:100-124  (uses: VisitOperator)
+		)
+		SELECT * FROM t
+	)";
+	auto uncorrelated_plan = PlanBuildProbeQuery(connection, recursive_query);
+	auto uncorrelated_cte = FindBuildProbeOperator(*uncorrelated_plan, LogicalOperatorType::LOGICAL_RECURSIVE_CTE);
+	REQUIRE(uncorrelated_cte);
+	auto uncorrelated_cross =
+	    FindBuildProbeOperator(*uncorrelated_cte->children[0], LogicalOperatorType::LOGICAL_CROSS_PRODUCT);
+	REQUIRE(uncorrelated_cross);
+	SetAsymmetricCrossProductEstimates(*uncorrelated_cross);
+	auto uncorrelated_left = uncorrelated_cross->children[0].get();
+	BuildProbeSideOptimizer uncorrelated_optimizer(*connection.context, *uncorrelated_plan);
+	uncorrelated_optimizer.VisitOperator(*uncorrelated_plan);
+	REQUIRE(uncorrelated_cross->children[1].get() == uncorrelated_left);
+
+	auto ordinary_plan = PlanBuildProbeQuery(connection, "SELECT * FROM (VALUES (1)) a(i), range(1000) b(j)");
+	auto ordinary_cross = FindBuildProbeOperator(*ordinary_plan, LogicalOperatorType::LOGICAL_CROSS_PRODUCT);
+	REQUIRE(ordinary_cross);
+	SetAsymmetricCrossProductEstimates(*ordinary_cross);
+	auto ordinary_left = ordinary_cross->children[0].get();
+	BuildProbeSideOptimizer ordinary_optimizer(*connection.context, *ordinary_plan);
+	ordinary_optimizer.VisitOperator(*ordinary_plan);
+	REQUIRE(ordinary_cross->children[1].get() == ordinary_left);
+
+	connection.Rollback();
+
+# Programs to repair
+
+## gen_17.cpp (compile)
+Intent: Probes partial aggregate pushdown where the join child originates from a UNION set operation.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_17.cpp:16:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_17.cpp:16:72: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("CREATE TABLE u1 AS SELECT i AS id, i AS v FROM range(50) _(i);");
+    con.Query("CREATE TABLE u2 AS SELECT i AS id, i AS v FROM range(50, 100) _(i);");
+    con.Query("CREATE TABLE u3 AS SELECT i AS id FROM range(100) _(i);");
+    auto res = con.Query("SELECT sub.id % 10, sum(sub.v) FROM (SELECT * FROM u1 UNION ALL SELECT * FROM u2) sub JOIN u3 ON sub.id = u3.id GROUP BY sub.id % 10 ORDER BY 1;");
+    if (res->HasError()) {
+        std::cout << res->GetError() << "\n";
+    } else {
+        for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+            std::cout << res->GetValue(0, i).ToString() << ":" << res->GetValue(1, i).ToString() << "\n";
+        }
+    }
+    return 0;
+}
+```
+
+## gen_18.cpp (compile)
+Intent: Probes partial aggregate pushdown when aggregate functions use DISTINCT qualifiers.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_18.cpp:15:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_18.cpp:15:72: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("CREATE TABLE d1 AS SELECT i % 5 AS k, i % 3 AS v FROM range(100) _(i);");
+    con.Query("CREATE TABLE d2 AS SELECT i % 5 AS k FROM range(100) _(i);");
+    auto res = con.Query("SELECT d1.k, count(DISTINCT v) FROM d1 JOIN d2 ON d1.k = d2.k GROUP BY d1.k ORDER BY d1.k;");
+    if (res->HasError()) {
+        std::cout << res->GetError() << "\n";
+    } else {
+        for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+            std::cout << res->GetValue(0, i).ToString() << ":" << res->GetValue(1, i).ToString() << "\n";
+        }
+    }
+    return 0;
+}
+```
+
+## gen_19.cpp (compile)
+Intent: Probes partial aggregate pushdown correctness over fixed-point DECIMAL data types.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_19.cpp:15:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_19.cpp:15:72: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("CREATE TABLE dec1 AS SELECT i % 10 AS k, (i * 1.5)::DECIMAL(10,2) AS amount FROM range(200) _(i);");
+    con.Query("CREATE TABLE dec2 AS SELECT i % 10 AS k FROM range(200) _(i);");
+    auto res = con.Query("SELECT dec1.k, sum(amount) FROM dec1 JOIN dec2 ON dec1.k = dec2.k GROUP BY dec1.k ORDER BY dec1.k;");
+    if (res->HasError()) {
+        std::cout << res->GetError() << "\n";
+    } else {
+        for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+            std::cout << res->GetValue(0, i).ToString() << ":" << res->GetValue(1, i).ToString() << "\n";
+        }
+    }
+    return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

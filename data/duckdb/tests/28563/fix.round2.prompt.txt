@@ -1,0 +1,559 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28563: Fix #28562: contains(list_column, '') returns true for lists that do not contain the
+
+## Description
+## Fixes #28562
+
+### Root Cause Analysis
+- **File:** `src/optimizer/rule/empty_needle_removal.cpp`
+- **Function:** `EmptyNeedleRemovalRule::Apply`
+- **Lines:** The optimisation rewrites `contains(<non‑string>, '')` to a constant `TRUE` because it only checks the return type (`BOOLEAN`) and the needle type, but **does not verify the type of the first argument**. This violates the invariant that optimisation rules must preserve semantics for all overloads.
+
+### Surgical Solution & Edge‑Case Safety
+The fix inserts a guard that ensures the first argument is of type `VARCHAR` before applying the empty‑needle rewrite. If the first argument is not a string (e.g., `LIST<VARCHAR>`), the rule aborts, leaving the original expression untouched. This restores correct behaviour for `contains(list, '')` while keeping the optimisation for genuine string overloads.
+
+### Verification
+- Run the DuckDB test suite to ensure no regressions: `make test`.
+- Add a new test case (if not already present) that checks `SELECT contains(["a", ""], '')` returns `false` (or `null` for a null list) and that the optimizer does not replace it with a constant.
+- Verify that existing string‑optimisation tests still pass.
+
+---
+*No other files are modified.*
+
+## Commit message
+## Fixes #28562
+
+### Root Cause Analysis
+- **File:** `src/optimizer/rule/empty_needle_removal.cpp`
+- **Function:** `EmptyNeedleRemovalRule::Apply`
+- **Lines:** The optimisation rewrites `contains(<non‑string>, '')` to a
+constant `TRUE` because it only checks the return type (`BOOLEAN`) and
+the needle type, but **does not verify the type of the first argument**.
+This violates the invariant that optimisation rules must preserve
+semantics for all overloads.
+
+### Surgical Solution & Edge‑Case Safety
+The fix inserts a guard that ensures the first argument is of type
+`VARCHAR` before applying the empty‑needle rewrite. If the first
+argument is not a string (e.g., `LIST<VARCHAR>`), the rule aborts,
+leaving the original expression untouched. This restores correct
+behaviour for `contains(list, '')` while keeping the optimisation for
+genuine string overloads.
+
+### Verification
+- Run the DuckDB test suite to ensure no regressions: `make test`.
+- Add a new test case (if not already present) that checks `SELECT
+contains(["a", ""], '')` returns `false` (or `null` for a null list) and
+that the optimizer does not replace it with a constant.
+- Verify that existing string‑optimisation tests still pass.
+
+---
+*No other files are modified.*
+
+## Linked issue #28562: contains(list_column, '') returns true for lists that do not contain the empty string
+### What happens?
+
+`contains(l, '')` on a `VARCHAR[]` column returns true for every non-NULL list, even when the list doesn't contain an empty string. `list_contains(l, '')` gives the right answer, and so does `contains` with `SET disabled_optimizers = 'expression_rewriter'`.
+
+I think the cause is `EmptyNeedleRemovalRule` in `src/optimizer/rule/empty_needle_removal.cpp`. It matches `contains` by name and folds an empty needle to true, which is only valid for the string overload. It checks that the needle is a VARCHAR but not the first argument. I also saw it with a struct as the first argument.
+
+### To Reproduce
+
+```sql
+CREATE TABLE t(l VARCHAR[]);
+INSERT INTO t VALUES (['a','b']), (['']), (NULL), ([]);
+
+SELECT l, contains(l, '') FROM t;
+-- [a, b]  true    expected false
+-- ['']    true
+-- NULL    NULL
+-- []      true    expected false
+
+SET disabled_optimizers = 'expression_rewriter';
+SELECT l, contains(l, '') FROM t;
+-- [a, b]  false
+-- ['']    true
+-- NULL    NULL
+-- []      false
+```
+
+### OS:
+
+Linux x86_64 (WSL2)
+
+### DuckDB Version:
+
+2.0.0 (d54cbbe3df); also reproduced on a build of main at d4eea3f208 (2026-11-06)
+
+### DuckDB Client:
+
+Python and CLI
+
+### Hardware:
+
+_No response_
+
+### Full Name:
+
+Prabhnoor
+
+### Affiliation:
+
+IIT Guwahati
+
+### Did you include all relevant configuration (e.g., CPU architecture, Linux distribution) to reproduce the issue?
+
+- [x] Yes, I have
+
+### Did you include all code required to reproduce the issue?
+
+- [x] Yes, I have
+
+### Did you include all relevant data sets for reproducing the issue?
+
+Yes
+
+## Discussion before merge
+- Mytherin: Thanks - but this feels like it is touching a lot more than the PR suggests
+- zaidrain06: Good catch @Mytherin — this branch was accidentally created on top of my local `#28554` branch instead of `main`.
+
+I have reset the branch cleanly onto `main` (`e0ec1448`), so the diff now only touches `src/optimizer/rule/empty_needle_removal.cpp` (+4 lines guarding `input_expr.GetReturnType().InternalType() != PhysicalType::VARCHAR`) and the regression test in `test/sql/optimizer/expression/test_empty_needle_dead_branch.test`.
+- Mytherin: Thanks
+- zaidrain06: Hi @Mytherin, apologies for the noise — the branch is back at the exact commit you reviewed (`e0ec144`), and I've marked the PR ready for review again. Could you approve the pending CI workflow run and re-enable auto-merge when you get a chance?
+- zaidrain06: Thanks @Mytherin! It looks like auto-merge is only blocked by a single unrelated flake in `Main #54180` -> `Vector Sizes` (`test/sql/join/hash_join/hash_join_dict_surviving_computed_build.test`). Could you trigger "Re-run failed jobs" on that run so I don't reset auto-merge with a push?
+
+## Changed functions (from changes.py)
+- duckdb::EmptyNeedleRemovalRule::Apply(LogicalOperator &, vector<reference<Expression>> &, bool &, bool) (public)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/optimizer/rule/empty_needle_removal.cpp b/src/optimizer/rule/empty_needle_removal.cpp
+index c7e606f9642..3e62c251f64 100644
+--- a/src/optimizer/rule/empty_needle_removal.cpp
++++ b/src/optimizer/rule/empty_needle_removal.cpp
+@@ -50,6 +50,10 @@ unique_ptr<Expression> EmptyNeedleRemovalRule::Apply(LogicalOperator &op, vector
+ 	if (root.Function().GetName() == "||") {
+ 		return TryRemoveEmptyStringConcat(GetContext(), root);
+ 	}
++	auto &input_expr = bindings[1].get();
++	if (input_expr.GetReturnType().InternalType() != PhysicalType::VARCHAR) {
++		return nullptr;
++	}
+ 	auto &prefix_expr = bindings[2].get();
+ 
+ 	// the constant_expr is a scalar expression that we have to fold
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit dd24e4297 that use the changed code.
+// Names searched (test lines using each): Apply (0), contains (147), list_column (0)
+
+// ---- test/issues/general/test_24328.test:8-17  (uses: contains)
+query IIIIIII
+SELECT map_contains(MAP {'Apple': 1}, 'apple' COLLATE NOCASE),
+       contains(MAP {'Apple': 1}, 'apple' COLLATE NOCASE),
+       map_contains(map(['Apple' COLLATE NOCASE], [1]), 'apple'),
+       map_contains(MAP {'Apple': 1}, 'banana' COLLATE NOCASE),
+       map_contains(map([['Apple' COLLATE NOCASE]], [1]), ['apple']),
+       map_contains(map([array_value('Apple' COLLATE NOCASE)], [1]), array_value('apple')),
+       map_contains(NULL::MAP(VARCHAR, INTEGER), 'apple' COLLATE NOCASE);
+----
+true	true	true	false	true	true	NULL
+
+// ---- test/issues/general/test_27715.test:60-64  (uses: contains)
+statement ok
+INSERT INTO s VALUES ('a'), (NULL), ('a');
+
+query I
+SELECT * FROM s WHERE contains(v, 'a');
+----
+a
+a
+
+// ---- test/issues/general/test_27715.test:71-74  (uses: contains)
+statement ok
+INSERT INTO s VALUES ('a'), (NULL), ('a');
+
+query II
+EXPLAIN SELECT * FROM s WHERE contains(v, 'a');
+----
+physical_plan	<REGEX>:.*IS NOT NULL.*
+
+// ---- test/optimizer/constant_argument_errors.test:23-25  (uses: contains)
+statement ok
+CREATE TABLE t(s VARCHAR);
+
+query I
+SELECT contains(s, ''::DOUBLE::VARCHAR) FROM t;
+----
+
+// ---- test/optimizer/contains_to_in_clause.test:65-68  (uses: contains)
+statement ok
+CREATE TABLE t AS SELECT * FROM (VALUES (1), (2), (NULL::INTEGER)) v(a);
+
+query II
+EXPLAIN SELECT * FROM t WHERE contains([], a)
+----
+physical_plan	<REGEX>:.*EMPTY_RESULT.*
+
+// ---- test/optimizer/joins/unsupported_conjunct_selectivity.test:14-17  (uses: contains)
+statement ok
+CREATE TABLE input AS SELECT i AS k, i::VARCHAR AS s FROM range(1000) r(i);
+
+query II
+EXPLAIN (FORMAT JSON) SELECT * FROM input WHERE contains(s, '1');
+----
+logical_opt	<REGEX>:.*"name":\s*"SEQ_SCAN".*"Estimated Cardinality":\s*"200".*
+
+// ---- test/optimizer/joins/unsupported_conjunct_selectivity.test:19-23  (uses: contains)
+statement ok
+CREATE TABLE input AS SELECT i AS k, i::VARCHAR AS s FROM range(1000) r(i);
+
+# Adding a weak supported conjunct cannot raise the fallback estimate.
+query II
+EXPLAIN (FORMAT JSON) SELECT * FROM input WHERE contains(s, '1') AND k != 0;
+----
+logical_opt	<REGEX>:.*"name":\s*"SEQ_SCAN".*"Estimated Cardinality":\s*"200".*
+
+// ---- test/optimizer/like_optimizer.test:54-56  (uses: contains)
+statement ok
+CREATE TABLE test(S VARCHAR);
+
+statement ok
+INSERT INTO test VALUES ('aaa');
+
+query I nosort contains
+EXPLAIN SELECT contains(S, 'aaa') FROM test
+----
+
+// ---- test/optimizer/like_optimizer.test:103-105  (uses: contains)
+statement ok
+CREATE TABLE test(S VARCHAR);
+
+statement ok
+INSERT INTO test VALUES ('aaa');
+
+query I nosort notlikecontains
+EXPLAIN SELECT NOT(contains(S, 'aaa')) FROM test
+----
+
+// ---- test/optimizer/needle_optimizer.test:16-18  (uses: contains)
+statement ok
+CREATE TABLE test(S VARCHAR);
+
+query I nosort no_output
+EXPLAIN SELECT CONTAINS(S, '') FROM test
+----
+
+// ---- test/optimizer/pushdown/non_inner_join_subquery_pushdown.test:16-25  (uses: contains)
+statement ok
+CREATE TABLE dim AS SELECT i AS id, i % 50 AS grp FROM range(1000) t(i);
+
+statement ok
+CREATE TABLE fact AS
+SELECT i AS id, i % 1000 AS dim_id, TIMESTAMP '2024-01-01 00:00:00' + INTERVAL (i) SECOND AS ts, 'b' || i AS payload
+FROM range(1000000) t(i);
+
+statement ok
+CREATE TABLE q AS SELECT i, 'b' || (i * 7919) AS f FROM range(80) t(i);
+
+# the IN subquery becomes a SEMI join below the outer join and the range becomes a scan filter
+query II
+EXPLAIN (FORMAT compact) SELECT q.i, count(c.id) AS matches
+FROM q LEFT JOIN fact c
+  ON c.dim_id IN (SELECT id FROM dim WHERE grp IN (1, 2))
+ AND c.ts >= TIMESTAMP '2024-01-10 00:00:00' AND c.ts < TIMESTAMP '2024-01-11 00:00:00'
+ AND contains(c.payload, q.f)
+GROUP BY 1;
+----
+physical_plan	<REGEX>:.*Condition: contains\(payload, f\)\n.*Join Type: SEMI;.*\n *SEQ_SCAN [^\n]*Table: [^\n]*\.fact;[^\n]*Filters: [^\n]*ts >= [^\n]*ts < .*
+
+// ---- test/optimizer/pushdown/non_inner_join_subquery_pushdown.test:27-37  (uses: contains)
+statement ok
+CREATE TABLE dim AS SELECT i AS id, i % 50 AS grp FROM range(1000) t(i);
+
+statement ok
+CREATE TABLE fact AS
+SELECT i AS id, i % 1000 AS dim_id, TIMESTAMP '2024-01-01 00:00:00' + INTERVAL (i) SECOND AS ts, 'b' || i AS payload
+FROM range(1000000) t(i);
+
+statement ok
+CREATE TABLE q AS SELECT i, 'b' || (i * 7919) AS f FROM range(80) t(i);
+
+query III
+SELECT count(*), count(*) FILTER (WHERE matches > 0), sum(matches) FROM (
+	SELECT q.i, count(c.id) AS matches
+	FROM q LEFT JOIN fact c
+	  ON c.dim_id IN (SELECT id FROM dim WHERE grp IN (1, 2))
+	 AND c.ts >= TIMESTAMP '2024-01-10 00:00:00' AND c.ts < TIMESTAMP '2024-01-11 00:00:00'
+	 AND contains(c.payload, q.f)
+	GROUP BY 1
+);
+----
+80	2	6
+
+// ---- test/optimizer/regex_optimizer.test:19-21  (uses: contains)
+statement ok
+CREATE TABLE test(s VARCHAR);
+
+statement ok
+INSERT INTO test VALUES ('aaa');
+
+query I nosort regexconstantpattern
+EXPLAIN SELECT contains(s, 'aa') FROM test
+----
+
+// ---- test/optimizer/regex_optimizer.test:29-31  (uses: contains)
+statement ok
+CREATE TABLE test(s VARCHAR);
+
+statement ok
+INSERT INTO test VALUES ('aaa');
+
+query I nosort regexconstantsinglechar
+EXPLAIN SELECT contains(s, 'a') FROM test
+----
+
+// ---- test/optimizer/regex_optimizer_coverage.test:14-16  (uses: contains)
+statement ok
+CREATE TABLE test(word VARCHAR);
+
+statement ok
+INSERT INTO test VALUES ('FLASH'), ('TOAST'), ('BELL');
+
+query I nosort correct_result
+select contains(word, 'AS') from test;
+----
+
+// ---- test/optimizer/statistics/statistics_contains.test:10-15  (uses: contains)
+statement ok
+CREATE TABLE contains_pruning AS
+SELECT CASE WHEN i < 122880 THEN 'short' ELSE repeat('x', 50) END AS s
+FROM range(245760) tbl(i);
+
+# The first row group's maximum string length is shorter than the constant needle
+query II
+EXPLAIN ANALYZE
+SELECT count(*) FROM contains_pruning WHERE contains(s, 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx');
+----
+analyzed_plan	<REGEX>:.*Row Groups Scanned: 1 / 2.*
+
+// ---- test/optimizer/statistics/statistics_contains.test:17-20  (uses: contains)
+statement ok
+CREATE TABLE contains_pruning AS
+SELECT CASE WHEN i < 122880 THEN 'short' ELSE repeat('x', 50) END AS s
+FROM range(245760) tbl(i);
+
+query I
+SELECT count(*) FROM contains_pruning WHERE contains(s, 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx');
+----
+122880
+
+// ---- test/sql/attach/attach_ducklake_metadata_warning.test:31-34  (uses: contains)
+query I
+SELECT count(*) FROM duckdb_logs WHERE log_level = 'WARNING' AND contains(message, 'is a DuckLake metadata catalog')
+----
+1
+
+# Programs to repair
+
+## gen_16.cpp (compile)
+Intent: Verify behavior of contains with various parameter types and combinations.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_16.cpp:14:27: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_16.cpp:14:68: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  try {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto res = con.Query("SELECT contains('abc', ''), contains(['abc'], '');");
+    if (res->HasError()) {
+      std::cout << res->GetError() << "\n";
+    } else {
+      for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+        std::cout << res->GetValue(0, i).ToString() << "|" << res->GetValue(1, i).ToString() << "\n";
+      }
+    }
+  } catch (const std::exception &e) {
+    std::cout << "Exception: " << e.what() << "\n";
+  }
+  return 0;
+}
+```
+
+## gen_17.cpp (compile)
+Intent: Verify contains with list subquery results and empty needle evaluation.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_17.cpp:18:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_17.cpp:18:70: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  try {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto res1 = con.Query("CREATE TABLE t(id INT);");
+    if (res1->HasError()) { std::cout << res1->GetError() << "\n"; return 0; }
+    auto res2 = con.Query("INSERT INTO t VALUES (1), (2);");
+    if (res2->HasError()) { std::cout << res2->GetError() << "\n"; return 0; }
+    auto res3 = con.Query("SELECT id, contains(list(['a', '']), '') FROM t ORDER BY 1;");
+    if (res3->HasError()) {
+      std::cout << res3->GetError() << "\n";
+    } else {
+      for (duckdb::idx_t i = 0; i < res3->RowCount(); i++) {
+        std::cout << res3->GetValue(0, i).ToString() << "|" << res3->GetValue(1, i).ToString() << "\n";
+      }
+    }
+  } catch (const std::exception &e) {
+    std::cout << "Exception: " << e.what() << "\n";
+  }
+  return 0;
+}
+```
+
+## gen_18.cpp (compile)
+Intent: Verify contains behavior on strictly null list elements with empty needle.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_18.cpp:14:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  try {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto res1 = con.Query("SELECT contains(NULL::VARCHAR[], '');");
+    if (res1->HasError()) {
+      std::cout << res1->GetError() << "\n";
+    } else {
+      for (duckdb::idx_t i = 0; i < res1->RowCount(); i++) {
+        std::cout << res1->GetValue(0, i).ToString() << "\n";
+      }
+    }
+  } catch (const std::exception &e) {
+    std::cout << "Exception: " << e.what() << "\n";
+  }
+  return 0;
+}
+```
+
+## gen_19.cpp (compile)
+Intent: Verify contains behavior on empty list literals with empty needle.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_19.cpp:14:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  try {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto res1 = con.Query("SELECT contains([], '');");
+    if (res1->HasError()) {
+      std::cout << res1->GetError() << "\n";
+    } else {
+      for (duckdb::idx_t i = 0; i < res1->RowCount(); i++) {
+        std::cout << res1->GetValue(0, i).ToString() << "\n";
+      }
+    }
+  } catch (const std::exception &e) {
+    std::cout << "Exception: " << e.what() << "\n";
+  }
+  return 0;
+}
+```
+
+## gen_20.cpp (compile)
+Intent: Verify general execution of contains overloads across various data types.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_20.cpp:14:27: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_20.cpp:14:68: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  try {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto res = con.Query("SELECT contains(['hello', 'world'], 'hello'), contains(['hello', 'world'], 'absent') ORDER BY 1;");
+    if (res->HasError()) {
+      std::cout << res->GetError() << "\n";
+    } else {
+      for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+        std::cout << res->GetValue(0, i).ToString() << "|" << res->GetValue(1, i).ToString() << "\n";
+      }
+    }
+  } catch (const std::exception &e) {
+    std::cout << "Exception: " << e.what() << "\n";
+  }
+  return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

@@ -1,0 +1,766 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #25570: Allow Pinning/Unpinning of ColumnReader::block
+
+## Description
+`ColumnReader::block`, the buffer holding each page's decompressed data, was previously allocated with an `Allocator` and was always kept pinned.
+
+This moves `block` onto the buffer manager (`BlockHandle`/`BufferHandle`), pinning it only around each vector's read and unpinning it in between. `ByteBuffer` was changed to use an offset-based cursor instead of an absolute pointer. Further, every decoder that caches a pointer into `block` (dictionary, RLE, delta-binary-packed, byte-stream-split) now rebases itself against the new address after each re-pin.
+
+One buffer was deliberately left on `Allocator`: the bloom filter built while writing a dictionary page. It's short-lived and never re-pinned, so buffer-manager tracking would only add overhead there with no eviction benefit.
+
+I ran a small benchmark locally, no speed regression, and it now keeps working once memory gets tight enough that main just runs out of memory.
+
+Also includes a small unrelated build fix in `expression_binder.cpp` I hit along the way.
+
+This looks like a lot of changes, but a lot of the changes are because many of the functions were renamed for formatting reasons (ie. `inc()` -> `Inc()`).
+
+## Commit message
+`ColumnReader::block`, the buffer holding each page's decompressed data,
+was previously allocated with an `Allocator` and was always kept pinned.
+
+This moves `block` onto the buffer manager
+(`BlockHandle`/`BufferHandle`), pinning it only around each vector's
+read and unpinning it in between. `ByteBuffer` was changed to use an
+offset-based cursor instead of an absolute pointer. Further, every
+decoder that caches a pointer into `block` (dictionary, RLE,
+delta-binary-packed, byte-stream-split) now rebases itself against the
+new address after each re-pin.
+
+One buffer was deliberately left on `Allocator`: the bloom filter built
+while writing a dictionary page. It's short-lived and never re-pinned,
+so buffer-manager tracking would only add overhead there with no
+eviction benefit.
+
+I ran a small benchmark locally, no speed regression, and it now keeps
+working once memory gets tight enough that main just runs out of memory.
+
+Also includes a small unrelated build fix in `expression_binder.cpp` I
+hit along the way.
+
+This looks like a lot of changes, but a lot of the changes are because
+many of the functions were renamed for formatting reasons (ie. `inc()`
+-> `Inc()`).
+
+## Discussion before merge
+- lnkuiper: I had Codex look into performance regressions and it found 2-4% regressions and it came up with this patch:
+```diff
+index 7475d49a3f3..acd8de51194 100644
+--- a/extension/parquet/column_reader.cpp
++++ b/extension/parquet/column_reader.cpp
+@@ -489,7 +489,7 @@ void ColumnReader::PreparePageV2(PageHeader &page_hdr) {
+ 
+ 	if (compressed_bytes > 0) {
+ 		ResizeableBuffer compressed_buffer;
+-		compressed_buffer.Resize(GetBufferManager(), compressed_bytes);
++		compressed_buffer.Resize(GetAllocator(), compressed_bytes);
+ 
+ 		ReadData(compressed_buffer.GetCurrentLoc(), compressed_bytes, page_hdr.type);
+ 
+@@ -537,7 +537,7 @@ void ColumnReader::PreparePage(PageHeader &page_hdr) {
+ 	}
+ 
+ 	ResizeableBuffer compressed_buffer;
+-	compressed_buffer.Resize(GetBufferManager(), compressed_page_size + 1);
++	compressed_buffer.Resize(GetAllocator(), compressed_page_size + 1);
+ 	ReadData(compressed_buffer.GetCurrentLoc(), compressed_page_size, page_hdr.type);
+ 
+ 	DecompressInternal(chunk->meta_data.codec, compressed_buffer.GetCurrentLoc(), compressed_page_size,
+@@ -912,11 +912,9 @@ void ColumnReader::DirectSelect(ColumnReaderInput &input, Vector &result, const
+ 	BeginRead(define_out, repeat_out);
+ 	auto rea
+[... truncated, 6313 more characters]
+- duckdblabs-bot: This pull request is stale because it has been open 21 days with no activity. Remove stale label or comment or this will be closed in 7 days.
+- maiadegraaf: Hi @lnkuiper, thanks for the pointers on the regressions. I implemented your proposed changes but a benchmark after revealed that most of the slowdown was actually somewhere else, and I actually went through several iterations to try and narrow it down:
+
+| | before patch suggestion | with patch + scratch-buffer extensions ([`1844327`](https://github.com/duckdb/duckdb/commit/1844327b8bc)) | + pow2 alloc fix ([`6ed74be`](https://github.com/duckdb/duckdb/commit/6ed74be19a5)) | final, + eviction-queue skip ([`0b6f445`](https://github.com/duckdb/duckdb/commit/0b6f445880b)) |
+|---|---|---|---|---|
+| geomean | 2–4% (your Codex run) | +2.1% | +2.4% | **+0.3–1.2%** (4 runs) |
+| q13 (worst) | — | +9.6% | +1.3% | within ±3% |
+| q13 page faults/run | — | ~23k | ~3.5k | ~3.5k |
+
+The leftover slowdown is the per-vector pin/unpin itself, so there's no real workaround without holding pins longer.
+- lnkuiper: Thanks, LGTM now! :)
+- Mytherin: This seems a bit error-prone - if we forget to call this rebase we run into issues. Would it be possible for the decoders to instead refer to the block and get the pointer from there instead of storing one?
+- maiadegraaf: Doing it via block directly would mean every `Read()`/`Skip()` in these decode loops resolves the pointer through an extra indirection instead of a direct dereference. I could add an extra `D_ASSERT` instead to catch a missing `Rebase()`?
+
+## Changed functions (from changes.py)
+- duckdb::BufferPool::AddToEvictionQueue(BlockLock &, shared_ptr<BlockHandle> &) (private); reached from the public API through: duckdb::BufferManager::GetBufferPool(), duckdb::BufferPool::BufferPool(BlockAllocator &, idx_t, bool, idx_t), duckdb::BufferPool::GetAllocatorBulkDeallocationFlushThreshold(), duckdb::BufferPool::GetEvictionQueueInfo(), duckdb::BufferPool::GetMaxMemory(), duckdb::BufferPool::GetOperatorMemoryLimit(), duckdb::BufferPool::GetTemporaryMemoryManager(), duckdb::BufferPool::GetUsedMemory(bool), duckdb::BufferPool::SetAllocatorBulkDeallocationFlushThreshold(idx_t), duckdb::BufferPool::SetLimit(idx_t, const char *)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/storage/buffer/buffer_pool.cpp b/src/storage/buffer/buffer_pool.cpp
+index d11a9ba3818..1c717703e6f 100644
+--- a/src/storage/buffer/buffer_pool.cpp
++++ b/src/storage/buffer/buffer_pool.cpp
+@@ -323,9 +323,10 @@ bool BufferPool::AddToEvictionQueue(BlockLock &lock, shared_ptr<BlockHandle> &ha
+ 	// (uncontended) lock of the freshly created block before calling.
+ 	memory.VerifyMutex(lock);
+ 	D_ASSERT(memory.GetReaders() == 0);
+-	// Repeated hash-table appends can reuse an entry while leaving the block evictable.
++	// Reusing the entry keeps a stale queue position, so a block in active use can be evicted earlier under pressure.
++	const auto tag = memory.GetMemoryTag();
+ 	if (!track_eviction_timestamps && memory.GetBufferType() == FileBufferType::MANAGED_BUFFER &&
+-	    memory.GetMemoryTag() == MemoryTag::HASH_TABLE && memory.HasLiveQueueEntry(lock)) {
++	    (tag == MemoryTag::HASH_TABLE || tag == MemoryTag::PARQUET_READER) && memory.HasLiveQueueEntry(lock)) {
+ 		return false;
+ 	}
+ 	auto &queue = GetEvictionQueueForBlockMemory(memory);
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit 609fa5ac2 that use the changed code.
+// Names searched (test lines using each): GetBufferPool (25), BufferPool (0), GetAllocatorBulkDeallocationFlushThreshold (0), GetEvictionQueueInfo (7), GetMaxMemory (5), GetOperatorMemoryLimit (0), GetTemporaryMemoryManager (0), GetUsedMemory (102), SetAllocatorBulkDeallocationFlushThreshold (0), SetLimit (17), AddToEvictionQueue (0); no SQL name matched, so SQL tests were picked by the changed files' paths
+
+// ---- test/api/test_buffer_pool_eviction.cpp:316-341  (uses: GetBufferPool, GetEvictionQueueInfo, GetUsedMemory, SetLimit)
+TEST_CASE("Hash buffer eviction entries survive reuse and queue purging", "[storage][buffer_pool]") {
+	DuckDB db;
+	auto &manager = BufferManager::GetBufferManager(*db.instance);
+	auto &pool = manager.GetBufferPool();
+	const auto initial_memory = pool.GetUsedMemory();
+	const idx_t size = 64 * 1024;
+	auto pin = manager.Allocate(MemoryTag::HASH_TABLE, size, true);
+	auto block = pin.GetBlockHandle();
+	pin.Destroy();
+	const auto sequence = block->GetMemory().GetEvictionSequenceNumber();
+	for (idx_t i = 0; i < 100; i++) {
+		auto repinned = manager.Pin(block);
+	}
+	REQUIRE(block->GetMemory().GetEvictionSequenceNumber() == sequence);
+	pin = manager.Pin(block);
+	// Exceed the 32768-entry purge threshold while keeping this live entry pinned.
+	for (idx_t i = 0; i < 40000; i++) {
+		auto transient = manager.Allocate(MemoryTag::HASH_TABLE, size, true);
+	}
+	const auto info = pool.GetEvictionQueueInfo();
+	REQUIRE(SumApproxSize(info) < 40000);
+	REQUIRE(SumDeadNodes(info) < SumApproxSize(info));
+	pin.Destroy();
+	pool.SetLimit(initial_memory, EXCEPTION_POSTSCRIPT);
+	REQUIRE(block->GetMemory().GetState() == BlockState::BLOCK_UNLOADED);
+}
+
+// ---- test/api/test_buffer_pool_eviction.cpp:466-511  (uses: GetBufferPool, GetEvictionQueueInfo, GetUsedMemory, SetLimit)
+TEST_CASE("Test eviction queue: dead_nodes invariants hold under destroyable block churn", "[storage][buffer_pool]") {
+	DuckDB db;
+	Connection con(db);
+	auto &context = *con.context;
+	auto &buffer_manager = BufferManager::GetBufferManager(context);
+	auto &buffer_pool = DatabaseInstance::GetDatabase(context).GetBufferPool();
+	const idx_t initial_memory = buffer_pool.GetUsedMemory();
+
+	constexpr idx_t buffer_size = 64 * 1024; // 64 KiB - smaller buffers so we can churn many of them
+	constexpr idx_t resident_buffers = 32;
+	constexpr idx_t churn_iterations = 20000; // > INSERT_INTERVAL (4096) to trigger purges
+	const idx_t actual_alloc_size = BufferManager::GetAllocSize(buffer_size + Storage::DEFAULT_BLOCK_HEADER_SIZE);
+
+	const idx_t memory_limit = initial_memory + resident_buffers * actual_alloc_size;
+	buffer_pool.SetLimit(memory_limit, EXCEPTION_POSTSCRIPT);
+
+	// Keep a small set of pinned buffers that stay resident throughout the test.
+	// Their queue entries (after each unpin/repin cycle below) are alive, latest-version,
+	// and currently unevictable - exactly the case the old PurgeIteration mishandled.
+	vector<BufferHandle> pinned_resident;
+	pinned_resident.reserve(resident_buffers / 4);
+	for (idx_t i = 0; i < resident_buffers / 4; ++i) {
+		pinned_resident.emplace_back(buffer_manager.Allocate(MemoryTag::EXTENSION, buffer_size, /*can_destroy=*/true));
+	}
+
+	// Drive churn: allocate, briefly hold, release. Each unpin enqueues a node; many of
+	// them go stale immediately when the BlockHandle is dropped, generating dead nodes.
+	for (idx_t i = 0; i < churn_iterations; ++i) {
+		auto pin = buffer_manager.Allocate(MemoryTag::EXTENSION, buffer_size, /*can_destroy=*/true);
+		// pin destroyed -> enqueue; BlockHandle dropped -> BlockMemory destroyed -> dead++
+	}
+
+	const auto info = buffer_pool.GetEvictionQueueInfo();
+	const idx_t dead = SumDeadNodes(info);
+	const idx_t approx_size = SumApproxSize(info);
+
+	// Underflow check: total_dead_nodes is an unsigned atomic. If the old PurgeIteration
+	// over-decremented (treating pinned-but-current entries as dead), the counter would wrap
+	// to a value far larger than any plausible queue size.
+	REQUIRE(dead < approx_size + churn_iterations);
+
+	// Every queue must individually satisfy dead_nodes <= total_insertions.
+	for (const auto &q : info) {
+		REQUIRE(q.dead_nodes <= q.total_insertions);
+	}
+}
+
+// ---- test/sql/index/art/storage/art_reloaded_buffer_initialization.test:43-46  (uses: path:buffer, path:storage)
+query I
+SELECT strpos(hex(content), repeat(hex('Q'), 5)) FROM read_blob('{TEST_DIR}/art_reloaded_buffer_initialization.db')
+----
+0
+
+// ---- test/sql/index/art/storage/art_reloaded_buffer_initialization.test:51-54  (uses: path:buffer, path:storage)
+statement ok
+CREATE TABLE db.keys (k BIGINT PRIMARY KEY)
+
+statement ok
+INSERT INTO db.keys SELECT i * 7919 FROM range(50000) r(i)
+
+statement ok
+INSERT INTO db.keys SELECT (i + 100000) * 7919 FROM range(5000) r(i)
+
+query II
+SELECT count(*), count(DISTINCT k) FROM db.keys
+----
+55000	55000
+
+// ---- test/sql/index/art/storage/test_art_wal_replay_with_buffer.test:32-36  (uses: path:buffer, path:storage)
+statement ok
+CREATE TABLE tbl (u_2 UNION("string" VARCHAR, "bool" BOOLEAN))
+
+statement ok
+INSERT INTO tbl VALUES ('helloo');
+
+statement ok
+INSERT INTO tbl VALUES ('hellooo');
+
+query I
+SELECT * FROM tbl ORDER BY ALL;
+----
+helloo
+hellooo
+
+// ---- test/sql/index/art/storage/test_art_wal_replay_with_buffer_concurrent.test:48-61  (uses: path:buffer, path:storage)
+statement ok
+CREATE TABLE tbl (u_2 UNION("string" VARCHAR, "bool" BOOLEAN))
+
+statement ok
+INSERT INTO tbl VALUES ('helloo');
+
+statement ok
+INSERT INTO tbl VALUES ('hellooo_{threadid}');
+
+query I
+SELECT * FROM tbl ORDER BY ALL;
+----
+helloo
+hellooo_0
+hellooo_1
+hellooo_2
+hellooo_3
+hellooo_4
+hellooo_5
+hellooo_6
+hellooo_7
+hellooo_8
+hellooo_9
+
+// ---- test/api/test_object_cache.cpp:87-105  (uses: GetBufferPool, GetUsedMemory)
+TEST_CASE("Test ObjectCache memory accounting", "[api][object_cache]") {
+	DuckDB db;
+	Connection con(db);
+	auto &context = *con.context;
+	auto &cache = ObjectCache::GetObjectCache(context);
+	auto &buffer_pool = DatabaseInstance::GetDatabase(context).GetBufferPool();
+	const idx_t initial_memory = buffer_pool.GetUsedMemory();
+
+	// Put and check accountable memory for buffer pool.
+	constexpr idx_t obj_size = 1024 * 1024;
+	cache.Put("evictable1", make_shared_ptr<EvictableTestObject>(1, obj_size));
+	const idx_t after_put_memory = buffer_pool.GetUsedMemory();
+	REQUIRE(after_put_memory == initial_memory + obj_size);
+
+	// Delete and check accountable memory for buffer pool.
+	cache.Delete("evictable1");
+	const idx_t after_delete_memory = buffer_pool.GetUsedMemory();
+	REQUIRE(after_delete_memory == initial_memory);
+}
+
+# Programs to repair
+
+## gen_16.cpp (compile)
+Intent: Checks allocation size alignment calculations via BufferManager for PARQUET_READER buffers.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_16.cpp:10:56: error: incomplete type ‘duckdb::BufferManager’ used in nested name specifier
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto &context = *con.context;
+		auto &manager = duckdb::BufferManager::GetBufferManager(context);
+		auto alloc_size = manager.GetAllocSize(1000);
+		std::cout << "Alloc size for 1000 bytes: " << (alloc_size >= 1000 ? "true" : "false") << std::endl;
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_17.cpp (compile)
+Intent: Probes buffer pool purge threshold behavior with high churn of PARQUET_READER blocks.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_17.cpp:10:56: error: incomplete type ‘duckdb::BufferManager’ used in nested name specifier
+gen_17.cpp:12:72: error: ‘PARQUET_READER’ is not a member of ‘duckdb::MemoryTag’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto &context = *con.context;
+		auto &manager = duckdb::BufferManager::GetBufferManager(context);
+		for (int i = 0; i < 500; i++) {
+			auto pin = manager.Allocate(duckdb::MemoryTag::PARQUET_READER, 1024, true);
+		}
+		std::cout << "Successfully performed high churn of PARQUET_READER buffers" << std::endl;
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_18.cpp (compile)
+Intent: Inspects block state transitions between loaded and unloaded for PARQUET_READER allocations.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_18.cpp:10:56: error: incomplete type ‘duckdb::BufferManager’ used in nested name specifier
+gen_18.cpp:11:64: error: ‘PARQUET_READER’ is not a member of ‘duckdb::MemoryTag’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto &context = *con.context;
+		auto &manager = duckdb::BufferManager::GetBufferManager(context);
+		auto pin = manager.Allocate(duckdb::MemoryTag::PARQUET_READER, 4096, true);
+		auto block = pin.GetBlockHandle();
+		auto state1 = block->GetMemory().GetState();
+		pin.Destroy();
+		auto state2 = block->GetMemory().GetState();
+		std::cout << "Block states observed successfully" << std::endl;
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_19.cpp (compile)
+Intent: Mixes PARQUET_READER and HASH_TABLE buffer allocations to test eviction queue consistency under mixed workloads.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_19.cpp:10:56: error: incomplete type ‘duckdb::BufferManager’ used in nested name specifier
+gen_19.cpp:12:71: error: ‘PARQUET_READER’ is not a member of ‘duckdb::MemoryTag’
+gen_19.cpp:13:71: error: ‘HASH_TABLE’ is not a member of ‘duckdb::MemoryTag’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto &context = *con.context;
+		auto &manager = duckdb::BufferManager::GetBufferManager(context);
+		for (int i = 0; i < 50; i++) {
+			auto p1 = manager.Allocate(duckdb::MemoryTag::PARQUET_READER, 2048, true);
+			auto p2 = manager.Allocate(duckdb::MemoryTag::HASH_TABLE, 2048, true);
+		}
+		std::cout << "Mixed PARQUET_READER and HASH_TABLE buffer churn completed" << std::endl;
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_20.cpp (compile)
+Intent: Validates reader count tracking on block memory for pinned PARQUET_READER blocks.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_20.cpp:10:56: error: incomplete type ‘duckdb::BufferManager’ used in nested name specifier
+gen_20.cpp:11:64: error: ‘PARQUET_READER’ is not a member of ‘duckdb::MemoryTag’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto &context = *con.context;
+		auto &manager = duckdb::BufferManager::GetBufferManager(context);
+		auto pin = manager.Allocate(duckdb::MemoryTag::PARQUET_READER, 4096, true);
+		auto block = pin.GetBlockHandle();
+		auto readers = block->GetMemory().GetReaders();
+		std::cout << "Readers count on pinned parquet block: " << readers << std::endl;
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_21.cpp (compile)
+Intent: Probes whether PARQUET_READER memory tag uses the updated eviction queue tracking logic on buffer handle reuse.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_21.cpp:10:56: error: incomplete type ‘duckdb::BufferManager’ used in nested name specifier
+gen_21.cpp:13:64: error: ‘PARQUET_READER’ is not a member of ‘duckdb::MemoryTag’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto &context = *con.context;
+		auto &manager = duckdb::BufferManager::GetBufferManager(context);
+		auto &pool = duckdb::DatabaseInstance::GetDatabase(context).GetBufferPool();
+		const duckdb::idx_t size = 64 * 1024;
+		auto pin = manager.Allocate(duckdb::MemoryTag::PARQUET_READER, size, true);
+		auto block = pin.GetBlockHandle();
+		pin.Destroy();
+		for (duckdb::idx_t i = 0; i < 50; i++) {
+			auto repinned = manager.Pin(block);
+		}
+		std::cout << "Parquet reader block handle sequence: " << block->GetMemory().GetEvictionSequenceNumber() << std::endl;
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_22.cpp (compile)
+Intent: Exercises basic allocation and pinning behavior under the PARQUET_READER tag.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_22.cpp:10:56: error: incomplete type ‘duckdb::BufferManager’ used in nested name specifier
+gen_22.cpp:12:67: error: ‘PARQUET_READER’ is not a member of ‘duckdb::MemoryTag’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto &context = *con.context;
+		auto &manager = duckdb::BufferManager::GetBufferManager(context);
+		const duckdb::idx_t size = 4096;
+		auto handle = manager.Allocate(duckdb::MemoryTag::PARQUET_READER, size, true);
+		std::cout << "Allocated parquet reader buffer successfully, size: " << size << std::endl;
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_23.cpp (compile)
+Intent: Compares PARQUET_READER and HASH_TABLE tags regarding buffer pool eviction management.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_23.cpp:10:56: error: incomplete type ‘duckdb::BufferManager’ used in nested name specifier
+gen_23.cpp:11:65: error: ‘PARQUET_READER’ is not a member of ‘duckdb::MemoryTag’
+gen_23.cpp:12:65: error: ‘HASH_TABLE’ is not a member of ‘duckdb::MemoryTag’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto &context = *con.context;
+		auto &manager = duckdb::BufferManager::GetBufferManager(context);
+		auto pin1 = manager.Allocate(duckdb::MemoryTag::PARQUET_READER, 1024, true);
+		auto pin2 = manager.Allocate(duckdb::MemoryTag::HASH_TABLE, 1024, true);
+		std::cout << "Both memory tags allocated successfully" << std::endl;
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_24.cpp (compile)
+Intent: Tests buffer pool stability and queue invariants when churning PARQUET_READER buffers.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_24.cpp:10:56: error: incomplete type ‘duckdb::BufferManager’ used in nested name specifier
+gen_24.cpp:12:72: error: ‘PARQUET_READER’ is not a member of ‘duckdb::MemoryTag’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto &context = *con.context;
+		auto &manager = duckdb::BufferManager::GetBufferManager(context);
+		for (int i = 0; i < 100; i++) {
+			auto pin = manager.Allocate(duckdb::MemoryTag::PARQUET_READER, 2048, true);
+		}
+		std::cout << "Completed parquet tag buffer churn" << std::endl;
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_25.cpp (compile)
+Intent: Validates that the PARQUET_READER memory tag is recognized and correctly processed by the buffer manager.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_25.cpp:10:56: error: incomplete type ‘duckdb::BufferManager’ used in nested name specifier
+gen_25.cpp:11:67: error: ‘PARQUET_READER’ is not a member of ‘duckdb::MemoryTag’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto &context = *con.context;
+		auto &manager = duckdb::BufferManager::GetBufferManager(context);
+		auto handle = manager.Allocate(duckdb::MemoryTag::PARQUET_READER, 512, false);
+		std::cout << "Non-destroyable parquet reader allocation succeeded" << std::endl;
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_26.cpp (compile)
+Intent: Checks live queue entry status for PARQUET_READER blocks during repeated unpin and pin operations.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_26.cpp:10:56: error: incomplete type ‘duckdb::BufferManager’ used in nested name specifier
+gen_26.cpp:11:64: error: ‘PARQUET_READER’ is not a member of ‘duckdb::MemoryTag’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto &context = *con.context;
+		auto &manager = duckdb::BufferManager::GetBufferManager(context);
+		auto pin = manager.Allocate(duckdb::MemoryTag::PARQUET_READER, 4096, true);
+		auto block = pin.GetBlockHandle();
+		pin.Destroy();
+		bool live1 = block->GetMemory().HasLiveQueueEntry(block->lock);
+		auto pin2 = manager.Pin(block);
+		bool live2 = block->GetMemory().HasLiveQueueEntry(block->lock);
+		std::cout << "Has live queue entry unpinned: " << (live1 ? "true" : "false") << ", pinned: " << (live2 ? "true" : "false") << std::endl;
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_27.cpp (compile)
+Intent: Probes buffer pool memory limit adjustments while maintaining PARQUET_READER allocations.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_27.cpp:11:56: error: incomplete type ‘duckdb::BufferManager’ used in nested name specifier
+gen_27.cpp:12:64: error: ‘PARQUET_READER’ is not a member of ‘duckdb::MemoryTag’
+gen_27.cpp:13:35: error: invalid use of incomplete type ‘class duckdb::BufferPool’
+gen_27.cpp:14:17: error: invalid use of incomplete type ‘class duckdb::BufferPool’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto &context = *con.context;
+		auto &pool = duckdb::DatabaseInstance::GetDatabase(context).GetBufferPool();
+		auto &manager = duckdb::BufferManager::GetBufferManager(context);
+		auto pin = manager.Allocate(duckdb::MemoryTag::PARQUET_READER, 8192, true);
+		const auto used = pool.GetUsedMemory();
+		pool.SetLimit(used + 1024, "");
+		std::cout << "Successfully set buffer pool limit near usage with parquet buffer" << std::endl;
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_28.cpp (compile)
+Intent: Retrieves eviction queue info after allocating PARQUET_READER blocks.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_28.cpp:11:56: error: incomplete type ‘duckdb::BufferManager’ used in nested name specifier
+gen_28.cpp:13:61: error: ‘PARQUET_READER’ is not a member of ‘duckdb::MemoryTag’
+gen_28.cpp:15:29: error: invalid use of incomplete type ‘class duckdb::BufferPool’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto &context = *con.context;
+		auto &pool = duckdb::DatabaseInstance::GetDatabase(context).GetBufferPool();
+		auto &manager = duckdb::BufferManager::GetBufferManager(context);
+		for (int i = 0; i < 10; i++) {
+			manager.Allocate(duckdb::MemoryTag::PARQUET_READER, 4096, true);
+		}
+		auto info = pool.GetEvictionQueueInfo();
+		std::cout << "Eviction queue info retrieved successfully, queues count: " << info.size() << std::endl;
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_29.cpp (compile)
+Intent: Verifies that block memory correctly reports PARQUET_READER memory tag.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_29.cpp:10:56: error: incomplete type ‘duckdb::BufferManager’ used in nested name specifier
+gen_29.cpp:11:64: error: ‘PARQUET_READER’ is not a member of ‘duckdb::MemoryTag’
+gen_29.cpp:13:92: error: ‘PARQUET_READER’ is not a member of ‘duckdb::MemoryTag’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto &context = *con.context;
+		auto &manager = duckdb::BufferManager::GetBufferManager(context);
+		auto pin = manager.Allocate(duckdb::MemoryTag::PARQUET_READER, 1024, true);
+		auto block = pin.GetBlockHandle();
+		bool is_parquet = (block->GetMemory().GetMemoryTag() == duckdb::MemoryTag::PARQUET_READER);
+		std::cout << "Block memory tag matches PARQUET_READER: " << (is_parquet ? "true" : "false") << std::endl;
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_30.cpp (compile)
+Intent: Allocates multiple PARQUET_READER buffers of varying sizes to test buffer manager bookkeeping.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_30.cpp:10:56: error: incomplete type ‘duckdb::BufferManager’ used in nested name specifier
+gen_30.cpp:13:79: error: ‘PARQUET_READER’ is not a member of ‘duckdb::MemoryTag’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto &context = *con.context;
+		auto &manager = duckdb::BufferManager::GetBufferManager(context);
+		std::vector<duckdb::BufferHandle> handles;
+		for (int i = 1; i <= 5; i++) {
+			handles.push_back(manager.Allocate(duckdb::MemoryTag::PARQUET_READER, i * 1024, true));
+		}
+		std::cout << "Allocated 5 parquet reader buffers of varying sizes" << std::endl;
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

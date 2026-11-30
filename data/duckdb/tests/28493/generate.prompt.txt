@@ -1,0 +1,377 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28493: Add a warnings_as_errors unittester mode and CI config run
+
+## Description
+This adds a mode to the unittester that turns DuckDB warnings into errors, plus a CI config run that uses it. Tests can then no longer quietly rely on deprecated behavior such as the no-op `PRAGMA enable_verification`.
+
+### The mode
+- New test config option `warnings_as_errors` (also available as `--warnings-as-errors` / `--no-warnings-as-errors`). With it on, the runner sets `logging_level='WARNING'`, `enable_logging=true` and `warnings_as_errors=true` on every database it creates. That uses the existing `warnings_as_errors` setting, so a statement that logs a warning fails with the warning as its error:
+  ```
+  Query unexpectedly failed! (test/...:4)!
+  PRAGMA enable_verification;
+  Invalid Input Error: The 'enable_verification' pragma no longer has any effect; it is deprecated and will be removed in a future release.
+  ```
+- `test/configs/warnings_as_errors.json` runs the suite in this mode. It is added to `TEST_CONFIGS_QUERY_VERIFICATION`, so it runs in the "Linux Config (Query Verification)" CI job.
+- AGENTS.md now mentions the rule.
+
+### Cleanups so the config passes
+- Removed the no-op `PRAGMA enable/disable_verification` and `enable/disable_object_cache` from 60 tests, along with comments that explained them.
+- Rewrote `PRAGMA name=value` to `SET name=value` in 796 tests. This is a mechanical change in its own commit. Bare identifier values are quoted, because `SET explain_output=all` does not parse while the PRAGMA form converted identifiers to strings. Malformed PRAGMA lines that test parser errors are left as they are. `pragma_assignment_deprecated.test` still covers the deprecated form.
+- Replaced implicit identifier-to-string conversions in about 20 tests with string literals: bare type names in `columns=` / `hive_types=` / `dtypes=`, double-quoted file paths, `format = auto`, and similar. `SHOW t` / `SHOW (query)` are now `DESCRIBE`, and an unordered `OFFSET` now has `ORDER BY rowid`.
+
+### Engine fixes found by the new config
+- **COPY `PARTITION_BY` warned for JSON/GeoJSON.** Formats that do not register `copy_options` skipped the generic COPY option list, so `PARTITION_BY (part)` with a bare column was treated as a deprecated identifier conversion. Parquet was already exempt and tested. Added `test/sql/json/copy_json_partition_by_identifier.test`.
+- **`CALL enable_logging()` always warned that CLI warnings may be lost**, even when it kept the shell's log storage or the shell was not involved at all. It now warns only when it moves logging away from `shell_log_storage`. A shell test covers the no-warning case.
+
+### Skipped in this config (132 tests, grouped by reason in the JSON)
+- Tests that check a warning on purpose, or the behavior with `warnings_as_errors` off.
+- Logging tests that rely on the default logging configuration, which this config changes.
+- Tests of deprecated settings: `lambda_syntax` (35), `profiling_mode` (12), `delim_join_as_cte`, `error_on_division_by_zero`, `*_metadata_reuse`, `old_implicit_casting`, `legacy_*`, and `extension_directory` (9, which could migrate to `extension_directories` in a follow-up).
+- Views stored by older versions with the lambda arrow syntax.
+- Tests whose queries apply `OFFSET` to an unordered input.
+- **Possible false positive, needs a decision:** table macros such as `histogram_values(tbl, col)`, `compute_top_k(...)` and `query_table(tbl)` take table and column names as bare identifiers, which the identifier-conversion deprecation warns about. Following the warning's advice changes the result: `histogram_values('integers', 'i')` bins the constant string `'i'` instead of column `i`. These 9 tests are skipped instead of "fixed". The deprecation probably needs to exempt table-macro parameters.
+
+### Testing
+- `build/reldebug/test/run --test-config test/configs/warnings_as_errors.json`: 6123 passed, 0 failed (77 skipped by `require`/`require-env`)
+- `build/reldebug/test/run` (default, no config) after the rewrite: 8824 passed, 1 failed. The failure is `Test path canoni
+[... truncated, 791 more characters]
+
+## Commit message
+This adds a mode to the unittester that turns DuckDB warnings into
+errors, plus a CI config run that uses it. Tests can then no longer
+quietly rely on deprecated behavior such as the no-op `PRAGMA
+enable_verification`.
+
+### The mode
+- New test config option `warnings_as_errors` (also available as
+`--warnings-as-errors` / `--no-warnings-as-errors`). With it on, the
+runner sets `logging_level='WARNING'`, `enable_logging=true` and
+`warnings_as_errors=true` on every database it creates. That uses the
+existing `warnings_as_errors` setting, so a statement that logs a
+warning fails with the warning as its error:
+  ```
+  Query unexpectedly failed! (test/...:4)!
+  PRAGMA enable_verification;
+Invalid Input Error: The 'enable_verification' pragma no longer has any
+effect; it is deprecated and will be removed in a future release.
+  ```
+- `test/configs/warnings_as_errors.json` runs the suite in this mode. It
+is added to `TEST_CONFIGS_QUERY_VERIFICATION`, so it runs in the "Linux
+Config (Query Verification)" CI job.
+- AGENTS.md now mentions the rule.
+
+### Cleanups so the config passes
+- Removed the no-op `PRAGMA enable/disable_verification` and
+`enable/disable_object_cache` from 60 tests, along with comments that
+explained them.
+- Rewrote `PRAGMA name=value` to `SET name=value` in 796 tests. This is
+a mechanical change in its own commit. Bare identifier values are
+quoted, because `SET explain_output=all` does not parse while the PRAGMA
+form converted identifiers to strings. Malformed PRAGMA lines that test
+parser errors are left as they are. `pragma_assignment_deprecated.test`
+still covers the deprecated form.
+- Replaced implicit identifier-to-string conversions in about 20 tests
+with string literals: bare type names in `columns=` / `hive_types=` /
+`dtypes=`, double-quoted file paths, `format = auto`, and similar. `SHOW
+t` / `SHOW (query)` are now `DESCRIBE`, and an unordered `OFFSET` now
+has `ORDER BY rowid`.
+
+### Engine fixes found by the new config
+- **COPY `PARTITION_BY` warn
+[... truncated, 2789 more characters]
+
+## Discussion before merge
+- Robinho-MR: Pushed 7b64850fa15. It only changes `test/configs/warnings_as_errors.json`: tests that set the deprecated `lambda_syntax` setting now skip the warnings-as-errors config. That covers the 4 new main tests that failed Linux Config (Query Verification): `lambda_dot_calls.test`, `lambda_dot_calls_json.test`, `lambda_dot_calls_nested_schema.test` and `test_json_arrow_chain_precedence.test`. It also covers the two `reduce_*.test_slow` files that still set it.
+
+The push turned off auto-merge and the PR went back to draft, so it needs to be marked ready and auto-merge re-enabled. Sorry for the extra round.
+- Robinho-MR: The merge queue removed this at 17:34 because of a failed check. In merge_group run 42861804644, Linux Relassert timed out on two tests after their retries: `test/sql/join/hash_join/hash_join_dict_surviving_computed_build.test` and `test/sql/aggregate/aggregates/test_filter_clause_sharing.test`. Neither touches warnings-as-errors handling. The first has also timed out at 300s on other PRs' runs today. Every other test in that job passed (930/931). Could it be queued again?
+- duckdb-bot: The CLI now silently loses warnings for some logging changes. A higher level or log type filter keeps `shell_log_storage`, so this check skips the notice even though later warnings no longer reach it. On the base, every call printed the notice. Could we also warn when the new configuration stops logging `WARNING` entries, for example with a level above `WARNING` or an enabled log type list?
+
+```sql
+CALL enable_logging(level = 'error');
+-- base: WARNING: The logging settings have been changed so you may lose warnings printed in the CLI.
+-- head: no notice
+PRAGMA enable_verification;
+-- base and head: its deprecation warning is no longer printed
+```
+
+The same happens with `CALL enable_logging('QueryLog');`.
+- duckdb-bot: These table-macro tests do not need to be skipped. The warning concerns only the table name: quoting it while keeping the column as an identifier preserves the result without a warning. Quoting the column too makes it a constant string. `test/sql/aggregate/aggregates/histogram_table_function.test` passes under this config with only the table names quoted in `histogram_values` and `histogram`, and fails unchanged. I would fix those calls and remove the skip; the deprecation probably needs no exemption for table-macro parameters.
+
+```sql
+SELECT * FROM histogram_values('integers', i, bin_count := 2);
+-- 60 1, 80 0, 100 1, no warning
+SELECT * FROM histogram_values('integers', 'i', bin_count := 2);
+-- i 2: the column becomes a constant string
+```
+- duckdb-bot: This assertion can pass even when the statement fails, because it only checks that the text is absent from stdout. That can hide a failure unrelated to the notice. I would use the existing `check_not_exist` helper, which also checks the exit status; this replacement passes on the head.
+
+```suggestion
+    result.check_not_exist("The logging settings have been changed")
+```
+- Robinho-MR: Fixed in 2d96a34d3ba. The notice is now also printed when the shell storage stays but warnings stop reaching it: a level above `WARNING`, or an enabled log type list. New parametrized shell test `test_dropping_warnings_from_shell_log_storage_warns` covers `enable_logging(level = 'error')` and `enable_logging('QueryLog')`. It fails without the change, and `test_keeping_shell_log_storage_does_not_warn` still passes.
+
+## Changed functions (from changes.py)
+- duckdb::EnableLogging(ClientContext &, TableFunctionInput &, DataChunk &) (private); reached from the public API through: duckdb::EnableLoggingFun::RegisterFunction(BuiltinFunctions &)
+- duckdb::Binder::BindCopyOptions(CopyInfo &, const CopyFunction &) (private); reached from the public API through: duckdb::BindCopyOption(ClientContext &, Binder &, const Identifier &, unique_ptr<ParsedExpression> &, TableFunctionBinder::IdentifierConversionPolicy), duckdb::BindOrderByNodes(Binder &, TableIndex, const Identifier &, const vector<Identifier> &, const vector<LogicalType> &, vector<OrderByNode> &), duckdb::ParseOrderByColumns(Binder &, const vector<Value> &, const BoundStatement &, const Identifier &), duckdb::BindContext::BindContext(Binder &), duckdb::BindScalarFunctionInput::BindScalarFunctionInput(ClientContext &, BoundScalarFunction &, vector<unique_ptr<Expression>> &, optional_ptr<Binder>), duckdb::BindScalarFunctionInput::GetBinder(), duckdb::Binder::BeginSubqueryBind(Binder &, ExpressionBinder &), duckdb::Binder::CreateBinder(ClientContext &, optional_ptr<Binder>, BinderType), duckdb::Binder::RegisterEntryRead(optional_ptr<Binder>, ClientContext &, CatalogEntry &), duckdb::CTEBindState::CTEBindState(Binder &, QueryNode &, const vector<Identifier> &)
+- duckdb::Binder::GetFullCopyOptionsList(const CopyFunction &, CopyOptionMode) (private); reached from the public API through: duckdb::BindCopyOption(ClientContext &, Binder &, const Identifier &, unique_ptr<ParsedExpression> &, TableFunctionBinder::IdentifierConversionPolicy), duckdb::BindOrderByNodes(Binder &, TableIndex, const Identifier &, const vector<Identifier> &, const vector<LogicalType> &, vector<OrderByNode> &), duckdb::ParseOrderByColumns(Binder &, const vector<Value> &, const BoundStatement &, const Identifier &), duckdb::BindContext::BindContext(Binder &), duckdb::BindScalarFunctionInput::BindScalarFunctionInput(ClientContext &, BoundScalarFunction &, vector<unique_ptr<Expression>> &, optional_ptr<Binder>), duckdb::BindScalarFunctionInput::GetBinder(), duckdb::Binder::BeginSubqueryBind(Binder &, ExpressionBinder &), duckdb::Binder::CreateBinder(ClientContext &, optional_ptr<Binder>, BinderType), duckdb::Binder::RegisterEntryRead(optional_ptr<Binder>, ClientContext &, CatalogEntry &), duckdb::CTEBindState::CTEBindState(Binder &, QueryNode &, const vector<Identifier> &)
+- duckdb::PhysicalPlanGenerator::CreatePlan(LogicalLimit &) (private); reached from the public API through: duckdb::PlanIndexInput::PlanIndexInput(ClientContext &, LogicalCreateIndex &, PhysicalPlanGenerator &, PhysicalOperator &, shared_ptr<IndexTypeInfo>), duckdb::IndexTypeSet::FindByName(const string &), duckdb::IndexTypeSet::RegisterIndexType(const IndexType &), duckdb::DBConfig::GetIndexTypes(), duckdb::CastFunctionSet::CastFunctionSet(DBConfig &), duckdb::DBConfig::Get(AttachedDatabase &), duckdb::DBConfig::GetConfig(ClientContext &), duckdb::DBConfig::GetConfig(DatabaseInstance &), duckdb::DBConfig::GetConfig(const ClientContext &), duckdb::DBConfig::GetConfig(const DatabaseInstance &)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/execution/physical_plan/plan_limit.cpp b/src/execution/physical_plan/plan_limit.cpp
+index f76c1a92d9e..684b2b82d6f 100644
+--- a/src/execution/physical_plan/plan_limit.cpp
++++ b/src/execution/physical_plan/plan_limit.cpp
+@@ -175,7 +175,8 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalLimit &op) {
+ 	auto &plan = CreatePlan(*op.children[0]);
+ 	auto *limit_child = &plan;
+ 	auto total_limit = GetLimit(op.limit_val, op.offset_val);
+-	if (op.offset_val.Type() != LimitNodeType::UNSET && !PreserveInsertionOrder(plan)) {
++	bool zero_offset = op.offset_val.Type() == LimitNodeType::CONSTANT_VALUE && op.offset_val.GetConstantValue() == 0;
++	if (op.offset_val.Type() != LimitNodeType::UNSET && !zero_offset && !PreserveInsertionOrder(plan)) {
+ 		DUCKDB_LOG_WARNING(context,
+ 		                   "OFFSET is applied to a query whose row order is not guaranteed - the result may "
+ 		                   "differ between runs. This happens when the query contains order-breaking operators (e.g. "
+diff --git a/src/function/table/system/logging_utils.cpp b/src/function/table/system/logging_utils.cpp
+index 08f6c002c47..fc82ca6b6b0 100644
+--- a/src/function/table/system/logging_utils.cpp
++++ b/src/function/table/system/logging_utils.cpp
+@@ -50,12 +50,20 @@ static void VerifyFileStoragePath(LogManager &log_manager, const string &storage
+ static void EnableLogging(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
+ 	auto bind_data = data.bind_data->Cast<EnableLoggingBindData>();
+ 
+-	DUCKDB_LOG_WARNING(context, "The logging settings have been changed so you may lose warnings printed in the CLI.\n"
+-	                            "To continue printing warnings to the console, set storage='shell_log_storage'.\n"
+-	                            "For more info see https://duckdb.org/docs/current/operations_manual/logging/overview.")
+-
+ 	auto &log_manager = context.db->GetLogManager();
+ 
++	// warnings stop being printed in the CLI when they no longer reach the shell's storage
++	static constexpr const char *SHELL_LOG_STORAGE = "shell_log_storage";
++	const bool leaves_shell_storage = !StringUtil::CIEquals(bind_data.config.storage, SHELL_LOG_STORAGE);
++	const bool drops_warnings = bind_data.config.level > LogLevel::LOG_WARNING || !bind_data.log_types_to_set.empty();
++	if (StringUtil::CIEquals(log_manager.GetConfig().storage, SHELL_LOG_STORAGE) &&
++	    (leaves_shell_storage || drops_warnings)) {
++		DUCKDB_LOG_WARNING(context,
++		                   "The logging settings have been changed so you may lose warnings printed in the CLI.\n"
++		                   "To continue printing warnings to the console, set storage='shell_log_storage'.\n"
++		                   "For more info see https://duckdb.org/docs/current/operations_manual/logging/overview.")
++	}
++
+ 	// a prepared call can run after the storage it was bound against changed
+ 	VerifyFileStoragePath(log_manager, bind_data.config.storage, bind_data.storage_config);
+diff --git a/src/planner/binder/statement/bind_copy.cpp b/src/planner/binder/statement/bind_copy.cpp
+index 43d413ba57c..440bb1b18d8 100644
+--- a/src/planner/binder/statement/bind_copy.cpp
++++ b/src/planner/binder/statement/bind_copy.cpp
+@@ -60,7 +60,9 @@ void IsFormatExtensionKnown(const string &format) {
+ identifier_map_t<CopyOption> Binder::GetFullCopyOptionsList(const CopyFunction &function, CopyOptionMode mode) {
+ 	identifier_map_t<CopyOption> copy_options;
+ 	CopyOptionsInput input(copy_options);
+-	function.copy_options(context, input);
++	if (function.copy_options) {
++		function.copy_options(context, input);
++	}
+ 
+ 	// first erase all options that don't match this type
+ 	if (mode != CopyOptionMode::READ_WRITE) {
+@@ -805,10 +807,8 @@ void Binder::BindCopyFormat(CopyInfo &info) {
+ }
+ 
+ void Binder::BindCopyOptions(CopyInfo &info, const CopyFunction &function) {
+-	identifier_map_t<CopyOption> copy_options;
+-	if (function.copy_options) {
+-		copy_options = GetFullCopyOptionsList(function, CopyOptionMode::READ_WRITE);
+-	}
++	// formats without their own option list still take the generic ones, such as PARTITION_BY
++	auto copy_options = GetFullCopyOptionsList(function, CopyOptionMode::READ_WRITE);
+ 	unique_ptr<ParsedExpression> partition_path;
+ 	for (auto &[option_name, option_expr] : info.parsed_options) {
+ 		if (option_name == "partition_path") {
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit 9a031795d that use the changed code.
+// Names searched (test lines using each): RegisterFunction (69), BindCopyOption (0), BindOrderByNodes (0), ParseOrderByColumns (0), BindContext (0), BindScalarFunctionInput (0), GetBinder (0), BeginSubqueryBind (0), CreateBinder (0), RegisterEntryRead (0), CTEBindState (0), PlanIndexInput (0), FindByName (0), RegisterIndexType (1), GetIndexTypes (1), CastFunctionSet (0), Get (45), GetConfig (0), EnableLogging (0), BindCopyOptions (0), GetFullCopyOptionsList (0), CreatePlan (42), enable_logging (121), warnings_as_errors (0)
+
+// ---- test/sql/storage/wal_checkpoint_unknown_index_type.cpp:7-31  (uses: GetIndexTypes, RegisterIndexType)
+#include "test_helpers.hpp"
+
+using namespace duckdb;
+
+namespace {
+
+constexpr const char *TEST_INDEX_TYPE = "TEST_EXTENSION_INDEX";
+
+//! Models an index type provided by an extension, by registering ART under another name.
+void RegisterTestIndexType(DuckDB &db) {
+	auto index_type = ART::GetARTIndexType();
+	index_type.name = TEST_INDEX_TYPE;
+	DBConfig::GetConfig(*db.instance).GetIndexTypes().RegisterIndexType(index_type);
+}
+
+//! Reading the WAL file while the database is open is not portable, so we go through the database size.
+void RequireWALEmpty(Connection &con, const bool empty) {
+	auto result = con.Query("SELECT wal_size = '0 bytes' FROM pragma_database_size()");
+	REQUIRE(CHECK_COLUMN(result, 0, {Value::BOOLEAN(empty)}));
+}
+
+} // namespace
+
+TEST_CASE("Checkpoint buffered replays of an index type that is not loaded", "[storage][wal]") {
+	auto config = GetTestConfig();
+
+// ---- test/optimizer/expression_type_serialization.cpp:105-147  (uses: CreatePlan, RegisterFunction)
+TEST_CASE("Deserialized bind-expression replacements retain result annotations", "[serialization][expression_types]") {
+	DuckDB db(nullptr);
+	Connection connection(db);
+	ExtensionLoader loader(*db.instance, "expression_type_copy");
+	ScalarFunction function("copy_string", {LogicalType::VARCHAR}, LogicalType::VARCHAR, ScalarFunction::NopFunction);
+	function.SetBindCallback(
+	    [](BindScalarFunctionInput &) -> unique_ptr<FunctionData> { return make_uniq<ReplacementBindData>(false); });
+	function.SetSerializeCallback([](Serializer &, const optional_ptr<FunctionData>, const BoundScalarFunction &) {});
+	function.SetDeserializeCallback([](Deserializer &, BoundScalarFunction &) -> unique_ptr<FunctionData> {
+		return make_uniq<ReplacementBindData>(true);
+	});
+	function.SetBindExpressionCallback([](FunctionBindExpressionInput &input) -> unique_ptr<Expression> {
+		if (!input.bind_data->Cast<ReplacementBindData>().replace) {
+			return nullptr;
+		}
+		if (input.children[0]->Cast<BoundConstantExpression>().GetValue() == Value("42")) {
+			return make_uniq<BoundConstantExpression>(Value::INTEGER(42));
+		}
+		return input.children[0]->Copy();
+	});
+	loader.RegisterFunction(std::move(function));
+	connection.BeginTransaction();
+	Parser parser(*connection.context);
+	parser.ParseQuery("SELECT copy_string('A') COLLATE nocase AS annotated");
+	Planner planner(*connection.context);
+	planner.CreatePlan(std::move(parser.statements[0]));
+	auto &expression = *planner.plan->expressions[0];
+	REQUIRE(expression.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION);
+	CheckExpressionTypes(*connection.context, expression);
+	auto copy = CopyExpression(*connection.context, expression, StorageCompatibility::Latest());
+	REQUIRE(copy->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT);
+	REQUIRE(copy->Cast<BoundConstantExpression>().GetValue() == Value("A"));
+	parser.statements.clear();
+	parser.ParseQuery("SELECT copy_string('42') COLLATE nocase AS annotated");
+	Planner cast_planner(*connection.context);
+	cast_planner.CreatePlan(std::move(parser.statements[0]));
+	auto &cast_expression = *cast_planner.plan->expressions[0];
+	CheckExpressionTypes(*connection.context, cast_expression);
+	auto cast_copy = CopyExpression(*connection.context, cast_expression, StorageCompatibility::Latest());
+	REQUIRE(cast_copy->GetExpressionType() == ExpressionType::OPERATOR_CAST);
+
+	connection.Rollback();
+}
+
+// ---- test/optimizer/pushdown/join_filter_pushdown_integer_chain.test:31-32  (uses: enable_logging)
+statement ok
+CALL enable_logging('PhysicalOperator');
+
+// ---- test/sql/attach/external_resource_attach_failure.test:5-6  (uses: enable_logging)
+statement ok
+CALL enable_logging('ExternalResource', storage='memory');
+
+// ---- test/sql/attach/external_resource_option_collision.test:5-6  (uses: enable_logging)
+statement ok
+CALL enable_logging('ExternalResource', storage='memory');
+
+// ---- test/sql/catalog/function/default_macro_shadowing_logging.test:8-9  (uses: enable_logging)
+statement ok
+CALL enable_logging('QueryLog', storage = 'memory');
+
+// ---- test/sql/cte/materialized/cte_buffered_consumer_cycle_demotion.test:14-15  (uses: enable_logging)
+statement ok
+CALL enable_logging('PhysicalOperator', storage='memory');
+
+// ---- test/sql/cte/recursive_cte_invariant_build_logging.test:11-13  (uses: enable_logging)
+# Unseeded sampling is non-repeatable and cannot be frozen in an invariant build.
+statement ok
+CALL enable_logging('PhysicalOperator');
+
+// ---- test/sql/cte/recursive_cte_invariant_build_logging.test:57-58  (uses: enable_logging)
+statement ok
+CALL enable_logging('PhysicalOperator');
+
+// ---- test/sql/cte/recursive_cte_key_finalize_owned_state.test:21-22  (uses: enable_logging)
+statement ok
+CALL enable_logging('PhysicalOperator');
+
+// ---- test/sql/cte/recursive_cte_logging.test:30-31  (uses: enable_logging)
+statement ok
+CALL enable_logging('PhysicalOperator');
+
+// ---- test/sql/cte/recursive_cte_logging.test:80-81  (uses: enable_logging)
+statement ok
+CALL enable_logging('PhysicalOperator');
+
+// ---- test/sql/cte/recursive_cte_parallel_output_publication.test:13-14  (uses: enable_logging)
+statement ok
+CALL enable_logging('PhysicalOperator');
+
+// ---- test/sql/join/external/null_safe_runtime_filter_external.test:32-33  (uses: enable_logging)
+statement ok
+CALL enable_logging('PhysicalOperator');
+
+// ---- test/sql/logging/enable_logging_file_keeps_path.test:11-13  (uses: enable_logging)
+# a switch to another storage that fails puts back the file storage with its path
+statement ok
+CALL enable_logging(storage = 'file', storage_config = {'path': '{TEMP_DIR}/keeps_path_switch'});
+
+// ---- test/sql/logging/enable_logging_file_keeps_path.test:18-21  (uses: enable_logging)
+statement error
+CALL enable_logging(storage = 'memory', storage_config = {'delim': '|'});
+----
+delim
+
+// ---- test/sql/logging/enable_logging_file_no_path.test:7-9  (uses: enable_logging)
+# Normalize to in-memory storage
+statement ok
+CALL enable_logging(storage='memory')
+
+# Task
+Write 20 test programs for this pull request. Return JSON with a "tests" array; each item has "name" (short snake_case), "intent" (one sentence: what behavior it probes) and "code" (the complete C++ program).

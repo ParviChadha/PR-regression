@@ -1,0 +1,752 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #27453: [Fix #27439] Tokenizer returns the dot in a qualified name like t.a as a numeric constant in DuckDB v2.0
+
+## Description
+Fixes: #27439 
+extend the CharacterIsInitialNumber check in base_tokenizer so that '.' starts a number only if the next character is a digit.
+Before: 
+<img width="1094" height="226" alt="image" src="https://github.com/user-attachments/assets/de79e150-00f6-42f9-b8cb-86101632ecbe" />
+
+After: 
+<img width="1091" height="181" alt="image" src="https://github.com/user-attachments/assets/8179ea73-95ef-4404-8020-5da87599abc9" />
+
+## Commit message
+Fixes: #27439
+extend the CharacterIsInitialNumber check in base_tokenizer so that '.'
+starts a number only if the next character is a digit.
+Before:
+<img width="1094" height="226" alt="image"
+src="https://github.com/user-attachments/assets/de79e150-00f6-42f9-b8cb-86101632ecbe"
+/>
+
+After:
+<img width="1091" height="181" alt="image"
+src="https://github.com/user-attachments/assets/8179ea73-95ef-4404-8020-5da87599abc9"
+/>
+
+## Linked issue #27439: Tokenizer returns the dot in a qualified name like t.a as a numeric constant in DuckDB v2.0 (an operator in v1.5.6)
+### What happens?
+
+In DuckDB v2.0, `Parser::Tokenize` classifies the `.` that separates the parts of a qualified name (`t.a`, `db.main.t`, `"My Table"."My Col"`) as `NUMERIC_CONSTANT`. In v1.5.6 it's `OPERATOR`. This is visible through `duckdb.tokenize()` in Python, which returns `numeric_const` where v1.5.6 returned `operator`.
+
+Numbers that start or end with a dot (`.5`, `1.`) are `numeric_const` in both versions, as expected.
+
+This looks unintended. It seems to come from the PEG tokenizer:
+- `Tokenizer::CharacterIsInitialNumber` accepts `.`, so `.5` can be lexed as a number (`src/parser/peg/tokenizer/base_tokenizer.cpp:81`).
+- So a lone `.` enters the `NUMERIC` state.
+- The next character, e.g. the `a` in `t.a`, ends the number. The `.` is then pushed as a `NUMBER_LITERAL` (`base_tokenizer.cpp:506`).
+- `Parser::Tokenize` maps that to `SIMPLIFIED_TOKEN_NUMERIC_CONSTANT` (`src/parser/parser.cpp:397`).
+
+Parsing isn't affected, but anything that relies on token types is. That includes syntax highlighting, and tools that look for `identifier operator('.') identifier` to recognize qualified names.
+
+Other v2.0 changes to token types look deliberate, and they are improvements. For example, `::`, `->`, `->>`, `//` and `**` changed from `keyword` to `operator`, and `test/api/capi/v2/test_capi_v2_tokenizer.cpp` pins several of them. No test there covers `.`.
+
+The source is unchanged on `main` (f2b0bad0eb3e) and `v2.0-cyanoptera`.
+
+### To Reproduce
+
+Install each version in its own virtual environment, and run the script below in each:
+
+```sh
+pip install duckdb==1.5.6
+pip install duckdb==2.0.0.dev2610162032
+```
+
+```python
+import duckdb
+
+print(duckdb.__version__)
+for sql in ["select t.a from t", "select * from db.main.t", "use db.main", "select 1.5, .5, 1."]:
+    print(sql, [(pos, sql[pos], token_type.name) for pos, token_type in duckdb.tokenize(sql)])
+```
+
+v1.5.6 output:
+
+```
+1.5.6
+select t.a from t [(0, 's', 'keyword'), (7, 't', 'identifier'), (8, '.', 'operator'), (9, 'a', 
+[... truncated, 1835 more characters]
+
+## Discussion before merge
+- Mytherin: Thanks!
+- DinosL: Hi @RohinJoshi1, could you take a look at the CI failures? They seem related to your changes
+- RohinJoshi1: Hey @DinosL, I've added the patch for it.
+- Mytherin: Can we remove this C++ test? It seems this is sufficiently covered by the SQL test below
+- RohinJoshi1: Sure, will do
+
+## Changed functions (from changes.py)
+- duckdb::Tokenizer::TokenizeInputInternal(TokenizerBehavior &) (private); reached from the public API through: duckdb::Tokenizer::TokenizeInput(TokenizerBehavior &)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/parser/peg/tokenizer/base_tokenizer.cpp b/src/parser/peg/tokenizer/base_tokenizer.cpp
+index 8550105a556..b867d290f81 100644
+--- a/src/parser/peg/tokenizer/base_tokenizer.cpp
++++ b/src/parser/peg/tokenizer/base_tokenizer.cpp
+@@ -441,12 +441,19 @@ bool Tokenizer::TokenizeInputInternal(TokenizerBehavior &behavior) const {
+ 				last_pos = i + 1;
+ 				break;
+ 			}
+-			if (CharacterIsInitialNumber(c)) {
+-				// parse a numeric literal
++			// '.' starts a number only as a leading decimal (.5); otherwise it is the qualifier (t.a, t.*)
++			if (CharacterIsInitialNumber(c) &&
++			    (c != '.' || (i + 1 < sql.size() && StringUtil::CharacterIsDigit(sql[i + 1])))) {
+ 				state = TokenizeState::NUMERIC;
+ 				last_pos = i;
+ 				break;
+ 			}
++			if (c == '.') {
++				// emit '.' as it's own token, tokenize what follows independently
++				tokens.emplace_back(string(1, c), last_pos, TokenType::OPERATOR);
++				last_pos = i + 1;
++				break;
++			}
+ 			if (CharacterIsSpecialStringCharacter(c)) {
+ 				// Look ahead to see if a quote follows
+ 				if (i + 1 < sql.size() && sql[i + 1] == '\'') {
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit 6145a8699 that use the changed code.
+// Names searched (test lines using each): TokenizeInput (9), TokenizeInputInternal (0); no SQL name matched, so SQL tests were picked by the changed files' paths
+
+// ---- test/sql/peg_parser/binary_type.test:11-14  (uses: path:parser, path:peg)
+statement ok
+CREATE TABLE t(b binary, c blob, d varbinary);
+
+statement ok
+INSERT INTO t VALUES (NULL, NULL, NULL);
+
+query III
+SELECT typeof(b), typeof(c), typeof(d) FROM t;
+----
+BLOB	BLOB	BLOB
+
+// ---- test/sql/peg_parser/deep_nesting.test:8-11  (uses: path:parser, path:peg)
+query I
+FROM query('SELECT ' || repeat('(', 10000) || '1' || repeat(')', 10000));
+----
+1
+
+// ---- test/sql/peg_parser/deep_nesting.test:19-22  (uses: path:parser, path:peg)
+query I
+FROM query('SELECT (' || repeat('[', {depth}) || '1' || repeat(']', {depth}) || ') IS NOT NULL');
+----
+1
+
+// ---- test/sql/peg_parser/escape_string.test:5-8  (uses: path:parser, path:peg)
+query I
+SELECT E'it\'s a test' = 'it''s a test';
+----
+true
+
+// ---- test/sql/peg_parser/escape_string.test:10-13  (uses: path:parser, path:peg)
+query I
+SELECT e'it\'s a test' = 'it''s a test';
+----
+true
+
+// ---- test/api/test_dialect_extension.cpp:49-73  (uses: TokenizeInput)
+		behavior.PushToken(start, start + 1, TokenType::OPERATOR);
+		behavior.PushToken(start + 1, end, TokenType::OPERATOR);
+	}
+
+private:
+	bool strings;
+	bool backticks;
+	bool split_operators;
+};
+
+static vector<MatcherToken> Tokenize(const Tokenizer &tokenizer, const string &sql) {
+	TokenizerBehavior behavior(sql);
+	tokenizer.TokenizeInput(behavior);
+	return std::move(behavior.tokens);
+}
+
+TEST_CASE("Register and select a dialect extension", "[api][dialect_extension]") {
+	DBConfig config;
+	DialectExtension::Register(config, make_uniq<DialectExtension>("test"));
+
+	DuckDB db(nullptr, &config);
+	Connection con(db);
+
+	auto dialects = con.Query("SELECT dialect_name FROM duckdb_dialects() ORDER BY dialect_name");
+	REQUIRE_NO_FAIL(*dialects);
+
+// ---- test/api/test_dialect_extension.cpp:129-153  (uses: TokenizeInput)
+	EmptyKeywordHelper helper;
+	Tokenizer tokenizer(helper);
+	HookTokenizer escaped_tokenizer(helper, true, true, false);
+	for (idx_t length : {0, 1, 7, 8, 9, 31, 32, 33, 39, 40, 41, 63, 64, 65, 127, 128, 129, 4096}) {
+		const string padding(length, 'a');
+		for (bool autocomplete : {false, true}) {
+			const auto terminator = autocomplete ? TokenType::END_OF_INPUT_AUTOCOMPLETE : TokenType::END_OF_INPUT;
+			for (auto &literal : {"'" + padding + "''b'", "E'" + padding + "\\'b'", "\"" + padding + "\"\"b\"",
+			                      "`" + padding + "``b`", "$tag$" + padding + "$wrong$b$tag$"}) {
+				auto sql = literal + " 42";
+				TerminatorTokenizerBehavior behavior(sql, autocomplete);
+				auto &tokens = behavior.tokens;
+				REQUIRE(tokenizer.TokenizeInput(behavior) == autocomplete);
+				REQUIRE(tokens.size() == 3);
+				REQUIRE(tokens[0].text == literal);
+				REQUIRE(tokens[0].offset == 0);
+				REQUIRE(tokens[0].length == literal.size());
+				REQUIRE_FALSE(tokens[0].unterminated);
+				REQUIRE(tokens[1].text == "42");
+				REQUIRE(tokens[1].offset == literal.size() + 1);
+				REQUIRE(tokens[2].type == terminator);
+			}
+			{
+				auto sql = "'" + padding + "\\'b' 42";
+				TerminatorTokenizerBehavior behavior(sql, autocomplete);
+
+// ---- test/api/test_grammar_extension.cpp:2119-2143  (uses: TokenizeInput)
+		REQUIRE_THROWS_AS(lists.back()->MatchParseResult(state), InvalidInputException);
+	} else {
+		REQUIRE(lists.back()->MatchParseResult(state).IsSuccess());
+	}
+	REQUIRE(processes.SizeInBytes() == 0);
+	REQUIRE(lifetime.active == 0);
+	REQUIRE(lifetime.state_valid);
+	REQUIRE(lifetime.destroyed == vector<idx_t> {3, 2, 1});
+}
+
+static vector<MatcherToken> TokenizeFirstSetTestInput(const CompiledGrammar &grammar, const string &sql) {
+	ParserTokenizerBehavior behavior(sql);
+	grammar.GetTokenizer().TokenizeInput(behavior);
+	return std::move(behavior.tokens);
+}
+
+TEST_CASE("Tokenizer assigns FIRST set token classes", "[api][grammar_extension]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto grammar = CompiledGrammar::Get(*con.context);
+	auto token_class = [&](const string &sql) {
+		auto tokens = TokenizeFirstSetTestInput(*grammar, sql);
+		REQUIRE(tokens.size() == 2);
+		return tokens[0].token_class;
+	};
+
+// ---- test/api/test_passthrough_token_matcher.cpp:10-34  (uses: TokenizeInput)
+namespace {
+
+struct MatchOutcome {
+	bool success;
+	idx_t consumed;
+	string text;
+};
+
+//! Match the matcher once against the token at `position` of the tokenized query
+MatchOutcome MatchTokenAt(const string &query, idx_t position) {
+	auto compiled = CompiledGrammar::Create();
+	ParserTokenizerBehavior behavior(query);
+	compiled->GetTokenizer().TokenizeInput(behavior);
+
+	TokenIterator iterator(behavior);
+	iterator.SetPosition(position);
+
+	vector<MatcherSuggestion> suggestions;
+	ParseResultAllocator parse_results;
+	ArenaAllocator packrat_allocator(Allocator::DefaultAllocator());
+	ParserPackratCache packrat(packrat_allocator);
+	idx_t max_position = 0;
+	ArenaAllocator process_allocator(Allocator::DefaultAllocator());
+	MatchContext context(suggestions, parse_results, process_allocator, max_position, MatchMode::BUILD_PARSE_RESULT,
+	                     IdentifierCaseMode::PRESERVE_CASE, &packrat);
+
+# Programs to repair
+
+## gen_16.cpp (compile)
+Intent: Verify tokenization behavior on an empty query string.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_16.cpp:13:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_16.cpp:14:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_16.cpp:15:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT duckdb_tokenize('') ORDER BY 1");
+    if (result->HasError()) {
+        std::cout << result->GetError() << std::endl;
+    } else {
+        for (idx_t i = 0; i < result->RowCount(); i++) {
+            std::cout << result->GetValue(0, i).ToString() << "|" 
+                      << result->GetValue(1, i).ToString() << "|" 
+                      << result->GetValue(2, i).ToString() << std::endl;
+        }
+    }
+    return 0;
+}
+```
+
+## gen_17.cpp (compile)
+Intent: Verify tokenization of arithmetic expressions involving float literals and table qualifiers.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_17.cpp:13:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_17.cpp:14:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_17.cpp:15:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT duckdb_tokenize('select t.a + .5 from t') ORDER BY 1");
+    if (result->HasError()) {
+        std::cout << result->GetError() << std::endl;
+    } else {
+        for (idx_t i = 0; i < result->RowCount(); i++) {
+            std::cout << result->GetValue(0, i).ToString() << "|" 
+                      << result->GetValue(1, i).ToString() << "|" 
+                      << result->GetValue(2, i).ToString() << std::endl;
+        }
+    }
+    return 0;
+}
+```
+
+## gen_18.cpp (compile)
+Intent: Verify tokenization of dot alongside other operators like :: casting.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_18.cpp:13:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_18.cpp:14:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_18.cpp:15:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT duckdb_tokenize('select t.a::VARCHAR from t') ORDER BY 1");
+    if (result->HasError()) {
+        std::cout << result->GetError() << std::endl;
+    } else {
+        for (idx_t i = 0; i < result->RowCount(); i++) {
+            std::cout << result->GetValue(0, i).ToString() << "|" 
+                      << result->GetValue(1, i).ToString() << "|" 
+                      << result->GetValue(2, i).ToString() << std::endl;
+        }
+    }
+    return 0;
+}
+```
+
+## gen_19.cpp (compile)
+Intent: Verify tokenization of qualified function calls or schema-scoped functions like schema.func(t.a).
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_19.cpp:13:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_19.cpp:14:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_19.cpp:15:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT duckdb_tokenize('select main.abs(t.a) from t') ORDER BY 1");
+    if (result->HasError()) {
+        std::cout << result->GetError() << std::endl;
+    } else {
+        for (idx_t i = 0; i < result->RowCount(); i++) {
+            std::cout << result->GetValue(0, i).ToString() << "|" 
+                      << result->GetValue(1, i).ToString() << "|" 
+                      << result->GetValue(2, i).ToString() << std::endl;
+        }
+    }
+    return 0;
+}
+```
+
+## gen_20.cpp (compile)
+Intent: Verify tokenization of malformed or consecutive decimal points like 1..2.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_20.cpp:13:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_20.cpp:14:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_20.cpp:15:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT duckdb_tokenize('select 1..2') ORDER BY 1");
+    if (result->HasError()) {
+        std::cout << result->GetError() << std::endl;
+    } else {
+        for (idx_t i = 0; i < result->RowCount(); i++) {
+            std::cout << result->GetValue(0, i).ToString() << "|" 
+                      << result->GetValue(1, i).ToString() << "|" 
+                      << result->GetValue(2, i).ToString() << std::endl;
+        }
+    }
+    return 0;
+}
+```
+
+## gen_21.cpp (compile)
+Intent: Verify that a dot in a qualified name like t.a is tokenized as an operator rather than a numeric constant.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_21.cpp:13:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_21.cpp:14:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_21.cpp:15:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT duckdb_tokenize('select t.a from t') ORDER BY 1");
+    if (result->HasError()) {
+        std::cout << result->GetError() << std::endl;
+    } else {
+        for (duckdb::idx_t i = 0; i < result->RowCount(); i++) {
+            std::cout << result->GetValue(0, i).ToString() << "|" 
+                      << result->GetValue(1, i).ToString() << "|" 
+                      << result->GetValue(2, i).ToString() << std::endl;
+        }
+    }
+    return 0;
+}
+```
+
+## gen_22.cpp (compile)
+Intent: Verify that a leading decimal number like .5 is still correctly tokenized as a numeric constant.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_22.cpp:13:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_22.cpp:14:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_22.cpp:15:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT duckdb_tokenize('select .5') ORDER BY 1");
+    if (result->HasError()) {
+        std::cout << result->GetError() << std::endl;
+    } else {
+        for (duckdb::idx_t i = 0; i < result->RowCount(); i++) {
+            std::cout << result->GetValue(0, i).ToString() << "|" 
+                      << result->GetValue(1, i).ToString() << "|" 
+                      << result->GetValue(2, i).ToString() << std::endl;
+        }
+    }
+    return 0;
+}
+```
+
+## gen_23.cpp (compile)
+Intent: Verify that a trailing decimal number like 1. is tokenized as a numeric constant.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_23.cpp:13:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_23.cpp:14:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_23.cpp:15:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT duckdb_tokenize('select 1.') ORDER BY 1");
+    if (result->HasError()) {
+        std::cout << result->GetError() << std::endl;
+    } else {
+        for (duckdb::idx_t i = 0; i < result->RowCount(); i++) {
+            std::cout << result->GetValue(0, i).ToString() << "|" 
+                      << result->GetValue(1, i).ToString() << "|" 
+                      << result->GetValue(2, i).ToString() << std::endl;
+        }
+    }
+    return 0;
+}
+```
+
+## gen_24.cpp (compile)
+Intent: Verify tokenization of multi-level qualified names like db.main.t.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_24.cpp:13:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_24.cpp:14:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_24.cpp:15:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT duckdb_tokenize('select * from db.main.t') ORDER BY 1");
+    if (result->HasError()) {
+        std::cout << result->GetError() << std::endl;
+    } else {
+        for (duckdb::idx_t i = 0; i < result->RowCount(); i++) {
+            std::cout << result->GetValue(0, i).ToString() << "|" 
+                      << result->GetValue(1, i).ToString() << "|" 
+                      << result->GetValue(2, i).ToString() << std::endl;
+        }
+    }
+    return 0;
+}
+```
+
+## gen_25.cpp (compile)
+Intent: Verify tokenization of table wildcard expressions like t.*.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_25.cpp:13:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_25.cpp:14:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_25.cpp:15:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT duckdb_tokenize('select t.* from t') ORDER BY 1");
+    if (result->HasError()) {
+        std::cout << result->GetError() << std::endl;
+    } else {
+        for (duckdb::idx_t i = 0; i < result->RowCount(); i++) {
+            std::cout << result->GetValue(0, i).ToString() << "|" 
+                      << result->GetValue(1, i).ToString() << "|" 
+                      << result->GetValue(2, i).ToString() << std::endl;
+        }
+    }
+    return 0;
+}
+```
+
+## gen_26.cpp (compile)
+Intent: Verify tokenization of schema qualifier in USE statements like use db.main.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_26.cpp:13:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_26.cpp:14:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_26.cpp:15:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT duckdb_tokenize('use db.main') ORDER BY 1");
+    if (result->HasError()) {
+        std::cout << result->GetError() << std::endl;
+    } else {
+        for (duckdb::idx_t i = 0; i < result->RowCount(); i++) {
+            std::cout << result->GetValue(0, i).ToString() << "|" 
+                      << result->GetValue(1, i).ToString() << "|" 
+                      << result->GetValue(2, i).ToString() << std::endl;
+        }
+    }
+    return 0;
+}
+```
+
+## gen_27.cpp (compile)
+Intent: Verify tokenization of quoted qualified names like "My Table"."My Col".
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_27.cpp:13:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_27.cpp:14:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_27.cpp:15:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT duckdb_tokenize('select \"My Table\".\"My Col\" from \"My Table\"') ORDER BY 1");
+    if (result->HasError()) {
+        std::cout << result->GetError() << std::endl;
+    } else {
+        for (duckdb::idx_t i = 0; i < result->RowCount(); i++) {
+            std::cout << result->GetValue(0, i).ToString() << "|" 
+                      << result->GetValue(1, i).ToString() << "|" 
+                      << result->GetValue(2, i).ToString() << std::endl;
+        }
+    }
+    return 0;
+}
+```
+
+## gen_28.cpp (compile)
+Intent: Verify tokenization of standard numeric constants with decimals like 1.5.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_28.cpp:13:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_28.cpp:14:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_28.cpp:15:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT duckdb_tokenize('select 1.5') ORDER BY 1");
+    if (result->HasError()) {
+        std::cout << result->GetError() << std::endl;
+    } else {
+        for (duckdb::idx_t i = 0; i < result->RowCount(); i++) {
+            std::cout << result->GetValue(0, i).ToString() << "|" 
+                      << result->GetValue(1, i).ToString() << "|" 
+                      << result->GetValue(2, i).ToString() << std::endl;
+        }
+    }
+    return 0;
+}
+```
+
+## gen_29.cpp (compile)
+Intent: Verify tokenization behavior when multiple dots appear adjacently or near identifiers.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_29.cpp:13:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_29.cpp:14:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_29.cpp:15:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT duckdb_tokenize('select a..b') ORDER BY 1");
+    if (result->HasError()) {
+        std::cout << result->GetError() << std::endl;
+    } else {
+        for (duckdb::idx_t i = 0; i < result->RowCount(); i++) {
+            std::cout << result->GetValue(0, i).ToString() << "|" 
+                      << result->GetValue(1, i).ToString() << "|" 
+                      << result->GetValue(2, i).ToString() << std::endl;
+        }
+    }
+    return 0;
+}
+```
+
+## gen_30.cpp (compile)
+Intent: Verify tokenization when a dot appears at the very end of the input query string.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_30.cpp:13:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_30.cpp:14:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_30.cpp:15:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT duckdb_tokenize('select t.') ORDER BY 1");
+    if (result->HasError()) {
+        std::cout << result->GetError() << std::endl;
+    } else {
+        for (duckdb::idx_t i = 0; i < result->RowCount(); i++) {
+            std::cout << result->GetValue(0, i).ToString() << "|" 
+                      << result->GetValue(1, i).ToString() << "|" 
+                      << result->GetValue(2, i).ToString() << std::endl;
+        }
+    }
+    return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

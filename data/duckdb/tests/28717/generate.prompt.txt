@@ -1,0 +1,331 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28717: Derive join statistics filters through invertible numeric casts
+
+## Description
+The statistics propagator derives filters from inner/semi join bounds, but previously lost them when the binder cast a column to the common comparison type. For example, TPC-DS Q72 compares `CAST(inv_quantity_on_hand AS BIGINT) < cs_quantity`, so the known maximum of `cs_quantity` did not bound the inventory scan.
+
+Derive these filters through invertible numeric casts using the existing cast capability checks. This includes integer and decimal widening, precision-safe conversions to floating point, and FLOAT to DOUBLE. Convert each bound back with the built-in cast; inclusive bounds remain conservative when conversion rounds, and the original join comparison remains in place. Unsupported conversions and TRY_CAST are skipped, and registered cast overrides retain their semantics. This stays within the numeric types supported by join-statistics tightening.
+
+The author's original integral-cast benchmark reported Q72 at SF1000 improving from 56 s to 1.5 s, and at SF3000 inventory input dropping from 1.445B to about 139M rows. Those measurements predate the broader numeric coverage.
+
+Validation: the join-statistics suite (55 cases), cast optimizer suite (9 cases), and three cast-pushdown tests pass with assertions and float-cast-overflow sanitization enabled. All 540 differential queries across 15 numeric type pairs match the previous PR head and optimizer-disabled execution, including rounding, precision boundaries, NaN, infinities, and NULLs. A 1M-row decimal-inequality microbenchmark improves from a 99 ms median to 21 ms with identical results; IMDB and TPC-DS were not rerun for this follow-up.
+
+## Commit message
+The statistics propagator derives filters from inner/semi join bounds,
+but previously lost them when the binder cast a column to the common
+comparison type. For example, TPC-DS Q72 compares
+`CAST(inv_quantity_on_hand AS BIGINT) < cs_quantity`, so the known
+maximum of `cs_quantity` did not bound the inventory scan.
+
+Derive these filters through invertible numeric casts using the existing
+cast capability checks. This includes integer and decimal widening,
+precision-safe conversions to floating point, and FLOAT to DOUBLE.
+Convert each bound back with the built-in cast; inclusive bounds remain
+conservative when conversion rounds, and the original join comparison
+remains in place. Unsupported conversions and TRY_CAST are skipped, and
+registered cast overrides retain their semantics. This stays within the
+numeric types supported by join-statistics tightening.
+
+The author's original integral-cast benchmark reported Q72 at SF1000
+improving from 56 s to 1.5 s, and at SF3000 inventory input dropping
+from 1.445B to about 139M rows. Those measurements predate the broader
+numeric coverage.
+
+Validation: the join-statistics suite (55 cases), cast optimizer suite
+(9 cases), and three cast-pushdown tests pass with assertions and
+float-cast-overflow sanitization enabled. All 540 differential queries
+across 15 numeric type pairs match the previous PR head and
+optimizer-disabled execution, including rounding, precision boundaries,
+NaN, infinities, and NULLs. A 1M-row decimal-inequality microbenchmark
+improves from a 99 ms median to 21 ms with identical results; IMDB and
+TPC-DS were not rerun for this follow-up.
+
+## Changed functions (from changes.py)
+- duckdb::StatisticsPropagator::CreateFilterFromJoinStats(unique_ptr<LogicalOperator> &, unique_ptr<Expression> &, const BaseStatistics &, const BaseStatistics &) (private)
+- duckdb::StatisticsPropagator::PropagateStatistics(LogicalComparisonJoin &, unique_ptr<LogicalOperator> &) (private)
+- duckdb::GetFilterColumn(ClientContext &, const Expression &) (private)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/optimizer/statistics/operator/propagate_join.cpp b/src/optimizer/statistics/operator/propagate_join.cpp
+index 578f9b715d5..a66eac3bea5 100644
+--- a/src/optimizer/statistics/operator/propagate_join.cpp
++++ b/src/optimizer/statistics/operator/propagate_join.cpp
+@@ -1,7 +1,9 @@
+ #include "duckdb/common/types/hugeint.hpp"
+ #include "duckdb/common/operator/add.hpp"
++#include "duckdb/function/cast/cast_function_set.hpp"
+ #include "duckdb/optimizer/filter_pushdown.hpp"
+ #include "duckdb/optimizer/statistics_propagator.hpp"
++#include "duckdb/planner/expression/bound_cast_expression.hpp"
+ #include "duckdb/planner/expression/bound_comparison_expression.hpp"
+ #include "duckdb/planner/expression/bound_constant_expression.hpp"
+ #include "duckdb/planner/operator/logical_any_join.hpp"
+@@ -120,6 +122,30 @@ struct VerificationStatsGuard {
+ 	bool previous;
+ };
+ 
++//! The column a join-derived filter can target: the side itself or the column under an invertible numeric cast
++static optional_ptr<const Expression> GetFilterColumn(ClientContext &context, const Expression &expr) {
++	optional_ptr<const Expression> column = expr;
++	if (BoundCastExpression::IsCast(expr)) {
++		auto &cast = expr.Cast<BoundFunctionExpression>();
++		auto source_type = BoundCastExpression::SourceType(cast);
++		auto &target_type = cast.GetReturnType();
++		// Invertible numeric casts also preserve order.
++		if (BoundCastExpression::IsTryCast(cast) || !source_type.IsNumeric() || !target_type.IsNumeric() ||
++		    !BoundCastExpression::CastIsInvertibleForEquality(source_type, target_type)) {
++			return nullptr;
++		}
++		if (!BoundCastExpression::IsDefaultCast(cast) &&
++		    CastFunctionSet::Get(context).CanOverrideDefaultCast(source_type, target_type)) {
++			return nullptr;
++		}
++		column = BoundCastExpression::Child(cast);
++	}
++	if (column->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
++		return nullptr;
++	}
++	return column;
++}
++
+ void StatisticsPropagator::PropagateStatistics(LogicalComparisonJoin &join, unique_ptr<LogicalOperator> &node_ptr) {
+ 	// every condition is evaluated over the candidate pairs of the join inputs, so the verification statistics of
+ 	// the condition expressions are derived from the input statistics before any condition narrows them
+@@ -239,6 +265,14 @@ void StatisticsPropagator::PropagateStatistics(LogicalComparisonJoin &join, uniq
+ 				// Update join_stats when is already part of the join
+ 				condition.SetLeftStats(std::move(updated_stats_left));
+ 				condition.SetRightStats(std::move(updated_stats_right));
++			} else if (stats_left && stats_right && GetFilterColumn(context, condition.GetLHS()) &&
++			           GetFilterColumn(context, condition.GetRHS())) {
++				// A side is a cast of a column: tighten copies of the side stats instead
++				auto tightened_left = stats_left->Copy();
++				auto tightened_right = stats_right->Copy();
++				UpdateFilterStatistics(tightened_left, tightened_right, condition.GetComparisonType());
++				CreateFilterFromJoinStats(join.children[0], condition.LeftReference(), *stats_left, tightened_left);
++				CreateFilterFromJoinStats(join.children[1], condition.RightReference(), *stats_right, tightened_right);
+ 			}
+ 			break;
+ 		}
+@@ -470,9 +504,10 @@ void StatisticsPropagator::CreateFilterFromJoinStats(unique_ptr<LogicalOperator>
+ 	if (mode != StatisticsPropagationMode::FULL) {
+ 		return;
+ 	}
+-	// Only do this for integral colref's that have stats
+-	if (expr->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF || !expr->GetReturnType().IsIntegral() ||
+-	    !NumericStats::HasMinMax(stats_before) || !NumericStats::HasMinMax(stats_after)) {
++	// Match the numeric types supported by UpdateFilterStatistics.
++	auto column = GetFilterColumn(context, *expr);
++	if (!column || !expr->GetReturnType().IsNumeric() || !NumericStats::HasMinMax(stats_before) ||
++	    !NumericStats::HasMinMax(stats_after)) {
+ 		return;
+ 	}
+ 
+@@ -483,15 +518,19 @@ void StatisticsPropagator::CreateFilterFromJoinStats(unique_ptr<LogicalOperator>
+ 	auto max_after = NumericStats::Max(stats_after);
+ 
+ 	vector<unique_ptr<Expression>> filter_exprs;
++	auto add_filter = [&](ExpressionType comparison_type, const Value &bound) {
++		// Inclusive bounds remain conservative when the reverse numeric cast rounds.
++		auto column_bound = bound.DefaultTryCastAs(column->GetReturnType());
++		if (column_bound) {
++			filter_exprs.emplace_back(BoundComparisonExpression::Create(
++			    comparison_type, column->Copy(), make_uniq<BoundConstantExpression>(std::move(*column_bound))));
++		}
++	};
+ 	if (min_after > min_before) {
+-		filter_exprs.emplace_back(
+-		    BoundComparisonExpression::Create(ExpressionType::COMPARE_GREATERTHANOREQUALTO, expr->Copy(),
+-		                                      make_uniq<BoundConstantExpression>(std::move(min_after))));
++		add_filter(ExpressionType::COMPARE_GREATERTHANOREQUALTO, min_after);
+ 	}
+ 	if (max_after < max_before) {
+-		filter_exprs.emplace_back(
+-		    BoundComparisonExpression::Create(ExpressionType::COMPARE_LESSTHANOREQUALTO, expr->Copy(),
+-		                                      make_uniq<BoundConstantExpression>(std::move(max_after))));
++		add_filter(ExpressionType::COMPARE_LESSTHANOREQUALTO, max_after);
+ 	}
+ 
+ 	if (filter_exprs.empty()) {
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit bb160524c that use the changed code.
+// Names searched (test lines using each): CreateFilterFromJoinStats (0), PropagateStatistics (5), GetFilterColumn (0); no SQL name matched, so SQL tests were picked by the changed files' paths
+
+// ---- test/optimizer/statistics/current_domain_join.test:59-69  (uses: path:join, path:optimizer, path:statistics)
+statement ok
+CREATE TABLE domain_join_large AS SELECT range::INTEGER k FROM range(1000);
+
+statement ok
+CREATE TABLE domain_join_sparse AS SELECT ((range % 100) * 10)::INTEGER k FROM range(1000);
+
+statement ok
+CREATE TABLE domain_join_small AS SELECT ((range % 20) * 50)::INTEGER k FROM range(1000);
+
+query I
+SELECT count(*)
+FROM (
+	SELECT domain_join_large.k
+	FROM domain_join_large
+	JOIN domain_join_sparse USING (k)
+	JOIN domain_join_small USING (k)
+	GROUP BY domain_join_large.k
+) groups;
+----
+20
+
+// ---- test/optimizer/statistics/current_domain_join.test:123-132  (uses: path:join, path:optimizer, path:statistics)
+statement ok
+CREATE TABLE domain_join_null_large AS
+SELECT CASE WHEN range = 0 THEN NULL ELSE range::INTEGER END k FROM range(1000);
+
+statement ok
+CREATE TABLE domain_join_null_small AS
+SELECT CASE WHEN range = 0 THEN NULL ELSE range::INTEGER END k FROM range(101);
+
+query I
+SELECT count(*)
+FROM (
+	SELECT lhs.k
+	FROM domain_join_null_large lhs
+	JOIN domain_join_null_small rhs ON lhs.k = rhs.k
+	GROUP BY lhs.k
+) groups;
+----
+100
+
+// ---- test/optimizer/statistics/positive_join_cardinality.test:22-32  (uses: path:join, path:optimizer, path:statistics)
+statement ok
+CREATE TABLE positive_join_input AS SELECT i::INTEGER k FROM range(100) r(i);
+
+query I
+WITH c AS MATERIALIZED (
+	SELECT a.k
+	FROM positive_join_input a
+	JOIN positive_join_input b USING (k)
+	JOIN positive_join_input c USING (k)
+	WHERE a.k % 10 = 5 AND b.k % 10 = 5 AND c.k % 10 = 5
+)
+SELECT count(*) FROM c c1 JOIN c c2 USING (k);
+----
+10
+
+// ---- test/optimizer/statistics/right_semi_join_filter.test:20-23  (uses: path:join, path:optimizer, path:statistics)
+statement ok
+CREATE TABLE probe(k INTEGER);
+
+statement ok
+INSERT INTO probe VALUES (5), (7), (NULL), (200000);
+
+statement ok
+CREATE TABLE build AS SELECT i::INTEGER AS k FROM range(100000) r(i) UNION ALL SELECT NULL;
+
+query II
+EXPLAIN SELECT count(*) FROM probe WHERE k IN (SELECT k FROM build GROUP BY k);
+----
+physical_plan	<REGEX>:.*RIGHT_SEMI.*Hash Group By.*Filters: k <= 99999.*Filters: k >= 5.*
+
+// ---- test/optimizer/statistics/right_semi_join_filter.test:25-28  (uses: path:join, path:optimizer, path:statistics)
+statement ok
+CREATE TABLE probe(k INTEGER);
+
+statement ok
+INSERT INTO probe VALUES (5), (7), (NULL), (200000);
+
+statement ok
+CREATE TABLE build AS SELECT i::INTEGER AS k FROM range(100000) r(i) UNION ALL SELECT NULL;
+
+query I
+SELECT count(*) FROM probe WHERE k IN (SELECT DISTINCT k FROM build);
+----
+2
+
+// ---- test/optimizer/unchecked_cast.cpp:143-185  (uses: PropagateStatistics)
+TEST_CASE("Cast statistics only specialize proven native integer ranges", "[optimizer][cast]") {
+	auto checked_cast = GetDefaultCast(LogicalType::BIGINT, LogicalType::TINYINT);
+	REQUIRE(checked_cast.HasStatisticsCallback());
+
+	auto safe_stats = CreateNumericStats(LogicalType::BIGINT, Value::BIGINT(-128), Value::BIGINT(127));
+	auto safe_cast = checked_cast.Copy();
+	auto propagated = safe_cast.PropagateStatistics(LogicalType::BIGINT, LogicalType::TINYINT, safe_stats);
+	REQUIRE(propagated);
+	REQUIRE(NumericStats::Min(*propagated) == Value::TINYINT(-128));
+	REQUIRE(NumericStats::Max(*propagated) == Value::TINYINT(127));
+	REQUIRE(safe_cast.Equals(checked_cast) != UNCHECKED_CASTS_ENABLED);
+
+	auto all_null_stats = NumericStats::CreateEmpty(LogicalType::BIGINT);
+	all_null_stats.Set(StatsInfo::CAN_HAVE_NULL_VALUES);
+	auto all_null_cast = checked_cast.Copy();
+	auto all_null_result = all_null_cast.PropagateStatistics(LogicalType::BIGINT, LogicalType::TINYINT, all_null_stats);
+	REQUIRE(all_null_result);
+	REQUIRE(all_null_result->CanHaveNull());
+	REQUIRE(!all_null_result->CanHaveNoNull());
+	REQUIRE(all_null_cast.Equals(checked_cast) != UNCHECKED_CASTS_ENABLED);
+
+	// Re-running propagation with unsafe statistics must restore the checked implementation.
+	auto unsafe_stats = CreateNumericStats(LogicalType::BIGINT, Value::BIGINT(-129), Value::BIGINT(127));
+	REQUIRE(!safe_cast.PropagateStatistics(LogicalType::BIGINT, LogicalType::TINYINT, unsafe_stats));
+	REQUIRE(safe_cast.Equals(checked_cast));
+
+	auto boolean_cast = GetDefaultCast(LogicalType::INTEGER, LogicalType::BOOLEAN);
+	auto boolean_stats = CreateNumericStats(LogicalType::INTEGER, Value::INTEGER(0), Value::INTEGER(1));
+	auto checked_boolean_cast = boolean_cast.Copy();
+	REQUIRE(!boolean_cast.PropagateStatistics(LogicalType::INTEGER, LogicalType::BOOLEAN, boolean_stats));
+	REQUIRE(boolean_cast.Equals(checked_boolean_cast));
+
+	auto hugeint_cast = GetDefaultCast(LogicalType::HUGEINT, LogicalType::TINYINT);
+	REQUIRE(hugeint_cast.HasStatisticsCallback());
+	auto floating_cast = GetDefaultCast(LogicalType::DOUBLE, LogicalType::TINYINT);
+	REQUIRE(floating_cast.HasStatisticsCallback());
+
+	auto copy = checked_cast.Copy();
+	REQUIRE(copy.Equals(checked_cast));
+	copy.SetFunction(DefaultCasts::NopCast);
+	REQUIRE(!copy.HasStatisticsCallback());
+	REQUIRE(!copy.Equals(checked_cast));
+}
+
+# Task
+Write 20 test programs for this pull request. Return JSON with a "tests" array; each item has "name" (short snake_case), "intent" (one sentence: what behavior it probes) and "code" (the complete C++ program).

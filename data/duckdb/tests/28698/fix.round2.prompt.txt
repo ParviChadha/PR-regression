@@ -1,0 +1,676 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28698: Fix wrong results and "Conflicting or cyclic column binding replacement" when a lateral join reads a CTE
+
+## Description
+Fixes #27759. This is #28623 by Yannick Welsch (his two commits unchanged), plus one commit of extra tests.
+
+### The fix (from #28623)
+
+When the right side of a dependent join is a CTE that does not use the domain, the CTE is moved above the join. Unless the join was a SINGLE join with an uncorrelated left side, decorrelation then restarted the whole join, so the left side was prepared twice. With a LIST correlation (no duplicate elimination) that adds a second `row_number()` window under the same table index, which fails with `INTERNAL Error: Conflicting or cyclic column binding replacement`. The trigger repro from #27759 goes the same way. The fix continues with the right side after moving the CTE up, which is the path the SINGLE case already used.
+
+### Also fixes a wrong result
+
+The restart also gave silently wrong results for a CTE inside a nested lateral join. On main this returns `2497 3666`, while the correct answer (the same query written as a plain join) is `250 367`:
+
+```sql
+CREATE TABLE q AS SELECT i % 3 AS s, i % 4 AS k FROM range(200) t(i);
+CREATE TABLE o AS SELECT i AS x, i % 3 AS g FROM range(10) t(i);
+SELECT count(*), sum(n.k)
+FROM o, LATERAL (SELECT * FROM (SELECT o.x) p,
+                 LATERAL (WITH st(k) AS (VALUES (1), (2))
+                          SELECT q.k FROM q WHERE q.k IN (SELECT k FROM st) AND q.s = o.g AND q.k < p.x)) n;
+```
+
+### Plan impact
+
+I compared optimized plans on main and on this branch for LATERAL, EXISTS / NOT EXISTS, IN, `> ANY`, scalar, LEFT LATERAL, LIMIT-in-LATERAL, LIST, nested and stacked-CTE queries. They match, except:
+- the LIST and nested-lateral queries, which are the fixed bugs;
+- two stacked independent CTEs (`WITH a AS (...), b AS (...)`). The restart used to move both CTEs above the join; now only the first one moves. `b` stays on the join's right side, but `PushDownCTE` leaves its definition free of the domain, so it is still computed once. Results and runtime were the same (about 2.05s at 20k x 2M rows).
+
+### Extra tests in this PR
+
+- the nested lateral wrong-result query above
+- the two stacked independent CTEs
+- removed `PRAGMA enable_verification` from the new test file
+
+Could this get the `backport v2.0-cyanoptera` label? It is a v2.0 regression.
+
+## Commit message
+Fixes #27759. This is #28623 by Yannick Welsch (his two commits
+unchanged), plus one commit of extra tests.
+
+### The fix (from #28623)
+
+When the right side of a dependent join is a CTE that does not use the
+domain, the CTE is moved above the join. Unless the join was a SINGLE
+join with an uncorrelated left side, decorrelation then restarted the
+whole join, so the left side was prepared twice. With a LIST correlation
+(no duplicate elimination) that adds a second `row_number()` window
+under the same table index, which fails with `INTERNAL Error:
+Conflicting or cyclic column binding replacement`. The trigger repro
+from #27759 goes the same way. The fix continues with the right side
+after moving the CTE up, which is the path the SINGLE case already used.
+
+### Also fixes a wrong result
+
+The restart also gave silently wrong results for a CTE inside a nested
+lateral join. On main this returns `2497 3666`, while the correct answer
+(the same query written as a plain join) is `250 367`:
+
+```sql
+CREATE TABLE q AS SELECT i % 3 AS s, i % 4 AS k FROM range(200) t(i);
+CREATE TABLE o AS SELECT i AS x, i % 3 AS g FROM range(10) t(i);
+SELECT count(*), sum(n.k)
+FROM o, LATERAL (SELECT * FROM (SELECT o.x) p,
+                 LATERAL (WITH st(k) AS (VALUES (1), (2))
+                          SELECT q.k FROM q WHERE q.k IN (SELECT k FROM st) AND q.s = o.g AND q.k < p.x)) n;
+```
+
+### Plan impact
+
+I compared optimized plans on main and on this branch for LATERAL,
+EXISTS / NOT EXISTS, IN, `> ANY`, scalar, LEFT LATERAL,
+LIMIT-in-LATERAL, LIST, nested and stacked-CTE queries. They match,
+except:
+- the LIST and nested-lateral queries, which are the fixed bugs;
+- two stacked independent CTEs (`WITH a AS (...), b AS (...)`). The
+restart used to move both CTEs above the join; now only the first one
+moves. `b` stays on the join's right side, but `PushDownCTE` leaves its
+definition free of the domain, so it is still computed once. Results and
+runtime were the same (about 2.05s at 20k x 2M rows).
+
+#
+[... truncated, 248 more characters]
+
+## Linked issue #27759: INTERNAL Error "Conflicting or cyclic column binding replacement" when a FOR EACH ROW trigger inserts into a table that has a BEFORE INSERT trigger (delim_join_as_cte)
+### What happens?
+
+A FOR EACH ROW trigger whose body inserts into a second table fails with an INTERNAL error as soon as that second
+table has a BEFORE INSERT ... FOR EACH STATEMENT trigger. The statement is rolled back, nothing is corrupted, and the
+database stays usable, but the valid statement cannot be executed.
+
+The error comes from the delim-join-to-CTE rewrite (new in 2.0, setting delim_join_as_cte, default true). With
+SET delim_join_as_cte = false the same statements succeed and give the expected result (t=[1], u=[1], l=[1]).
+
+It also fails with a row-level AFTER DELETE trigger, and for multi-row inserts. It still fails with every optimizer
+disabled, so it is not an optimizer pass. It does NOT fail when the trigger on t is FOR EACH STATEMENT, when the
+trigger on u is AFTER instead of BEFORE, or when u is inserted into directly.
+
+Stack (assertions build, symbolised):
+INTERNAL Error: Conflicting or cyclic column binding replacement for #[54.0]
+  ColumnBindingReplacer::Add            src/optimizer/column_binding_replacer.cpp:83
+  CreateConstructedBindingReplacements  src/planner/subquery/delim_join_cte_rewriter.cpp
+  MaterializeDelimJoinAsCTE             src/planner/subquery/delim_join_cte_rewriter.cpp
+  RewriteDelimJoinsToCTEs               src/planner/subquery/delim_join_cte_rewriter.cpp:2831
+
+Related but different: #27631 (two MERGE trigger bodies, "Failed to bind column reference", goes away with
+projection_pullup disabled). This one fails with every optimizer disabled and only with delim_join_as_cte = true.
+
+### To Reproduce
+
+```sql
+CREATE TABLE t(a INT);
+CREATE TABLE u(a INT);
+CREATE TABLE l(x INT);
+
+CREATE TRIGGER b BEFORE INSERT ON u FOR EACH STATEMENT INSERT INTO l VALUES (1);
+CREATE TRIGGER r AFTER  INSERT ON t FOR EACH ROW       INSERT INTO u VALUES (NEW.a);
+
+INSERT INTO t VALUES (1);
+```
+
+Output:
+
+```
+INTERNAL Error: Conflicting or cyclic column binding replacement for #[54.0]
+```
+
+Workaround (statement then succeeds, giving t=[1], u=[1], l=[1]):
+
+`
+[... truncated, 642 more characters]
+
+## Discussion before merge
+- Robinho-MR: Thanks for the thorough check. On the two non-blocking notes:
+- `test/sql/subquery/scalar/correlated_cte_definition_subquery.test:48`: that file is on `main` and this PR doesn't touch it. I'll update the stale "full-RHS-decorrelation path" comment in a small follow-up, so the auto-merge here isn't reset for a comment-only change.
+- Row identity in the trigger test: agreed, asserting the actual rows would be stronger. I'll fold that into the same follow-up.
+- duckdb-bot: The test leaves row identity unchecked. Counts and `max(a)` alone can miss a wrong `NEW` value or collapsed duplicates, the kind of problem this path had. As a non-blocking follow-up, I would assert `u`'s contents with duplicate input. This was run on head and gives the shown results:
+
+```sql
+statement ok
+INSERT INTO t VALUES (4), (4);
+
+query II
+SELECT a, count(*) FROM u GROUP BY a ORDER BY a;
+----
+1	1
+2	1
+3	1
+4	2
+10	1
+
+query I
+SELECT count(*) FROM l;
+----
+4
+```
+
+## Changed functions (from changes.py)
+- duckdb::FlattenDependentJoins::DecorrelateSubtreeInternal(unique_ptr<LogicalOperator> &, bool, vector<ColumnBinding>) (private); reached from the public API through: duckdb::FlattenDependentJoins::DecorrelateIndependent(Binder &, unique_ptr<LogicalOperator>)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/planner/subquery/flatten_dependent_join.cpp b/src/planner/subquery/flatten_dependent_join.cpp
+index 9990d59b5a2..cfe5356b1b1 100644
+--- a/src/planner/subquery/flatten_dependent_join.cpp
++++ b/src/planner/subquery/flatten_dependent_join.cpp
+@@ -377,9 +377,6 @@ FlattenDependentJoins::DecorrelateSubtreeInternal(unique_ptr<LogicalOperator> &p
+ 				output.right_payload.erase(right_entry);
+ 			}
+ 		}
+-		auto left_child_requires_domain = RequiresDomain(*plan->children[0]);
+-		auto requires_full_rhs_decorrelation = left_child_requires_domain || op.join_type != JoinType::SINGLE;
+-
+ 		// Phase 1: prepare the left side in the current flattener context.
+ 		auto outer_state = PrepareDependentJoinLeft(plan, propagate_null_values, std::move(state));
+ 		// Phase 2: push the active correlated state through the right subtree in a child flattener.
+@@ -399,13 +396,6 @@ FlattenDependentJoins::DecorrelateSubtreeInternal(unique_ptr<LogicalOperator> &p
+ 				                                   definition_state.replacement_graph);
+ 				// the domain probe above cached access entries for definition operators this replaced
+ 				child_flatten.InvalidateAccessCache();
+-				if (requires_full_rhs_decorrelation) {
+-					auto result = DecorrelateSubtree(plan, propagate_null_values, std::move(outer_state.bindings));
+-					result.replacement_graph.Merge(outer_state.replacement_graph);
+-					detached_cte->children[1] = std::move(plan);
+-					plan = std::move(detached_cte);
+-					return result;
+-				}
+ 			}
+ 		}
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit 5b97627c8 that use the changed code.
+// Names searched (test lines using each): DecorrelateIndependent (0), DecorrelateSubtreeInternal (0); no SQL name matched, so SQL tests were picked by the changed files' paths
+
+// ---- test/sql/join/pair_dependent_full_outer_join_subquery.test:42-57  (uses: path:dependent, path:join, path:subquery)
+statement ok
+CREATE TABLE pair_l(a INTEGER, x INTEGER);
+
+statement ok
+CREATE TABLE pair_r(b INTEGER, y INTEGER);
+
+statement ok
+CREATE TABLE pair_s(a INTEGER, b INTEGER);
+
+statement ok
+INSERT INTO pair_l VALUES (1, 10), (1, 11), (2, 20), (3, 30);
+
+statement ok
+INSERT INTO pair_r VALUES (10, 100), (20, 200), (30, 300), (40, 400);
+
+statement ok
+INSERT INTO pair_s VALUES (1, 10), (1, 20), (2, 20), (NULL, 30), (3, NULL);
+
+query II
+SELECT l.a, r.b
+FROM pair_l l
+FULL OUTER JOIN pair_r r ON r.b IN (
+	SELECT s.b FROM pair_s s WHERE s.a = l.a
+)
+ORDER BY l.a NULLS LAST, r.b NULLS LAST;
+----
+1	10
+1	10
+1	20
+1	20
+2	20
+3	NULL
+NULL	30
+NULL	40
+
+// ---- test/sql/join/pair_dependent_full_outer_join_subquery.test:59-74  (uses: path:dependent, path:join, path:subquery)
+statement ok
+CREATE TABLE pair_l(a INTEGER, x INTEGER);
+
+statement ok
+CREATE TABLE pair_r(b INTEGER, y INTEGER);
+
+statement ok
+CREATE TABLE pair_s(a INTEGER, b INTEGER);
+
+statement ok
+INSERT INTO pair_l VALUES (1, 10), (1, 11), (2, 20), (3, 30);
+
+statement ok
+INSERT INTO pair_r VALUES (10, 100), (20, 200), (30, 300), (40, 400);
+
+statement ok
+INSERT INTO pair_s VALUES (1, 10), (1, 20), (2, 20), (NULL, 30), (3, NULL);
+
+query II
+SELECT l.a, r.b
+FROM pair_l l
+FULL OUTER JOIN pair_r r ON r.b = ANY (
+	SELECT s.b FROM pair_s s WHERE s.a = l.a
+)
+ORDER BY l.a NULLS LAST, r.b NULLS LAST;
+----
+1	10
+1	10
+1	20
+1	20
+2	20
+3	NULL
+NULL	30
+NULL	40
+
+// ---- test/sql/join/pair_dependent_full_outer_join_subquery_bindings.test:31-46  (uses: path:dependent, path:join, path:subquery)
+statement ok
+CREATE TABLE pair_multi_l2(c INTEGER);
+
+statement ok
+CREATE TABLE pair_multi_r(b INTEGER);
+
+statement ok
+CREATE TABLE pair_multi_s(a INTEGER, b INTEGER, c INTEGER);
+
+statement ok
+INSERT INTO pair_multi_l VALUES (1), (2);
+
+statement ok
+INSERT INTO pair_multi_l2 VALUES (5);
+
+statement ok
+INSERT INTO pair_multi_r VALUES (10), (20), (30);
+
+statement ok
+INSERT INTO pair_multi_s VALUES (1, 10, 5), (2, 20, 5);
+
+query III
+SELECT l.a, l2.c, r.b
+FROM pair_multi_l l
+JOIN pair_multi_l2 l2 ON true
+FULL OUTER JOIN pair_multi_r r ON EXISTS (
+	SELECT 1
+	FROM pair_multi_s s
+	WHERE s.a = l.a
+	  AND s.b = r.b
+	  AND s.c = l2.c
+)
+ORDER BY ALL;
+----
+1	5	10
+2	5	20
+NULL	NULL	30
+
+// ---- test/sql/join/pair_dependent_full_outer_join_subquery_bindings.test:48-63  (uses: path:dependent, path:join, path:subquery)
+statement ok
+CREATE TABLE pair_multi_l2(c INTEGER);
+
+statement ok
+CREATE TABLE pair_multi_r(b INTEGER);
+
+statement ok
+CREATE TABLE pair_multi_s(a INTEGER, b INTEGER, c INTEGER);
+
+statement ok
+INSERT INTO pair_multi_l VALUES (1), (2);
+
+statement ok
+INSERT INTO pair_multi_l2 VALUES (5);
+
+statement ok
+INSERT INTO pair_multi_r VALUES (10), (20), (30);
+
+statement ok
+INSERT INTO pair_multi_s VALUES (1, 10, 5), (2, 20, 5);
+
+query III
+SELECT *
+FROM pair_multi_l l
+JOIN pair_multi_l2 l2 ON true
+FULL OUTER JOIN pair_multi_r r ON EXISTS (
+	SELECT 1
+	FROM pair_multi_s s
+	WHERE s.a = l.a
+	  AND s.b = r.b
+	  AND s.c = l2.c
+)
+ORDER BY ALL;
+----
+1	5	10
+2	5	20
+NULL	NULL	30
+
+// ---- test/sql/join/pair_dependent_full_outer_join_subquery_cte.test:38-45  (uses: path:dependent, path:join, path:subquery)
+query II
+EXECUTE pair_prepared_full(20, 2);
+----
+2	20
+3	NULL
+NULL	10
+NULL	30
+NULL	40
+
+// ---- test/sql/join/pair_dependent_full_outer_join_subquery_cte.test:64-74  (uses: path:dependent, path:join, path:subquery)
+statement ok
+CREATE TABLE pair_effect_l(a INTEGER);
+
+statement ok
+CREATE TABLE pair_effect_r(b BIGINT);
+
+statement ok
+INSERT INTO pair_effect_l VALUES (1), (2);
+
+statement ok
+INSERT INTO pair_effect_r VALUES (1), (2), (3);
+
+query II
+WITH q AS (
+	SELECT count(*)::INTEGER AS count_value
+	FROM (SELECT a, nextval('pair_effect_seq') AS v FROM pair_effect_l) l
+	FULL OUTER JOIN pair_effect_r r ON EXISTS (
+		SELECT 1 WHERE l.v = r.b
+	)
+)
+SELECT count_value, currval('pair_effect_seq') FROM q;
+----
+3	2
+
+// ---- test/sql/join/pair_dependent_join_subquery.test:46-60  (uses: path:dependent, path:join, path:subquery)
+statement ok
+CREATE TABLE pair_l(a INTEGER, x INTEGER);
+
+statement ok
+CREATE TABLE pair_r(b INTEGER, y INTEGER);
+
+statement ok
+CREATE TABLE pair_s(a INTEGER, b INTEGER);
+
+statement ok
+INSERT INTO pair_l VALUES (1, 10), (1, 11), (2, 20), (3, 30);
+
+statement ok
+INSERT INTO pair_r VALUES (10, 100), (20, 200), (30, 300), (40, 400);
+
+statement ok
+INSERT INTO pair_s VALUES (1, 10), (1, 20), (2, 20), (NULL, 30), (3, NULL);
+
+query IIII
+SELECT l.a, l.x, r.b, r.y
+FROM pair_l l
+RIGHT JOIN pair_r r ON EXISTS (
+	SELECT 1 FROM pair_s s WHERE s.a = l.a AND s.b = r.b
+)
+ORDER BY ALL;
+----
+1	10	10	100
+1	10	20	200
+1	11	10	100
+1	11	20	200
+2	20	20	200
+NULL	NULL	30	300
+NULL	NULL	40	400
+
+// ---- test/sql/join/pair_dependent_join_subquery.test:81-94  (uses: path:dependent, path:join, path:subquery)
+statement ok
+CREATE TABLE pair_l(a INTEGER, x INTEGER);
+
+statement ok
+CREATE TABLE pair_r(b INTEGER, y INTEGER);
+
+statement ok
+CREATE TABLE pair_s(a INTEGER, b INTEGER);
+
+statement ok
+INSERT INTO pair_l VALUES (1, 10), (1, 11), (2, 20), (3, 30);
+
+statement ok
+INSERT INTO pair_r VALUES (10, 100), (20, 200), (30, 300), (40, 400);
+
+statement ok
+INSERT INTO pair_s VALUES (1, 10), (1, 20), (2, 20), (NULL, 30), (3, NULL);
+
+query III
+SELECT l.a, l.x, r.b
+FROM pair_l l
+LEFT JOIN pair_r r ON r.b IN (
+	SELECT s.b FROM pair_s s WHERE s.a = l.a
+)
+ORDER BY l.x, r.b NULLS LAST;
+----
+1	10	10
+1	10	20
+1	11	10
+1	11	20
+2	20	20
+3	30	NULL
+
+# Programs to repair
+
+## gen_16.cpp (compile)
+Intent: Probes aggregation and CTE inside lateral join dependencies.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_16.cpp:20:39: error: ‘class duckdb::QueryResult’ has no member named ‘IsNull’
+gen_16.cpp:20:68: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_16.cpp:21:35: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE groups(g_id INT);");
+        con.Query("CREATE TABLE items(g_id INT, val INT);");
+        con.Query("INSERT INTO groups VALUES (1), (2);");
+        con.Query("INSERT INTO items VALUES (1, 10), (1, 20), (2, 30);");
+        auto res = con.Query(
+            "SELECT g.g_id, l.sum_val FROM groups g, LATERAL (WITH filtered AS (SELECT val FROM items WHERE items.g_id = g.g_id) SELECT sum(val) AS sum_val FROM filtered) l ORDER BY g.g_id;"
+        );
+        if (res->HasError()) {
+            std::cout << res->GetError() << std::endl;
+        } else {
+            for (idx_t i = 0; i < res->RowCount(); ++i) {
+                std::string v1 = res->IsNull(1, i) ? "NULL" : res->GetValue(1, i).ToString();
+                std::cout << res->GetValue(0, i).ToString() << " " << v1 << std::endl;
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_17.cpp (compile)
+Intent: Probes CTE referenced multiple times within a dependent join subtree.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_17.cpp:18:35: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_17.cpp:18:76: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE base_t(id INT);");
+        con.Query("INSERT INTO base_t VALUES (5), (10);");
+        auto res = con.Query(
+            "SELECT b.id, l.res FROM base_t b, LATERAL (WITH cte AS (SELECT 7 AS v) SELECT (SELECT cte.v FROM cte) + (SELECT cte.v FROM cte) + b.id AS res FROM cte) l ORDER BY b.id;"
+        );
+        if (res->HasError()) {
+            std::cout << res->GetError() << std::endl;
+        } else {
+            for (idx_t i = 0; i < res->RowCount(); ++i) {
+                std::cout << res->GetValue(0, i).ToString() << " " << res->GetValue(1, i).ToString() << std::endl;
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_18.cpp (compile)
+Intent: Probes deep nesting of lateral joins with filters referencing outer scopes.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_18.cpp:20:35: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_18.cpp:20:76: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE t1(a INT);");
+        con.Query("CREATE TABLE t2(b INT);");
+        con.Query("INSERT INTO t1 VALUES (1), (2);");
+        con.Query("INSERT INTO t2 VALUES (1), (2), (3);");
+        auto res = con.Query(
+            "SELECT t1.a, l2.b FROM t1, LATERAL (SELECT * FROM (SELECT t1.a AS outer_a) x, LATERAL (SELECT t2.b FROM t2 WHERE t2.b >= x.outer_a) y) l2 ORDER BY t1.a, l2.b;"
+        );
+        if (res->HasError()) {
+            std::cout << res->GetError() << std::endl;
+        } else {
+            for (idx_t i = 0; i < res->RowCount(); ++i) {
+                std::cout << res->GetValue(0, i).ToString() << " " << res->GetValue(1, i).ToString() << std::endl;
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_19.cpp (compile)
+Intent: Probes pushdown of uncorrelated CTE past dependent join nodes.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_19.cpp:18:35: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_19.cpp:18:76: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE outer_tbl(id INT);");
+        con.Query("INSERT INTO outer_tbl VALUES (10), (20);");
+        auto res = con.Query(
+            "WITH independent_cte AS (SELECT 5 AS constant_val) SELECT o.id, l.val FROM outer_tbl o, LATERAL (SELECT independent_cte.constant_val + o.id AS val FROM independent_cte) l ORDER BY o.id;"
+        );
+        if (res->HasError()) {
+            std::cout << res->GetError() << std::endl;
+        } else {
+            for (idx_t i = 0; i < res->RowCount(); ++i) {
+                std::cout << res->GetValue(0, i).ToString() << " " << res->GetValue(1, i).ToString() << std::endl;
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_20.cpp (compile)
+Intent: Probes multiple stacked CTE definitions inside a lateral join context.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_20.cpp:19:35: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_20.cpp:19:76: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE t(val INT);");
+        con.Query("INSERT INTO t VALUES (100);");
+        auto res = con.Query(
+            "WITH c1 AS (SELECT 1 AS a), c2 AS (SELECT 2 AS b), c3 AS (SELECT 3 AS c) "
+            "SELECT t.val, res.ans FROM t, LATERAL (SELECT c1.a + c2.b + c3.c + t.val AS ans FROM c1, c2, c3) res;"
+        );
+        if (res->HasError()) {
+            std::cout << res->GetError() << std::endl;
+        } else {
+            for (idx_t i = 0; i < res->RowCount(); ++i) {
+                std::cout << res->GetValue(0, i).ToString() << " " << res->GetValue(1, i).ToString() << std::endl;
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.
