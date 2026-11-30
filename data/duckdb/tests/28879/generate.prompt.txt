@@ -1,0 +1,442 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28879: Fix pushed-down extracts of nested fields that differ between files
+
+## Description
+This PR supersedes #27718
+
+## Commit message
+This PR supersedes #27718
+
+## Discussion before merge
+- lnkuiper: AI-assisted review:
+
+> Non-blocking follow-up: could we add coverage for `s.n::VARCHAR` where the schema declares `n` as STRUCT with explicit `children`, but the file stores it as VARCHAR? The [leaf conversion guard](https://github.com/duckdb/duckdb/blob/1d667dcb2fcd08c70827b555ee10840c1db55339/src/common/multi_file/multi_file_column_mapper.cpp#L747) only checks fields without children, so by inspection this looks like it can return the original text without validating the declared STRUCT type. This appears pre-existing and is fine to address separately.
+- Tishj: Why is the formatter inserting so many irrelevant changes here?
+
+## Changed functions (from changes.py)
+- duckdb::MultiFileColumnMapper::CreateColumnMappingByMapper(const ColumnMapper &) (private); reached from the public API through: duckdb::MultiFileColumnMapper::CreateMapping(MultiFileColumnMappingMode)
+- duckdb::MapColumnStruct(ClientContext &, const MultiFileColumnDefinition &, const ColumnIndex &, const MultiFileColumnDefinition &, const MultiFileLocalIndex &, const ColumnMapper &, unique_ptr<MultiFileIndexMapping>, const bool) (private); reached from the public API through: duckdb::MultiFileColumnMapper::CreateMapping(MultiFileColumnMappingMode)
+- duckdb::GetPushdownExtractMapping(ClientContext &, const MultiFileColumnDefinition &, const ColumnIndex &, const vector<MultiFileColumnDefinition> &, const ColumnMapper &, bool) (private); reached from the public API through: duckdb::MultiFileColumnMapper::CreateMapping(MultiFileColumnMappingMode)
+- duckdb::GetPushdownExtractMappingByName(const LogicalType &, const LogicalType &, const ColumnIndex &) (private); reached from the public API through: duckdb::MultiFileColumnMapper::CreateMapping(MultiFileColumnMappingMode)
+- duckdb::ApplyPushdownExtract(ClientContext &, unique_ptr<Expression>, const ColumnIndex &) (private); reached from the public API through: duckdb::MultiFileColumnMapper::CreateMapping(MultiFileColumnMappingMode)
+- duckdb::GetExtractedFieldType(const LogicalType &, const ColumnIndex &) (private); reached from the public API through: duckdb::MultiFileColumnMapper::CreateMapping(MultiFileColumnMappingMode)
+- duckdb::PushdownExtractMapping (public)
+- duckdb::PushdownExtractMapping::NULL_VALUE (public)
+- duckdb::PushdownExtractMapping::PUSHDOWN (public)
+- duckdb::PushdownExtractMapping::WHOLE_COLUMN (public)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/common/multi_file/multi_file_column_mapper.cpp b/src/common/multi_file/multi_file_column_mapper.cpp
+index d3d03b8e639..1e0f6abf1fe 100644
+--- a/src/common/multi_file/multi_file_column_mapper.cpp
++++ b/src/common/multi_file/multi_file_column_mapper.cpp
+@@ -17,6 +17,7 @@
+ #include "duckdb/planner/filter/list.hpp"
+ #include "duckdb/function/scalar/struct_functions.hpp"
+ #include "duckdb/function/scalar/struct_utils.hpp"
++#include "duckdb/function/scalar/variant_functions.hpp"
+ #include "duckdb/function/scalar/nested_functions.hpp"
+ #include "duckdb/planner/filter/expression_filter.hpp"
+ #include "duckdb/planner/filter/table_filter_functions.hpp"
+@@ -554,8 +555,8 @@ static ColumnMapResult MapColumnStruct(ClientContext &context, const MultiFileCo
+ 	ColumnMapResult result;
+ 	result.local_column = local_column;
+ 
+-	if (!column_mapping.empty()) {
+-		// we have column mappings at this level - construct the struct
++	if (!column_mapping.empty() || !is_root) {
++		// A nested source still supplies validity when every selected child comes from a default.
+ 		result.column_map = Value::STRUCT(std::move(column_mapping));
+ 		if (!is_root) {
+ 			// if this is nested we need to refer to the current column at this level
+@@ -674,6 +675,150 @@ static unique_ptr<Expression> ConstructMapExpression(ClientContext &context, Mul
+ 	return BindBuiltinScalarFunction(context, RemapStructFun::Name, std::move(children));
+ }
+ 
++//! How a file maps onto a pushed-down extract
++enum class PushdownExtractMapping {
++	//! the file has every field on the extract path
++	PUSHDOWN,
++	//! the file lacks a field on the path whose default is NULL, so the extracted field is NULL in every row
++	NULL_VALUE,
++	//! the whole column must be mapped before the field can be extracted
++	WHOLE_COLUMN
++};
++
++//! Map a pushed-down extract of a struct whose fields are not defined by the global schema, matching the fields by
++//! name, as a cast of the whole column does
++static PushdownExtractMapping GetPushdownExtractMappingByName(const LogicalType &global_type,
++                                                              const LogicalType &local_type,
++                                                              const ColumnIndex &global_index) {
++	if (local_type.id() == LogicalTypeId::SQLNULL) {
++		return PushdownExtractMapping::NULL_VALUE;
++	}
++	if (!global_index.IsPushdownExtract()) {
++		// preserve the schema conversion before a pushed cast
++		if (global_type != local_type && global_type != global_index.GetScanType()) {
++			return PushdownExtractMapping::WHOLE_COLUMN;
++		}
++		return PushdownExtractMapping::PUSHDOWN;
++	}
++	if (global_type.id() != local_type.id()) {
++		return PushdownExtractMapping::WHOLE_COLUMN;
++	}
++	if (global_type.id() != LogicalTypeId::STRUCT) {
++		return PushdownExtractMapping::PUSHDOWN;
++	}
++	auto &child_index = global_index.GetChildIndex(0);
++	auto &global_children = StructType::GetChildTypes(global_type);
++	if (child_index.GetPrimaryIndex() >= global_children.size()) {
++		return PushdownExtractMapping::PUSHDOWN;
++	}
++	auto &field = global_children[child_index.GetPrimaryIndex()];
++	auto &local_children = StructType::GetChildTypes(local_type);
++	for (idx_t local_idx = 0; local_idx < local_children.size(); local_idx++) {
++		if (!(local_children[local_idx].first == field.first)) {
++			continue;
++		}
++		if (local_idx != child_index.GetPrimaryIndex()) {
++			// the field is at another position in this file
++			return PushdownExtractMapping::WHOLE_COLUMN;
++		}
++		return GetPushdownExtractMappingByName(field.second, local_children[local_idx].second, child_index);
++	}
++	// the file lacks the field, which a cast of the whole column fills with NULL
++	return PushdownExtractMapping::NULL_VALUE;
++}
++
++static PushdownExtractMapping GetPushdownExtractMapping(ClientContext &context,
++                                                        const MultiFileColumnDefinition &global_column,
++                                                        const ColumnIndex &global_index,
++                                                        const vector<MultiFileColumnDefinition> &local_columns,
++                                                        const ColumnMapper &mapper, bool is_root) {
++	auto local_idx = mapper.Find(global_column);
++	if (!local_idx.IsValid()) {
++		if (is_root) {
++			return PushdownExtractMapping::WHOLE_COLUMN;
++		}
++		auto default_expr = mapper.GetDefaultExpression(context, global_column, false);
++		if (default_expr->GetExpressionType() == ExpressionType::VALUE_CONSTANT &&
++		    default_expr->Cast<BoundConstantExpression>().GetValue().IsNull()) {
++			return PushdownExtractMapping::NULL_VALUE;
++		}
++		return PushdownExtractMapping::WHOLE_COLUMN;
++	}
++	auto &local_column = local_columns[local_idx];
++	if (local_column.type.id() == LogicalTypeId::SQLNULL) {
++		// an explicitly NULL field is NULL whatever is extracted from it
++		return PushdownExtractMapping::NULL_VALUE;
++	}
++	if (!global_index.IsPushdownExtract()) {
++		if (global_column.children.empty() && global_column.type != local_column.type &&
++		    global_column.type != global_index.GetScanType()) {
++			return PushdownExtractMapping::WHOLE_COLUMN;
++		}
++		return PushdownExtractMapping::PUSHDOWN;
++	}
++	if (global_column.type.id() != local_column.type.id()) {
++		return PushdownExtractMapping::WHOLE_COLUMN;
++	}
++	if (global_column.type.id() != LogicalTypeId::STRUCT) {
++		return PushdownExtractMapping::PUSHDOWN;
++	}
++	if (global_column.children.empty()) {
++		return GetPushdownExtractMappingByName(global_column.type, local_column.type, global_index);
++	}
++	auto &child_index = global_index.GetChildIndex(0);
++	if (child_index.GetPrimaryIndex() >= global_column.children.size()) {
++		return PushdownExtractMapping::PUSHDOWN;
++	}
++	auto &child_column = global_column.children[child_index.GetPrimaryIndex()];
++	auto nested_mapper = mapper.Create(local_column.children);
++	return GetPushdownExtractMapping(context, child_column, child_index, local_column.children, *nested_mapper, false);
++}
++
++//! The type that the field a pushed-down extract selects has in the global schema, before any cast pushed into it
++static LogicalType GetExtractedFieldType(const LogicalType &type, const ColumnIndex &global_index) {
++	reference<const LogicalType> field_type(type);
++	reference<const ColumnIndex> current(global_index);
++	while (current.get().IsPushdownExtract()) {
++		auto &child = current.get().GetChildIndex(0);
++		if (!child.HasPrimaryIndex()) {
++			// a field of a VARIANT is a VARIANT
++			return field_type.get();
++		}
++		field_type = StructType::GetChildType(field_type.get(), child.GetPrimaryIndex());
++		current = child;
++	}
++	return field_type.get();
++}
++
++//! Apply a pushed-down extract to an expression that produces the whole column
++static unique_ptr<Expression> ApplyPushdownExtract(ClientContext &context, unique_ptr<Expression> expr,
++                                                   const ColumnIndex &global_index) {
++	reference<const ColumnIndex> current(global_index);
++	while (current.get().IsPushdownExtract()) {
++		auto &child = current.get().GetChildIndex(0);
++		vector<unique_ptr<Expression>> arguments;
++		arguments.push_back(std::move(expr));
++		if (child.HasPrimaryIndex()) {
++			auto index = Value::BIGINT(NumericCast<int64_t>(child.GetPrimaryIndex() + 1));
++			arguments.push_back(make_uniq<BoundConstantExpression>(std::move(index)));
++			expr = BindBuiltinScalarExpression(context, StructExtractAtFun::Name, std::move(arguments));
++		} else {
++			arguments.push_back(make_uniq<BoundConstantExpression>(Value(child.GetFieldName())));
++			expr = BindBuiltinScalarExpression(context, VariantExtractFun::Name, std::move(arguments));
++		}
++		current = child;
++	}
++	auto &scan_type = global_index.GetScanType();
++	if (expr->GetReturnType() != scan_type) {
++		expr = BoundCastExpression::AddCastToType(context, std::move(expr), scan_type);
++	}
++	if (expr->IsFoldable()) {
++		// keep constants constant so filters on them can be evaluated up front
++		return make_uniq<BoundConstantExpression>(ExpressionExecutor::EvaluateScalar(context, *expr, true));
++	}
++	return expr;
++}
++
+ ResultColumnMapping MultiFileColumnMapper::CreateColumnMappingByMapper(const ColumnMapper &mapper) {
+ 	auto &reader = *reader_data.reader;
+ 	auto &local_columns = reader.GetColumns();
+@@ -808,6 +953,37 @@ ResultColumnMapping MultiFileColumnMapper::CreateColumnMappingByMapper(const Col
+ 			continue;
+ 		}
+ 
++		auto extract_mapping =
++		    global_id.IsPushdownExtract()
++		        ? GetPushdownExtractMapping(context, global_column, global_id, local_columns, mapper, true)
++		        : PushdownExtractMapping::PUSHDOWN;
++		if (extract_mapping == PushdownExtractMapping::NULL_VALUE) {
++			reader_data.expressions.push_back(make_uniq<BoundConstantExpression>(Value(global_id.GetScanType())));
++			continue;
++		}
++		if (extract_mapping == PushdownExtractMapping::WHOLE_COLUMN) {
++			// map the whole column and extract from it, so the defaults are the same as when the whole column is read
++			ColumnIndex root_index(global_column_id);
++			auto root_map = MapColumn(context, global_column, root_index, local_columns, mapper, local_idx);
++			if (!root_map.column_index) {
++				auto default_expr = ApplyPushdownExtract(context, std::move(root_map.default_value), global_id);
++				reader_data.expressions.push_back(std::move(default_expr));
++				continue;
++			}
++			auto trivial_map = IsTriviallyMappable(global_column, local_columns, mapper);
++			auto local_index = std::move(root_map.column_index);
++			auto local_id = local_index->GetPrimaryIndex();
++			auto &local_type = local_columns[local_id].type;
++			auto expr =
++			    ConstructMapExpression(context, local_idx, root_map, global_column.type, local_type, trivial_map);
++			reader_data.expressions.push_back(ApplyPushdownExtract(context, std::move(expr), global_id));
++			MultiFileColumnMap index_mapping(std::move(*root_map.mapping), local_type, global_id.GetScanType(),
++			                                 FilterConversionType::CANNOT_CONVERT);
++			result.global_to_local.insert(make_pair(global_idx, std::move(index_mapping)));
++			reader.column_ids.emplace_back(local_id);
++			reader.column_indexes.push_back(std::move(*local_index));
++			continue;
++		}
+ 		auto column_map = MapColumn(context, global_column, global_id, local_columns, mapper, local_idx);
+ 		if (!column_map.column_index) {
+ 			// no columns were emitted
+@@ -820,10 +996,21 @@ ResultColumnMapping MultiFileColumnMapper::CreateColumnMappingByMapper(const Col
+ 		auto &local_type = local_columns[local_id].type;
+ 		auto global_column_type = global_id.HasType() ? global_id.GetScanType() : global_column.type;
+ 		auto local_column_type = local_index->HasType() ? local_index->GetScanType() : local_type;
+-		auto expr =
+-		    ConstructMapExpression(context, local_idx, column_map, global_column_type, local_column_type, trivial_map);
++		auto map_type = global_column_type;
++		if (global_id.IsPushdownExtract() && local_column_type.IsNested()) {
++			// a nested field is read with its type in the file, so map it to its global type before a pushed cast
++			map_type = GetExtractedFieldType(global_column.type, global_id);
++		}
++		auto expr = ConstructMapExpression(context, local_idx, column_map, map_type, local_column_type, trivial_map);
++		if (map_type != global_column_type) {
++			expr = BoundCastExpression::AddCastToType(context, std::move(expr), global_column_type);
++		}
+ 		reader_data.expressions.push_back(std::move(expr));
+ 		auto filter_conversion = trivial_map ? FilterConversionType::COPY_DIRECTLY : FilterConversionType::CAST_FILTER;
++		if (map_type != global_column_type) {
++			// the filter is on the cast value, so it is evaluated after the mapping and the cast
++			filter_conversion = FilterConversionType::CANNOT_CONVERT;
++		}
+ 
+ 		MultiFileColumnMap index_mapping(std::move(*column_map.mapping), local_column_type, global_column_type,
+ 		                                 filter_conversion);
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit 11b97ab2f that use the changed code.
+// Names searched (test lines using each): PushdownExtractMapping (0), NULL_VALUE (3), PUSHDOWN (0), WHOLE_COLUMN (0), CreateMapping (6), CreateColumnMappingByMapper (0), MapColumnStruct (0), GetPushdownExtractMapping (0), GetPushdownExtractMappingByName (0), ApplyPushdownExtract (0), GetExtractedFieldType (0); no SQL name matched, so SQL tests were picked by the changed files' paths
+
+// ---- test/sql/aggregate/group/test_group_by_multi_column.test:11-16  (uses: path:column, path:multi)
+statement ok
+CREATE TABLE integers(i INTEGER, j INTEGER, k INTEGER);
+
+statement ok
+INSERT INTO integers VALUES (1, 1, 2), (1, 2, 2), (1, 1, 2), (2, 1, 2), (1, 2, 4), (1, 2, NULL);
+
+query IIRII
+SELECT i, j, SUM(k), COUNT(*), COUNT(k) FROM integers GROUP BY i, j ORDER BY 1, 2
+----
+1	1	4.000000	2	2
+1	2	6.000000	3	2
+2	1	2.000000	1	1
+
+// ---- test/sql/alter/alter_type/test_alter_type_multi_column.test:14-20  (uses: path:column, path:multi)
+statement ok
+CREATE TABLE test(i INTEGER, j INTEGER)
+
+statement ok
+INSERT INTO test VALUES (1, 1), (2, 2)
+
+query II
+SELECT * FROM test
+----
+4
+1
+8
+2
+
+// ---- test/sql/constraints/primarykey/test_pk_multi_column.test:11-15  (uses: path:column, path:multi)
+statement ok
+CREATE TABLE integers(i INTEGER, j VARCHAR, PRIMARY KEY(i, j))
+
+statement ok
+INSERT INTO integers VALUES (3, 'hello'), (3, 'world')
+
+query IT
+SELECT * FROM integers
+----
+3	hello
+3	world
+
+// ---- test/sql/constraints/primarykey/test_pk_multi_column.test:24-29  (uses: path:column, path:multi)
+statement ok
+CREATE TABLE integers(i INTEGER, j VARCHAR, PRIMARY KEY(i, j))
+
+statement ok
+INSERT INTO integers VALUES (3, 'hello'), (3, 'world')
+
+statement ok
+INSERT INTO integers VALUES (6, 'bla');
+
+query IT
+SELECT * FROM integers
+----
+3	hello
+3	world
+6	bla
+
+// ---- test/api/capi/v2/test_capi_v2_stats.cpp:630-654  (uses: NULL_VALUE)
+		rc = duckdb_v2_stats_set_value(stats, value, err);
+	}
+	duckdb_v2_value_destroy(&value);
+	return rc;
+}
+
+struct ValueField;
+
+// A value spelled as a tree, the compact way to write a nested statistics struct in a test case; BuildValue turns it
+// into a value with the typed constructors, duckdb_v2_value_create_struct, duckdb_v2_value_create_tuple and
+// duckdb_v2_value_create_list.
+struct ValueSpec {
+	enum class Kind { NULL_VALUE, BOOL, INT, DOUBLE, TEXT, STRUCT, TUPLE, LIST };
+	Kind kind = Kind::NULL_VALUE;
+	bool b = false;
+	int32_t i = 0;
+	double d = 0;
+	const char *s = nullptr;
+	std::vector<ValueField> fields;
+	std::vector<ValueSpec> items;
+};
+
+// A named struct field of a ValueSpec, complete only here so the vector above never holds a pair of an incomplete type.
+struct ValueField {
+	const char *name;
+
+// ---- test/api/capi/v2/test_capi_v2_stats.cpp:701-725  (uses: NULL_VALUE)
+	return spec;
+}
+
+// The owned value a spec describes, or null when it cannot be built; a NULL is an INTEGER NULL, a list takes the type
+// of its first item.
+duckdb_v2_value_handle BuildValue(duckdb_v2_factory_handle factory, const ValueSpec &spec,
+                                  duckdb_v2_error_info_handle *err) {
+	duckdb_v2_value_handle value = nullptr;
+	duckdb_v2_logical_type_handle type = nullptr;
+	StrArray names;
+	std::vector<duckdb_v2_value_handle> children;
+	switch (spec.kind) {
+	case ValueSpec::Kind::NULL_VALUE:
+		if (duckdb_v2_factory_create_type_from_id(factory, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER, nullptr, nullptr, nullptr,
+		                                          0, &type, err) == DUCKDB_V2_ERROR_NONE) {
+			duckdb_v2_value_create_null(factory, type, &value, err);
+		}
+		break;
+	case ValueSpec::Kind::BOOL:
+		duckdb_v2_value_create_bool(factory, spec.b, &value, err);
+		break;
+	case ValueSpec::Kind::INT:
+		duckdb_v2_value_create_int(factory, spec.i, &value, err);
+		break;
+	case ValueSpec::Kind::DOUBLE:
+
+// ---- test/api/test_multi_file_column_mapper.cpp:52-57  (uses: CreateMapping)
+	SECTION("Missing field without a default raises a recoverable error") {
+		REQUIRE_THROWS_AS(mapper.CreateMapping(MultiFileColumnMappingMode::BY_FIELD_ID), InvalidInputException);
+		REQUIRE_THROWS_WITH(
+		    mapper.CreateMapping(MultiFileColumnMappingMode::BY_FIELD_ID),
+		    Catch::Contains("(field id 42) is missing from the file schema and has no default expression"));
+	}
+
+// ---- test/api/test_multi_file_column_mapper.cpp:58-62  (uses: CreateMapping)
+	SECTION("Matching field does not need a default") {
+		reader->columns.push_back(Field("file_field", LogicalType::INTEGER, 42));
+		REQUIRE(mapper.CreateMapping(MultiFileColumnMappingMode::BY_FIELD_ID) == ReaderInitializeType::INITIALIZED);
+		REQUIRE(reader->column_ids.size() == 1);
+	}
+
+# Task
+Write 20 test programs for this pull request. Return JSON with a "tests" array; each item has "name" (short snake_case), "intent" (one sentence: what behavior it probes) and "code" (the complete C++ program).

@@ -1,0 +1,1036 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28957: Evaluate hive partition filters with one executor per filter
+
+## Description
+Fixes https://github.com/duckdb/duckdb/issues/28909
+
+`HivePartitioning::ApplyFiltersToFileList` copied every filter for every file, substituted the file's partition values as constants and evaluated the result with `ExpressionExecutor::TryEvaluateScalar`. That creates a new `ExpressionExecutor` per (file, filter), so functions with expensive local state rebuild it for every file - e.g. `day()`/`month()`/`year()` build a 29,584-entry `DateLookupCache` each time, making pruning ~10x slower than with `dayofmonth()`.
+
+This PR evaluates each filter with a single executor over all files:
+
+* The partition/filename column references of each filter are rewritten once into `BoundReferenceExpression`s into an input chunk (replacing `ConvertKnownColRefToConstants`).
+* The partition/filename values of all files are loaded as (unescaped) strings into a VARCHAR `DataChunk`, one row per file, and the column references are wrapped in a cast to the partition type, so no `Value` is created per file and the cast runs as part of the filter. The filter is run with `SelectExpression` per `STANDARD_VECTOR_SIZE` batch. `SelectExpression` is used rather than `ExecuteExpression` since some internal table filter functions (e.g. `__internal_tablefilter_selectivity_optional`) only have a select callback.
+* Whether a filter can be evaluated on partition values only (no volatile functions, parameters, subqueries, other columns, ...) is still decided by the existing `IsScalar()`/`IsFoldable()` check, done once per filter.
+* If evaluating a batch throws (e.g. a cast that fails for some partition values), the batch is split in halves recursively, so only the files for which the filter throws are kept (and the filter is preserved) while the other files are still pruned. A single bad value costs ~2*log2(2048) extra evaluations for its batch only. A partition value that cannot be cast to its `hive_types` type therefore no longer errors during pruning - the scan still raises the same `Unable to cast ... (from hive partition column ...)` error when it reads the file, unless another filter prunes that file.
+* The NULL marker / unescape handling is shared with `HivePartitioning::GetValue`.
+* The order of `file_filters` and of the preserved filters is unchanged.
+
+#### Timings (10,000 hive partitions, none match, reldebug)
+
+| filter | before | after |
+|---|---:|---:|
+| `day(date) = 40` | 2.32 s | 0.22 s |
+| `month(date) = 13` | 2.12 s | 0.23 s |
+| `year(date) IN (1990, 1991)` | 1.24 s | 0.21 s |
+| `dayofmonth(date) = 40` | 0.78 s | 0.22 s |
+
+Added `test/sql/copy/partitioned/hive_partition_filter_evaluation.test`, covering date part pruning, mixed partition/regular column filters, volatile filters, filters that throw for some partitions, cast errors, escaped values, NULL markers and filename filters, and `hive_partition_filter_evaluation_large.test_slow`, which checks that one throwing partition value among 2100 files still prunes the rest of its batch (6/2100 files scanned).
+
+## Commit message
+Fixes https://github.com/duckdb/duckdb/issues/28909
+
+`HivePartitioning::ApplyFiltersToFileList` copied every filter for every
+file, substituted the file's partition values as constants and evaluated
+the result with `ExpressionExecutor::TryEvaluateScalar`. That creates a
+new `ExpressionExecutor` per (file, filter), so functions with expensive
+local state rebuild it for every file - e.g. `day()`/`month()`/`year()`
+build a 29,584-entry `DateLookupCache` each time, making pruning ~10x
+slower than with `dayofmonth()`.
+
+This PR evaluates each filter with a single executor over all files:
+
+* The partition/filename column references of each filter are rewritten
+once into `BoundReferenceExpression`s into an input chunk (replacing
+`ConvertKnownColRefToConstants`).
+* The partition/filename values of all files are loaded as (unescaped)
+strings into a VARCHAR `DataChunk`, one row per file, and the column
+references are wrapped in a cast to the partition type, so no `Value` is
+created per file and the cast runs as part of the filter. The filter is
+run with `SelectExpression` per `STANDARD_VECTOR_SIZE` batch.
+`SelectExpression` is used rather than `ExecuteExpression` since some
+internal table filter functions (e.g.
+`__internal_tablefilter_selectivity_optional`) only have a select
+callback.
+* Whether a filter can be evaluated on partition values only (no
+volatile functions, parameters, subqueries, other columns, ...) is still
+decided by the existing `IsScalar()`/`IsFoldable()` check, done once per
+filter.
+* If evaluating a batch throws (e.g. a cast that fails for some
+partition values), the batch is split in halves recursively, so only the
+files for which the filter throws are kept (and the filter is preserved)
+while the other files are still pruned. A single bad value costs
+~2*log2(2048) extra evaluations for its batch only. A partition value
+that cannot be cast to its `hive_types` type therefore no longer errors
+during pruning - the scan still raises the same `Unable to cast ...
+
+[... truncated, 985 more characters]
+
+## Linked issue #28909: Hive partition pruning is nearly 10x slower when filtering by day()/month() compared to dayofmonth()
+### What happens?
+
+Pruning hive-partitioned files with a day() or month() filter costs up to 10x more per file than with dayofmonth().
+year() is only slow for some filters. year(d) =, <, <=, > and >= are rewritten into a date range comparison, which is fast. IN, != and arithmetic are not rewritten, so they are slow..
+
+Pruning evaluates every filter once for every file and creates a new ExpressionExecutor (HivePartitioning::ApplyFiltersToFileList calls ExpressionExecutor::TryEvaluateScalar once per file) and day/month/year speed up work by building a 29,584-entry DateLookupCache table covering 1970-01-01 to 2050-12-30.
+The table lives in the executor's local state so every executor builds it from scratch (about 84μs per file for day).
+
+I have a fix ready and I will open a PR.
+
+| filter (10,000 files, none match, v2.0.0, median of 3) | time |
+|---|---:|
+| `dayofmonth(date) = 40` | 0.093 s |
+| `day(date) = 40` | 0.937 s |
+| `month(date) = 13` | 0.745 s |
+| `year(date) = 1990` (rewritten to a date range) | 0.092 s |
+| `year(date) IN (1990, 1991)`  | 0.537 s |
+| `extract(day FROM date) = 40` (binds to plain function which has no table)  | 0.100 s |
+
+Profile of the day(date) = 40 query, self time:
+
+```
+# day_query.sql: the repro's day(date) = 40 query, same lake.
+perf record --call-graph dwarf --user-callchains -- duckdb < day_query.sql
+perf report --no-children --sort symbol
+
+76.23%  duckdb::Date::ExtractDay(date_t)
+13.83%  duckdb::InitDateCacheLocalState<DatePart::DayOperator>
+```
+Both are table building (ExtractDay runs 29,584 times per file to fill it), about 90% of the time.
+
+### To Reproduce
+
+```sql
+-- 10,000 hive partitions (date=YYYY-MM-DD/), one small file each
+COPY (SELECT (DATE '2000-01-01' + i::INTEGER) AS date, i AS a FROM range(10000) t(i))
+  TO 'lake' (FORMAT parquet, PARTITION_BY (date));
+.timer on
+-- same predicate, two spellings; both prune every file
+SELECT count(*) FROM read_parquet('lake/*/*.parquet', hive_partitioning=true) WHERE dayofmonth(date) = 4
+[... truncated, 1011 more characters]
+
+## Changed functions (from changes.py)
+- duckdb::PreparePartitionFilter(ClientContext &, const Expression &, const HivePartitioningFilterInfo &, TableIndex) (private); reached from the public API through: duckdb::HivePartitioning::ApplyFiltersToFileList(ClientContext &, vector<OpenFileInfo> &, vector<unique_ptr<Expression>> &, const HivePartitioningFilterInfo &, MultiFilePushdownInfo &)
+- duckdb::EvaluatePartitionFilter(ClientContext &, const PartitionFilter &, const vector<...> &) (private); reached from the public API through: duckdb::HivePartitioning::ApplyFiltersToFileList(ClientContext &, vector<OpenFileInfo> &, vector<unique_ptr<Expression>> &, const HivePartitioningFilterInfo &, MultiFilePushdownInfo &)
+- duckdb::LoadPartitionColumn(ProjectionIndex, const LogicalType &, const vector<...> &, array_ptr<const idx_t>, Vector &) (private); reached from the public API through: duckdb::HivePartitioning::ApplyFiltersToFileList(ClientContext &, vector<OpenFileInfo> &, vector<unique_ptr<Expression>> &, const HivePartitioningFilterInfo &, MultiFilePushdownInfo &)
+- duckdb::EvaluatePartitionFilterChunk(ExpressionExecutor &, DataChunk &, array_ptr<const idx_t>, vector<PartitionFilterResult> &) (private); reached from the public API through: duckdb::HivePartitioning::ApplyFiltersToFileList(ClientContext &, vector<OpenFileInfo> &, vector<unique_ptr<Expression>> &, const HivePartitioningFilterInfo &, MultiFilePushdownInfo &)
+- duckdb::ReplaceTableColumns(unique_ptr<Expression> &, TableIndex, const std::function<...> &) (private); reached from the public API through: duckdb::HivePartitioning::ApplyFiltersToFileList(ClientContext &, vector<OpenFileInfo> &, vector<unique_ptr<Expression>> &, const HivePartitioningFilterInfo &, MultiFilePushdownInfo &)
+- duckdb::TryGetPartitionString(const string &, const LogicalType &, string &) (private); reached from the public API through: duckdb::HivePartitioning::GetValue(ClientContext &, const string &, const string &, const LogicalType &), duckdb::HivePartitioning::ApplyFiltersToFileList(ClientContext &, vector<OpenFileInfo> &, vector<unique_ptr<Expression>> &, const HivePartitioningFilterInfo &, MultiFilePushdownInfo &)
+- duckdb::ConvertKnownColRefToConstants(ClientContext &, unique_ptr<Expression> &, const unordered_map<ProjectionIndex, PartitioningColumnValue> &, TableIndex) (private); reached from the public API through: duckdb::HivePartitioning::ApplyFiltersToFileList(ClientContext &, vector<OpenFileInfo> &, vector<unique_ptr<Expression>> &, const HivePartitioningFilterInfo &, MultiFilePushdownInfo &)
+- duckdb::HivePartitioning::ApplyFiltersToFileList(ClientContext &, vector<OpenFileInfo> &, vector<unique_ptr<Expression>> &, const HivePartitioningFilterInfo &, MultiFilePushdownInfo &) (public)
+- duckdb::HivePartitioning::GetValue(ClientContext &, const string &, const string &, const LogicalType &) (public)
+- duckdb::PartitionFilter (public)
+- duckdb::PartitionFilter::columns (public)
+- duckdb::PartitionFilter::expr (public)
+- duckdb::PartitionFilter::types (public)
+- duckdb::PartitionFilterResult (public)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/common/hive_partitioning.cpp b/src/common/hive_partitioning.cpp
+index 8c35102c519..8efac22e162 100644
+--- a/src/common/hive_partitioning.cpp
++++ b/src/common/hive_partitioning.cpp
+@@ -3,6 +3,7 @@
+ #include "duckdb/common/uhugeint.hpp"
+ #include "duckdb/execution/expression_executor.hpp"
+ #include "duckdb/function/table_function.hpp"
++#include "duckdb/planner/expression/bound_cast_expression.hpp"
+ #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+ #include "duckdb/planner/expression/bound_constant_expression.hpp"
+ #include "duckdb/planner/expression/bound_reference_expression.hpp"
+@@ -10,6 +11,9 @@
+ #include "duckdb/planner/table_filter.hpp"
+ #include "duckdb/common/multi_file/multi_file_list.hpp"
+ #include "duckdb/common/vector/flat_vector.hpp"
++#include "duckdb/common/vector/vector_writer.hpp"
++#include "duckdb/main/error_manager.hpp"
++#include "utf8proc_wrapper.hpp"
+ 
+ namespace duckdb {
+ 
+@@ -49,38 +53,180 @@ GetKnownColumnValues(const string &filename, const HivePartitioningFilterInfo &f
+ 	return result;
+ }
+ 
+-// Takes an expression and converts a list of known column_refs to constants
+-static void
+-ConvertKnownColRefToConstants(ClientContext &context, unique_ptr<Expression> &expr,
+-                              const unordered_map<ProjectionIndex, PartitioningColumnValue> &known_column_values,
+-                              TableIndex table_index) {
++//! Unescapes a partition value as a string of the given type - returns false if the value is NULL
++static bool TryGetPartitionString(const string &str_val, const LogicalType &type, string &result) {
++	// On SQLNULL, DuckDB writes "__HIVE_DEFAULT_PARTITION__", instead of string version "NULL".
++	if (str_val == HivePartitioning::DEFAULT_PARTITION_NAME) {
++		return false;
++	}
++	// "NULL" and empty strings are NULL for non-string partition types
++	if (type.id() != LogicalTypeId::VARCHAR && (StringUtil::CIEquals(str_val, "NULL") || str_val.empty())) {
++		return false;
++	}
++	result = HivePartitioning::Unescape(str_val);
++	return true;
++}
++
++// Replaces references to columns of the given table using the replacement callback (nullptr = keep)
++static void ReplaceTableColumns(unique_ptr<Expression> &expr, TableIndex table_index,
++                                const std::function<unique_ptr<Expression>(BoundColumnRefExpression &)> &replace) {
+ 	if (expr->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
+ 		auto &bound_colref = expr->Cast<BoundColumnRefExpression>();
+-
+-		// This bound column ref is for another table
+-		if (table_index != bound_colref.Binding().table_index) {
++		if (bound_colref.Depth() != 0 || bound_colref.Binding().table_index != table_index) {
+ 			return;
+ 		}
++		auto replacement = replace(bound_colref);
++		if (replacement) {
++			expr = std::move(replacement);
++		}
++		return;
++	}
++	ExpressionIterator::EnumerateChildren(
++	    *expr, [&](unique_ptr<Expression> &child) { ReplaceTableColumns(child, table_index, replace); });
++}
++
++enum class PartitionFilterResult : uint8_t { NOT_EVALUATED, KEEP_FILE, PRUNE_FILE };
++
++//! A filter rewritten to read the partition columns it references from an input chunk
++struct PartitionFilter {
++	unique_ptr<Expression> expr;
++	vector<ProjectionIndex> columns;
++	vector<LogicalType> types;
++};
++
++static unique_ptr<PartitionFilter> PreparePartitionFilter(ClientContext &context, const Expression &filter,
++                                                          const HivePartitioningFilterInfo &filter_info,
++                                                          TableIndex table_index) {
++	unordered_set<ProjectionIndex> partition_columns;
++	for (auto &entry : filter_info.column_map) {
++		if (filter_info.hive_enabled || (filter_info.filename_enabled && entry.first == filter_info.filename_column)) {
++			partition_columns.insert(ProjectionIndex(entry.second));
++		}
++	}
++
++	// the filter can only be evaluated if it becomes foldable once the partition columns are known
++	auto check = filter.Copy();
++	ReplaceTableColumns(check, table_index, [&](BoundColumnRefExpression &colref) -> unique_ptr<Expression> {
++		if (partition_columns.find(colref.Binding().column_index) == partition_columns.end()) {
++			return nullptr;
++		}
++		return make_uniq<BoundConstantExpression>(Value(colref.GetReturnType()));
++	});
++	if (!check->IsScalar() || !check->IsFoldable()) {
++		return nullptr;
++	}
++
++	auto result = make_uniq<PartitionFilter>();
++	result->expr = filter.Copy();
++	ReplaceTableColumns(result->expr, table_index, [&](BoundColumnRefExpression &colref) {
++		auto column_index = colref.Binding().column_index;
++		idx_t slot;
++		for (slot = 0; slot < result->columns.size(); slot++) {
++			if (result->columns[slot] == column_index) {
++				break;
++			}
++		}
++		if (slot == result->columns.size()) {
++			result->columns.push_back(column_index);
++			result->types.push_back(colref.GetReturnType());
++		}
++		// the partition values are loaded as strings and cast as part of the filter
++		auto reference = make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, slot);
++		return BoundCastExpression::AddCastToType(context, std::move(reference), colref.GetReturnType());
++	});
++	return result;
++}
++
++//! Evaluates the filter over a chunk of files - returns false (leaving the files unevaluated) if the filter throws
++static bool EvaluatePartitionFilterChunk(ExpressionExecutor &executor, DataChunk &chunk,
++                                         array_ptr<const idx_t> file_indexes,
++                                         vector<PartitionFilterResult> &file_results) {
++	SelectionVector true_sel(chunk.size());
++	idx_t true_count;
++	try {
++		true_count = executor.SelectExpression(chunk, true_sel);
++	} catch (InternalException &) {
++		throw;
++	} catch (...) {
++		return false;
++	}
++	for (auto &file_idx : file_indexes) {
++		file_results[file_idx] = PartitionFilterResult::PRUNE_FILE;
++	}
++	for (idx_t i = 0; i < true_count; i++) {
++		file_results[file_indexes[true_sel.get_index(i)]] = PartitionFilterResult::KEEP_FILE;
++	}
++	return true;
++}
+ 
+-		auto lookup = known_column_values.find(bound_colref.Binding().column_index);
+-		if (lookup != known_column_values.end()) {
+-			auto &partition_val = lookup->second;
+-			Value result_val;
++//! Loads the (unescaped) string values of a partition column for the given files into the result vector
++static void LoadPartitionColumn(ProjectionIndex column, const LogicalType &type,
++                                const vector<unordered_map<ProjectionIndex, PartitioningColumnValue>> &known_values,
++                                array_ptr<const idx_t> file_indexes, Vector &result) {
++	auto count = file_indexes.size();
++	Vector strings(LogicalType::VARCHAR, count);
++	{
++		auto writer = FlatVector::Writer<string_t>(strings, count);
++		string unescaped;
++		for (auto &file_idx : file_indexes) {
++			auto &partition_val = known_values[file_idx].find(column)->second;
+ 			if (partition_val.key.empty()) {
+ 				// filename column - use directly
+-				result_val = Value(partition_val.value);
+-			} else {
+-				// hive partitioning column - cast the value to the target type
+-				result_val = HivePartitioning::GetValue(context, partition_val.key, partition_val.value,
+-				                                        bound_colref.GetReturnType());
++				unescaped = partition_val.value;
++			} else if (!TryGetPartitionString(partition_val.value, type, unescaped)) {
++				writer.WriteNull();
++				continue;
+ 			}
+-			expr = make_uniq<BoundConstantExpression>(std::move(result_val));
++			if (!Utf8Proc::IsValid(unescaped.c_str(), unescaped.size())) {
++				throw ErrorManager::InvalidUnicodeError(unescaped, "value construction");
++			}
++			writer.WriteValue(string_t(unescaped));
+ 		}
+-	} else {
+-		ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
+-			ConvertKnownColRefToConstants(context, child, known_column_values, table_index);
+-		});
+ 	}
++	result.Reference(strings);
++}
++
++static vector<PartitionFilterResult>
++EvaluatePartitionFilter(ClientContext &context, const PartitionFilter &filter,
++                        const vector<unordered_map<ProjectionIndex, PartitioningColumnValue>> &known_values) {
++	vector<PartitionFilterResult> file_results(known_values.size(), PartitionFilterResult::NOT_EVALUATED);
++	// files that have values for all partition columns referenced by the filter
++	vector<idx_t> file_indexes;
++	for (idx_t file_idx = 0; file_idx < known_values.size(); file_idx++) {
++		auto &file_values = known_values[file_idx];
++		bool has_all_columns = true;
++		for (auto &column : filter.columns) {
++			if (file_values.find(column) == file_values.end()) {
++				has_all_columns = false;
++				break;
++			}
++		}
++		if (has_all_columns) {
++			file_indexes.push_back(file_idx);
++		}
++	}
++
++	ExpressionExecutor executor(context, *filter.expr);
++	DataChunk chunk;
++	chunk.InitializeEmpty(vector<LogicalType>(filter.columns.size(), LogicalType::VARCHAR));
++	// if the filter throws for some files, the batch is split in halves so the remaining files can still be pruned
++	std::function<void(array_ptr<const idx_t>)> evaluate_files = [&](array_ptr<const idx_t> batch) {
++		for (idx_t col = 0; col < filter.columns.size(); col++) {
++			LoadPartitionColumn(filter.columns[col], filter.types[col], known_values, batch, chunk.data[col]);
++		}
++		chunk.SetChildCardinality(batch.size());
++		if (EvaluatePartitionFilterChunk(executor, chunk, batch, file_results) || batch.size() == 1) {
++			return;
++		}
++		auto half = batch.size() / 2;
++		evaluate_files(array_ptr<const idx_t>(batch.data(), half));
++		evaluate_files(array_ptr<const idx_t>(batch.data() + half, batch.size() - half));
++	};
++	for (idx_t offset = 0; offset < file_indexes.size(); offset += STANDARD_VECTOR_SIZE) {
++		auto count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, file_indexes.size() - offset);
++		evaluate_files(array_ptr<const idx_t>(file_indexes.data() + offset, count));
++	}
++	return file_results;
+ }
+ 
+ string HivePartitioning::Escape(const string &input) {
+@@ -150,25 +296,14 @@ std::map<string, string> HivePartitioning::Parse(const string &filename) {
+ 
+ Value HivePartitioning::GetValue(ClientContext &context, const string &key, const string &str_val,
+                                  const LogicalType &type) {
+-	// On SQLNULL, DuckDB writes "__HIVE_DEFAULT_PARTITION__", instead of string version "NULL".
+-	if (str_val == DEFAULT_PARTITION_NAME) {
++	string unescaped;
++	if (!TryGetPartitionString(str_val, type, unescaped)) {
+ 		return Value(type);
+ 	}
++	Value value(std::move(unescaped));
+ 	if (type.id() == LogicalTypeId::VARCHAR) {
+-		// for string values we can directly return the type
+-		return Value(Unescape(str_val));
+-	}
+-	// Handle Hive NULL markers for non-string partition types
+-	if (StringUtil::CIEquals(str_val, "NULL")) {
+-		return Value(type);
++		return value;
+ 	}
+-	if (str_val.empty()) {
+-		// empty strings are NULL for non-string types
+-		return Value(type);
+-	}
+-
+-	// cast to the target type
+-	Value value(Unescape(str_val));
+ 	auto cast = value.TryCastAs(context, type);
+ 	if (!cast) {
+ 		throw InvalidInputException("Unable to cast '%s' (from hive partition column '%s') to: '%s'", value.ToString(),
+@@ -197,38 +332,47 @@ void HivePartitioning::ApplyFiltersToFileList(ClientContext &context, vector<Ope
+ 		info.extra_info.file_filter_expressions = vector<unique_ptr<Expression>>();
+ 	}
+ 
++	vector<unordered_map<ProjectionIndex, PartitioningColumnValue>> known_values;
++	known_values.reserve(files.size());
++	for (auto &file : files) {
++		known_values.push_back(GetKnownColumnValues(file.path, filter_info));
++	}
++	vector<vector<PartitionFilterResult>> filter_results;
++	for (auto &filter : filters) {
++		auto partition_filter = PreparePartitionFilter(context, *filter, filter_info, table_index);
++		if (!partition_filter) {
++			filter_results.emplace_back(files.size(), PartitionFilterResult::NOT_EVALUATED);
++			continue;
++		}
++		filter_results.push_back(EvaluatePartitionFilter(context, *partition_filter, known_values));
++	}
++
+ 	for (idx_t i = 0; i < files.size(); i++) {
+-		auto &file = files[i];
+ 		bool should_prune_file = false;
+-		auto known_values = GetKnownColumnValues(file.path, filter_info);
+-
+ 		for (idx_t j = 0; j < filters.size(); j++) {
+ 			auto &filter = filters[j];
+-			unique_ptr<Expression> filter_copy = filter->Copy();
+-			ConvertKnownColRefToConstants(context, filter_copy, known_values, table_index);
+-			// Evaluate the filter, if it can be evaluated here, we can not prune this filter
+-			Value result_value;
+-
+-			if (!filter_copy->IsScalar() || !filter_copy->IsFoldable() ||
+-			    !ExpressionExecutor::TryEvaluateScalar(context, *filter_copy, result_value)) {
++			switch (filter_results[j][i]) {
++			case PartitionFilterResult::NOT_EVALUATED:
+ 				// can not be evaluated only with the filename/hive columns added, we can not prune this filter
+ 				if (!have_preserved_filter[j]) {
+ 					pruned_filters.emplace_back(filter->Copy());
+ 					have_preserved_filter[j] = true;
+ 				}
+-			} else if (result_value.IsNull() || !result_value.GetValue<bool>()) {
+-				// filter evaluates to false
++				break;
++			case PartitionFilterResult::PRUNE_FILE:
+ 				should_prune_file = true;
+-				// convert the filter to a table filter.
+ 				if (filters_applied_to_files.find(j) == filters_applied_to_files.end()) {
+ 					info.extra_info.file_filters += filter->ToString();
+ 					filters_applied_to_files.insert(j);
+ 				}
++				break;
++			case PartitionFilterResult::KEEP_FILE:
++				break;
+ 			}
+ 		}
+ 
+ 		if (!should_prune_file) {
+-			pruned_files.push_back(file);
++			pruned_files.push_back(files[i]);
+ 		}
+ 	}
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit 4c06db4d5 that use the changed code.
+// Names searched (test lines using each): ApplyFiltersToFileList (0), GetValue (805), PartitionFilter (0), columns (174), expr (91), types (590), PartitionFilterResult (0), PreparePartitionFilter (0), EvaluatePartitionFilter (0), LoadPartitionColumn (0), EvaluatePartitionFilterChunk (0), ReplaceTableColumns (0), TryGetPartitionString (0), ConvertKnownColRefToConstants (0); no SQL name matched, so SQL tests were picked by the changed files' paths
+
+// ---- test/sql/copy/csv/parallel/parallel_csv_hive_partitioning.test:16-20  (uses: path:hive, path:partitioning)
+query IIII
+select id, value, part, date from read_csv_auto('{DATA_DIR}/csv/hive-partitioning/simple/*/*/test.csv', HIVE_PARTITIONING=1) order by id
+----
+1	value1	a	2012-01-01
+2	value2	b	2013-01-01
+
+// ---- test/sql/copy/csv/parallel/parallel_csv_hive_partitioning.test:22-26  (uses: path:hive, path:partitioning)
+query III
+select part, value, date from read_csv_auto('{DATA_DIR}/csv/hive-partitioning/simple/*/*/test.csv', HIVE_PARTITIONING=1) order by 1
+----
+a	value1	2012-01-01
+b	value2	2013-01-01
+
+// ---- test/sql/copy/csv/csv_hive.test:48-51  (uses: path:hive)
+statement ok
+CREATE TABLE test AS SELECT 1 as id, 'value1' as value;
+CREATE TABLE test2 AS SELECT 2 as id, 'value2' as value;
+
+query IIII
+select id, value, part, date from read_csv_auto('{DATA_DIR}/csv/hive-partitioning/different_order/*/*/test.csv', HIVE_PARTITIONING=1) where part='b'
+----
+2	value2	b	2013-01-01
+
+// ---- test/sql/copy/csv/csv_hive.test:53-56  (uses: path:hive)
+statement ok
+CREATE TABLE test AS SELECT 1 as id, 'value1' as value;
+CREATE TABLE test2 AS SELECT 2 as id, 'value2' as value;
+
+query IIII
+select id, value, CAST(part AS INT) as part_cast, CAST(date AS DATE) as date_cast from read_csv_auto('{DATA_DIR}/csv/hive-partitioning/types/*/*/test.csv', HIVE_PARTITIONING=1) where part_cast > 0 and part_cast < 5000;
+----
+1	value1	1000	2012-01-01
+
+// ---- test/sql/copy/csv/csv_hive_filename_union.test:12-16  (uses: path:hive)
+query III
+select part, filename.replace('\', '/').split('/')[-2], value from read_csv_auto('{DATA_DIR}/csv/hive-partitioning/simple/*/*/test.csv', HIVE_PARTITIONING=1,  FILENAME=1)  order by 1
+----
+a	date=2012-01-01	value1
+b	date=2013-01-01	value2
+
+// ---- test/sql/copy/csv/csv_hive_filename_union.test:18-22  (uses: path:hive)
+query III
+select part, filename.replace('\', '/').split('/')[-2], value from read_csv_auto('{DATA_DIR}/csv/hive-partitioning/simple/*/*/test.csv', HIVE_PARTITIONING=1,  FILENAME=1, UNION_BY_NAME=1)  order by 1
+----
+a	date=2012-01-01	value1
+b	date=2013-01-01	value2
+
+// ---- test/optimizer/filter_pushdown_alias.cpp:26-72  (uses: GetValue, expr, types)
+TEST_CASE("Filter pushdown rewrites BoundColumnRef alias to the scan column name", "[optimizer][filter_pushdown]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+
+	TableFunction tf(
+	    "alias_inspect", {}, [](auto &, auto &, auto &out) { out.SetChildCardinality(0); },
+	    [](auto &, auto &, auto &types, auto &names) -> unique_ptr<FunctionData> {
+		    types.emplace_back(LogicalType::INTEGER);
+		    names.emplace_back("col");
+		    return make_uniq<BindData>();
+	    },
+	    [](auto &, auto &) -> unique_ptr<GlobalTableFunctionState> { return {}; });
+
+	tf.pushdown_complex_filter = [](auto &, auto &get, auto *bind_data_p, auto &filters) {
+		auto &data = bind_data_p->template Cast<BindData>();
+		for (auto &expr : filters) {
+			ExpressionIterator::VisitExpressionMutable<BoundColumnRefExpression>(expr, [&](auto &ref, auto &) {
+				if (ref.Binding().table_index == get.table_index && data.alias.empty()) {
+					data.alias = ref.GetAlias().GetIdentifierName();
+				}
+			});
+		}
+	};
+	tf.to_string = [](auto &input) {
+		InsertionOrderPreservingMap<string> result;
+		result["FilterAlias"] = input.bind_data->template Cast<BindData>().alias;
+		return result;
+	};
+
+	ExtensionInfo ext_info {};
+	ExtensionActiveLoad load_info {*db.instance, ext_info, "test_extension", ""};
+	ExtensionLoader loader {load_info};
+	loader.RegisterFunction(tf);
+
+	REQUIRE_NO_FAIL(con.Query("PRAGMA explain_output='optimized_only'"));
+	auto result =
+	    con.Query("EXPLAIN SELECT * FROM (SELECT col AS other FROM alias_inspect()) sub WHERE other IS NOT NULL");
+	REQUIRE_NO_FAIL(*result);
+
+	string explain;
+	for (idx_t row = 0; row < result->RowCount(); row++) {
+		for (idx_t col = 0; col < result->ColumnCount(); col++) {
+			explain += result->Collection().GetValue(col, row).ToString();
+		}
+	}
+	REQUIRE(StringUtil::Contains(explain, "FilterAlias: col"));
+}
+
+// ---- test/optimizer/expression_type_serialization.cpp:149-188  (uses: expr, types)
+TEST_CASE("Expression rewrites preserve compatible result annotations", "[expression_rewriter][expression_types]") {
+	DuckDB db(nullptr);
+	Connection connection(db);
+	REQUIRE_NO_FAIL(connection.Query(
+	    "CREATE TABLE rewrite_values(v VARCHAR); INSERT INTO rewrite_values VALUES ('A'),('a'),(NULL)"));
+	connection.BeginTransaction();
+	for (const auto &expression :
+	     {"(v || '') COLLATE nocase", "('' || v) COLLATE nocase", "replace(v,'x','x') COLLATE nocase",
+	      "CASE WHEN true THEN v ELSE NULL END COLLATE nocase", "CASE WHEN false THEN NULL ELSE v END COLLATE nocase",
+	      "coalesce(v,NULL) COLLATE nocase", "least(v,v) COLLATE nocase", "greatest(v,v) COLLATE nocase",
+	      "('A' || '') COLLATE nocase", "CASE WHEN true THEN [[v]] ELSE [['A' COLLATE nocase]] END",
+	      "CAST(12.5 AS DECIMAL(9,2))+CAST(0 AS DECIMAL(9,2))"}) {
+		CAPTURE(expression);
+		Parser parser(*connection.context);
+		parser.ParseQuery(string("SELECT ") + expression + " AS result FROM rewrite_values");
+		Planner planner(*connection.context);
+		planner.CreatePlan(std::move(parser.statements[0]));
+		planner.plan->ResolveOperatorTypes();
+		auto type = planner.plan->types[0];
+		Optimizer optimizer(*planner.binder, *connection.context);
+		auto plan = optimizer.Optimize(std::move(planner.plan));
+		plan->ResolveOperatorTypes();
+		REQUIRE(plan->types[0] == type);
+		REQUIRE(GetCollations(plan->types[0]) == GetCollations(type));
+		std::function<void(LogicalOperator &)> check_rewrites = [&](LogicalOperator &op) {
+			LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+				ExpressionIterator::VisitExpression<BoundFunctionExpression>(
+				    **expr, [&](const BoundFunctionExpression &function) {
+					    REQUIRE(function.Function().GetName() != "||");
+					    REQUIRE(function.Function().GetName() != "replace");
+				    });
+			});
+			for (auto &child : op.children) {
+				check_rewrites(*child);
+			}
+		};
+		check_rewrites(*plan);
+	}
+	connection.Rollback();
+}
+
+// ---- test/sql_export/sql_export_row_id_selection.cpp:265-267  (uses: columns)
+	SECTION("UPDATE keys the trailing logical row id among three row-id columns") {
+		run_update(trailing_three_layout);
+	}
+
+# Programs to repair
+
+## gen_01.cpp (compile)
+Intent: Verify that Hive partition filtering with day() function correctly prunes files and produces correct counts.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_01.cpp:16:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto res1 = con.Query("CREATE TABLE t AS SELECT i AS id, DATE '2020-01-01' + INTERVAL (i) DAY AS d FROM range(5) t(i)");
+    if (res1->HasError()) std::cout << res1->GetError() << std::endl;
+    auto res2 = con.Query("COPY t TO 'memory/hive_day' (FORMAT PARQUET, PARTITION_BY (d))");
+    if (res2->HasError()) std::cout << res2->GetError() << std::endl;
+    auto res3 = con.Query("SELECT count(*) FROM read_parquet('memory/hive_day/*/*.parquet', hive_partitioning=true) WHERE day(d) = 2");
+    if (res3->HasError()) {
+        std::cout << res3->GetError() << std::endl;
+    } else {
+        std::cout << res3->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_02.cpp (compile)
+Intent: Verify that Hive partition filtering with month() function correctly prunes files and returns matching row counts.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_02.cpp:14:27: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("CREATE TABLE t AS SELECT i AS id, DATE '2020-01-01' + INTERVAL (i * 30) DAY AS d FROM range(4) t(i)");
+    con.Query("COPY t TO 'memory/hive_month' (FORMAT PARQUET, PARTITION_BY (d))");
+    auto res = con.Query("SELECT count(*) FROM read_parquet('memory/hive_month/*/*.parquet', hive_partitioning=true) WHERE month(d) = 2 ORDER BY 1");
+    if (res->HasError()) {
+        std::cout << res->GetError() << std::endl;
+    } else {
+        std::cout << res->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_03.cpp (compile)
+Intent: Verify year() IN (...) expression filter pushdown and pruning on Hive partitioned columns.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_03.cpp:14:27: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("CREATE TABLE t AS SELECT i AS id, DATE '2020-01-01' + INTERVAL (i * 365) DAY AS d FROM range(3) t(i)");
+    con.Query("COPY t TO 'memory/hive_year' (FORMAT PARQUET, PARTITION_BY (d))");
+    auto res = con.Query("SELECT count(*) FROM read_parquet('memory/hive_year/*/*.parquet', hive_partitioning=true) WHERE year(d) IN (2020, 2021)");
+    if (res->HasError()) {
+        std::cout << res->GetError() << std::endl;
+    } else {
+        std::cout << res->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_04.cpp (compile)
+Intent: Verify standard dayofmonth() partition filtering performance and output results.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_04.cpp:17:27: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("CREATE TABLE t AS SELECT i AS id, DATE '2020-05-01' + INTERVAL (i) DAY AS d FROM range(10) t(i)");
+    con.Query(
+        "COPY t TO 'memory/hive_dom' (FORMAT PARQUET, PARTITION_BY (d))");
+    auto res = con.Query(
+        "SELECT count(*) FROM read_parquet('memory/hive_dom/*/*.parquet', "
+        "hive_partitioning=true) WHERE dayofmonth(d) = 5");
+    if (res->HasError()) {
+        std::cout << res->GetError() << std::endl;
+    } else {
+        std::cout << res->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_05.cpp (compile)
+Intent: Verify queries combining a hive partition filter and a regular non-partition column filter.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_05.cpp:15:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("CREATE TABLE t AS SELECT i AS id, i AS part FROM range(5) t(i)");
+    con.Query("COPY t TO 'memory/hive_mixed' (FORMAT PARQUET, PARTITION_BY (part))");
+    auto res = con.Query("SELECT id FROM read_parquet('memory/hive_mixed/*/*.parquet', hive_partitioning=true) WHERE part = 2 AND id > 1 ORDER BY id");
+    if (res->HasError()) {
+        std::cout << res->GetError() << std::endl;
+    } else {
+        for (duckdb::idx_t r = 0; r < res->RowCount(); r++) {
+            std::cout << res->GetValue(0, r).ToString() << std::endl;
+        }
+    }
+    return 0;
+}
+```
+
+## gen_07.cpp (compile)
+Intent: Verify behavior when a partition filter cast fails for some partitions and handles recursive batch splitting.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_07.cpp:14:27: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("CREATE TABLE t AS SELECT i AS id, CAST(i AS VARCHAR) AS p FROM range(3) t(i)");
+    con.Query("COPY t TO 'memory/hive_throw' (FORMAT PARQUET, PARTITION_BY (p))");
+    auto res = con.Query("SELECT count(*) FROM read_parquet('memory/hive_throw/*/*.parquet', hive_partitioning=true) WHERE CAST(p AS INTEGER) = 1");
+    if (res->HasError()) {
+        std::cout << res->GetError() << std::endl;
+    } else {
+        std::cout << res->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_08.cpp (compile)
+Intent: Verify that URI-escaped hive partition values are properly unescaped and evaluated against filters.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_08.cpp:14:27: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("CREATE TABLE t AS SELECT 1 AS id, 'hello world' AS p");
+    con.Query("COPY t TO 'memory/hive_escape' (FORMAT PARQUET, PARTITION_BY (p))");
+    auto res = con.Query("SELECT count(*) FROM read_parquet('memory/hive_escape/*/*.parquet', hive_partitioning=true) WHERE p = 'hello world'");
+    if (res->HasError()) {
+        std::cout << res->GetError() << std::endl;
+    } else {
+        std::cout << res->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_09.cpp (compile)
+Intent: Verify default hive partition null marker handling in partition filter evaluation.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_09.cpp:14:27: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("CREATE TABLE t AS SELECT i AS id, CASE WHEN i = 1 THEN NULL ELSE 'val' END AS p FROM range(3) t(i)");
+    con.Query("COPY t TO 'memory/hive_nulls' (FORMAT PARQUET, PARTITION_BY (p))");
+    auto res = con.Query("SELECT count(*) FROM read_parquet('memory/hive_nulls/*/*.parquet', hive_partitioning=true) WHERE p IS NULL");
+    if (res->HasError()) {
+        std::cout << res->GetError() << std::endl;
+    } else {
+        std::cout << res->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_10.cpp (compile)
+Intent: Verify partition filtering involving the filename virtual column in hive-partitioned datasets.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_10.cpp:14:27: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("CREATE TABLE t AS SELECT i AS id, i AS p FROM range(3) t(i)");
+    con.Query("COPY t TO 'memory/hive_file' (FORMAT PARQUET, PARTITION_BY (p))");
+    auto res = con.Query("SELECT count(*) FROM read_parquet('memory/hive_file/*/*.parquet', hive_partitioning=true, filename=true) WHERE filename LIKE '%p=1%'");
+    if (res->HasError()) {
+        std::cout << res->GetError() << std::endl;
+    } else {
+        std::cout << res->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_11.cpp (compile)
+Intent: Verify filter pushdown with multiple hive partition columns simultaneously.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_11.cpp:14:27: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("CREATE TABLE t AS SELECT i AS id, i AS p1, i AS p2 FROM range(3) t(i)");
+    con.Query("COPY t TO 'memory/hive_multi' (FORMAT PARQUET, PARTITION_BY (p1, p2))");
+    auto res = con.Query("SELECT count(*) FROM read_parquet('memory/hive_multi/*/*/*.parquet', hive_partitioning=true) WHERE p1 = 1 AND p2 = 1");
+    if (res->HasError()) {
+        std::cout << res->GetError() << std::endl;
+    } else {
+        std::cout << res->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_12.cpp (compile)
+Intent: Verify partition pruning when a filter matches zero partitions/files.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_12.cpp:14:27: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("CREATE TABLE t AS SELECT i AS id, i AS p FROM range(3) t(i)");
+    con.Query("COPY t TO 'memory/hive_none' (FORMAT PARQUET, PARTITION_BY (p))");
+    auto res = con.Query("SELECT count(*) FROM read_parquet('memory/hive_none/*/*.parquet', hive_partitioning=true) WHERE p = 999");
+    if (res->HasError()) {
+        std::cout << res->GetError() << std::endl;
+    } else {
+        std::cout << res->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_13.cpp (compile)
+Intent: Verify partition filter execution when all partitions match the condition.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_13.cpp:14:27: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("CREATE TABLE t AS SELECT i AS id, i AS p FROM range(3) t(i)");
+    con.Query("COPY t TO 'memory/hive_all' (FORMAT PARQUET, PARTITION_BY (p))");
+    auto res = con.Query("SELECT count(*) FROM read_parquet('memory/hive_all/*/*.parquet', hive_partitioning=true) WHERE p >= 0 ORDER BY 1");
+    if (res->HasError()) {
+        std::cout << res->GetError() << std::endl;
+    } else {
+        std::cout << res->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_14.cpp (compile)
+Intent: Verify string partition filtering using equality and comparison operators.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_14.cpp:14:27: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("CREATE TABLE t AS SELECT i AS id, CASE i WHEN 0 THEN 'alpha' WHEN 1 THEN 'beta' ELSE 'gamma' END AS p FROM range(3) t(i)");
+    con.Query("COPY t TO 'memory/hive_str' (FORMAT PARQUET, PARTITION_BY (p))");
+    auto res = con.Query("SELECT count(*) FROM read_parquet('memory/hive_str/*/*.parquet', hive_partitioning=true) WHERE p > 'alpha' ORDER BY 1");
+    if (res->HasError()) {
+        std::cout << res->GetError() << std::endl;
+    } else {
+        std::cout << res->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_15.cpp (compile)
+Intent: Verify numeric partition filtering with range conditions such as BETWEEN.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_15.cpp:14:27: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("CREATE TABLE t AS SELECT i AS id, i * 10 AS p FROM range(5) t(i)");
+    con.Query("COPY t TO 'memory/hive_range' (FORMAT PARQUET, PARTITION_BY (p))");
+    auto res = con.Query("SELECT count(*) FROM read_parquet('memory/hive_range/*/*.parquet', hive_partitioning=true) WHERE p BETWEEN 10 AND 30");
+    if (res->HasError()) {
+        std::cout << res->GetError() << std::endl;
+    } else {
+        std::cout << res->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_16.cpp (compile)
+Intent: Verify boolean partition column filtering in hive partitioning.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_16.cpp:14:27: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    con.Query("CREATE TABLE t AS SELECT i AS id, (i % 2 = 0) AS p FROM range(4) t(i)");
+    con.Query("COPY t TO 'memory/hive_bool' (FORMAT PARQUET, PARTITION_BY (p))");
+    auto res = con.Query("SELECT count(*) FROM read_parquet('memory/hive_bool/*/*.parquet', hive_partitioning=true) WHERE p = true");
+    if (res->HasError()) {
+        std::cout << res->GetError() << std::endl;
+    } else {
+        std::cout << res->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

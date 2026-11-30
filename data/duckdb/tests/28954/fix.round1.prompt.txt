@@ -1,0 +1,858 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28954: Reuse scratch space for wide-decimal rescaling
+
+## Description
+Reuse arithmetic scratch and cached powers of ten across each vector of wide-decimal casts, avoiding repeated per-value setup and allocations.
+
+## Commit message
+Reuse arithmetic scratch and cached powers of ten across each vector of
+wide-decimal casts, avoiding repeated per-value setup and allocations.
+
+## Discussion before merge
+- Mytherin: Thanks!
+
+## Changed functions (from changes.py)
+- duckdb::RescaleBignum(const bignum_t &, uint32_t, uint32_t, const string &, StringHeap &, BignumArithmeticState &) (private); reached from the public API through: duckdb::DecimalHelper::Rescale(RescaleState &, const bignum_t &, uint32_t, uint32_t), duckdb::DecimalHelper::Rescale(const bignum_t &, uint32_t, uint32_t, optional_ptr<ClientContext>)
+- duckdb::TryStoreRescaledDecimal(string, uint32_t, string &) (private); reached from the public API through: duckdb::DecimalHelper::TryRescale(RescaleState &, const bignum_t &, uint32_t, uint32_t, uint32_t, string &), duckdb::DecimalHelper::TryRescale(const bignum_t &, uint32_t, uint32_t, uint32_t, string &, optional_ptr<ClientContext>)
+- duckdb::DecimalHelper::RescaleState::cached_exponent (private)
+- duckdb::DecimalHelper::RescaleState::cached_power (private)
+- duckdb::DecimalHelper::Rescale(const bignum_t &, uint32_t, uint32_t, optional_ptr<ClientContext>) (public)
+- duckdb::DecimalHelper::TryRescale(const bignum_t &, uint32_t, uint32_t, uint32_t, string &, optional_ptr<ClientContext>) (public)
+- duckdb::BignumDecimalScaleOperator::Operation(INPUT_TYPE, ValidityMask &, idx_t, BignumDecimalScaleInput &) (public)
+- duckdb::DecimalHelper (public)
+- duckdb::BignumDecimalScaleInput::BignumDecimalScaleInput(Vector &, CastParameters &, uint32_t, uint32_t, uint32_t, uint32_t) (public)
+- duckdb::DecimalHelper::Rescale(RescaleState &, const bignum_t &, uint32_t, uint32_t) (public)
+- duckdb::DecimalHelper::RescaleState::GetPowerOfTen(idx_t) (public)
+- duckdb::DecimalHelper::RescaleState (public)
+- duckdb::DecimalHelper::TryRescale(RescaleState &, const bignum_t &, uint32_t, uint32_t, uint32_t, string &) (public)
+- duckdb::DecimalHelper::RescaleState::RescaleState(optional_ptr<ClientContext>) (public)
+- duckdb::BignumDecimalScaleInput::rescale_state (public)
+- duckdb::DecimalHelper::RescaleState::arithmetic (public)
+- duckdb::DecimalHelper::RescaleState::heap (public)
+- duckdb::BignumDecimalScaleInput::context (public)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/common/types/bignum_decimal.cpp b/src/common/types/bignum_decimal.cpp
+index d7cc6331605..acd89cc0a09 100644
+--- a/src/common/types/bignum_decimal.cpp
++++ b/src/common/types/bignum_decimal.cpp
+@@ -450,25 +450,25 @@ bool DecimalHelper<bignum_t>::TryParse(const char *data, idx_t size, uint32_t wi
+ 	return true;
+ }
+ 
+-string DecimalHelper<bignum_t>::Rescale(const bignum_t &value, uint32_t source_scale, uint32_t target_scale,
+-                                        optional_ptr<ClientContext> context) {
+-	if (target_scale == source_scale) {
+-		return value.data.GetString();
++const string &DecimalHelper<bignum_t>::RescaleState::GetPowerOfTen(idx_t exponent) {
++	if (cached_exponent != exponent) {
++		cached_power = PowerOfTen(exponent, Context::TryGetClientContext(arithmetic.context));
++		cached_exponent = exponent;
+ 	}
++	return cached_power;
++}
++
++static string RescaleBignum(const bignum_t &value, uint32_t source_scale, uint32_t target_scale, const string &power,
++                            StringHeap &heap, BignumArithmeticState &state) {
+ 	BorrowedBignum source(value);
+-	StringHeap heap;
+-	BignumArithmeticState state(context);
++	BorrowedBignum factor(power);
+ 	if (target_scale > source_scale) {
+-		const auto power = PowerOfTen(target_scale - source_scale, context);
+-		BorrowedBignum factor(power);
+ 		return BignumIntermediate::Multiply(heap, state, source.intermediate, factor.intermediate).GetString();
+ 	}
+ 	// scaling down divides by the power of ten and rounds half away from zero
+-	const auto power = PowerOfTen(source_scale - target_scale, context);
+-	BorrowedBignum divisor(power);
+ 	string_t quotient;
+ 	string_t remainder;
+-	if (!BignumIntermediate::TryDivMod(heap, state, source.intermediate, divisor.intermediate, quotient, remainder)) {
++	if (!BignumIntermediate::TryDivMod(heap, state, source.intermediate, factor.intermediate, quotient, remainder)) {
+ 		throw InternalException("DecimalHelper<bignum_t>::Rescale: division by a power of ten failed");
+ 	}
+ 	const bignum_t remainder_bignum(remainder);
+@@ -477,7 +477,7 @@ string DecimalHelper<bignum_t>::Rescale(const bignum_t &value, uint32_t source_s
+ 	    BignumIntermediate::Multiply(heap, state, remainder_value.intermediate, BignumConstant(2).intermediate);
+ 	const bignum_t twice_remainder_bignum(twice_remainder);
+ 	BorrowedBignum twice_remainder_value(twice_remainder_bignum);
+-	if (twice_remainder_value.intermediate.IsAbsoluteBigger(divisor.intermediate) != SMALLER) {
++	if (twice_remainder_value.intermediate.IsAbsoluteBigger(factor.intermediate) != SMALLER) {
+ 		// |remainder| >= divisor / 2 rounds away from zero
+ 		auto &one = BignumConstant(source.intermediate.is_negative ? -1 : 1);
+ 		const bignum_t quotient_bignum(quotient);
+@@ -487,16 +487,47 @@ string DecimalHelper<bignum_t>::Rescale(const bignum_t &value, uint32_t source_s
+ 	return quotient.GetString();
+ }
+ 
+-bool DecimalHelper<bignum_t>::TryRescale(const bignum_t &value, uint32_t source_scale, uint32_t target_width,
+-                                         uint32_t target_scale, string &result, optional_ptr<ClientContext> context) {
+-	auto rescaled = Rescale(value, source_scale, target_scale, context);
+-	if (!FitsWidth(bignum_t(string_t(rescaled)), target_width)) {
++string DecimalHelper<bignum_t>::Rescale(const bignum_t &value, uint32_t source_scale, uint32_t target_scale,
++                                        optional_ptr<ClientContext> context) {
++	if (target_scale == source_scale) {
++		return value.data.GetString();
++	}
++	StringHeap heap;
++	BignumArithmeticState state(context);
++	const auto exponent = target_scale > source_scale ? target_scale - source_scale : source_scale - target_scale;
++	const auto power = PowerOfTen(exponent, context);
++	return RescaleBignum(value, source_scale, target_scale, power, heap, state);
++}
++
++string DecimalHelper<bignum_t>::Rescale(RescaleState &scratch, const bignum_t &value, uint32_t source_scale,
++                                        uint32_t target_scale) {
++	if (target_scale == source_scale) {
++		return value.data.GetString();
++	}
++	scratch.heap.GetAllocator().Reset();
++	const auto exponent = target_scale > source_scale ? target_scale - source_scale : source_scale - target_scale;
++	return RescaleBignum(value, source_scale, target_scale, scratch.GetPowerOfTen(exponent), scratch.heap,
++	                     scratch.arithmetic);
++}
++
++static bool TryStoreRescaledDecimal(string rescaled, uint32_t target_width, string &result) {
++	if (!DecimalHelper<bignum_t>::FitsWidth(bignum_t(string_t(rescaled)), target_width)) {
+ 		return false;
+ 	}
+ 	result = std::move(rescaled);
+ 	return true;
+ }
+ 
++bool DecimalHelper<bignum_t>::TryRescale(const bignum_t &value, uint32_t source_scale, uint32_t target_width,
++                                         uint32_t target_scale, string &result, optional_ptr<ClientContext> context) {
++	return TryStoreRescaledDecimal(Rescale(value, source_scale, target_scale, context), target_width, result);
++}
++
++bool DecimalHelper<bignum_t>::TryRescale(RescaleState &state, const bignum_t &value, uint32_t source_scale,
++                                         uint32_t target_width, uint32_t target_scale, string &result) {
++	return TryStoreRescaledDecimal(Rescale(state, value, source_scale, target_scale), target_width, result);
++}
++
+ DecimalHelper<bignum_t>::RoundState::RoundState(Vector &result, Context &context)
+     : heap(StringVector::GetStringHeap(result)), state(context) {
+ }
+diff --git a/src/function/cast/decimal_cast.cpp b/src/function/cast/decimal_cast.cpp
+index ea0ebf168e4..59629700a66 100644
+--- a/src/function/cast/decimal_cast.cpp
++++ b/src/function/cast/decimal_cast.cpp
+@@ -216,7 +216,7 @@ struct BignumDecimalScaleInput {
+ 	                        uint32_t source_scale_p, uint32_t target_width_p, uint32_t target_scale_p)
+ 	    : result(result_p), vector_cast_data(result, parameters), source_width(source_width_p),
+ 	      source_scale(source_scale_p), target_width(target_width_p), target_scale(target_scale_p),
+-	      context(DefaultCasts::WideDecimalCastContext(parameters)) {
++	      rescale_state(DefaultCasts::WideDecimalCastContext(parameters)) {
+ 	}
+ 
+ 	Vector &result;
+@@ -225,7 +225,7 @@ struct BignumDecimalScaleInput {
+ 	uint32_t source_scale;
+ 	uint32_t target_width;
+ 	uint32_t target_scale;
+-	optional_ptr<ClientContext> context;
++	DecimalHelper<bignum_t>::RescaleState rescale_state;
+ };
+ 
+ //! The unscaled value of a decimal as a BIGNUM (the blob of a fixed-size tier is written into "blob")
+@@ -245,8 +245,8 @@ struct BignumDecimalScaleOperator {
+ 		string unscaled_blob;
+ 		auto unscaled = UnscaledBignum(input, unscaled_blob);
+ 		string rescaled;
+-		if (!DecimalHelper<bignum_t>::TryRescale(unscaled, data.source_scale, data.target_width, data.target_scale,
+-		                                         rescaled, data.context)) {
++		if (!DecimalHelper<bignum_t>::TryRescale(data.rescale_state, unscaled, data.source_scale, data.target_width,
++		                                         data.target_scale, rescaled)) {
+ 			auto error = StringUtil::Format("Casting value \"%s\" to type %s failed: value is out of range!",
+ 			                                Decimal::ToString(input, data.source_width, data.source_scale),
+ 			                                data.result.GetType().ToString());
+diff --git a/src/include/duckdb/common/types/bignum_decimal.hpp b/src/include/duckdb/common/types/bignum_decimal.hpp
+index 4b5780b8729..c4e08ef98dd 100644
+--- a/src/include/duckdb/common/types/bignum_decimal.hpp
++++ b/src/include/duckdb/common/types/bignum_decimal.hpp
+@@ -10,8 +10,10 @@
+ 
+ #include "duckdb/common/bignum.hpp"
+ #include "duckdb/common/common.hpp"
++#include "duckdb/common/optional_idx.hpp"
+ #include "duckdb/common/types/decimal.hpp"
+ #include "duckdb/common/types/hugeint.hpp"
++#include "duckdb/common/types/string_heap.hpp"
+ 
+ namespace duckdb {
+ class ClientContext;
+@@ -37,6 +39,21 @@ struct DecimalHelper<bignum_t> {
+ 		BignumArithmeticState state;
+ 	};
+ 
++	//! Scratch reused across rescaled values; returned blobs own their bytes.
++	struct RescaleState {
++		explicit RescaleState(optional_ptr<ClientContext> context = nullptr) : arithmetic(context) {
++		}
++
++		const string &GetPowerOfTen(idx_t exponent);
++
++		StringHeap heap;
++		BignumArithmeticState arithmetic;
++
++	private:
++		optional_idx cached_exponent;
++		string cached_power;
++	};
++
+ 	//! 10^exponent as a BIGNUM blob, the powers of everyday widths are cached; a long computation checks for
+ 	//! interrupts through the context, as do the other conversions below
+ 	DUCKDB_API static string PowerOfTen(idx_t exponent, optional_ptr<ClientContext> context = nullptr);
+@@ -84,11 +101,15 @@ struct DecimalHelper<bignum_t> {
+ 	//! rescaled value
+ 	DUCKDB_API static string Rescale(const bignum_t &value, uint32_t source_scale, uint32_t target_scale,
+ 	                                 optional_ptr<ClientContext> context = nullptr);
++	DUCKDB_API static string Rescale(RescaleState &state, const bignum_t &value, uint32_t source_scale,
++	                                 uint32_t target_scale);
+ 	//! Rescales an unscaled value to target_scale (rounding half away from zero) and checks it fits target_width, the
+ 	//! result is the BIGNUM blob of the rescaled value
+ 	DUCKDB_API static bool TryRescale(const bignum_t &value, uint32_t source_scale, uint32_t target_width,
+ 	                                  uint32_t target_scale, string &result,
+ 	                                  optional_ptr<ClientContext> context = nullptr);
++	DUCKDB_API static bool TryRescale(RescaleState &state, const bignum_t &value, uint32_t source_scale,
++	                                  uint32_t target_width, uint32_t target_scale, string &result);
+ 
+ 	//! Converts an unscaled value with the given scale to a FLOAT or DOUBLE, rounding once (through the decimal
+ 	//! string), returns false if the value is out of range
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit 8a5afae55 that use the changed code.
+// Names searched (test lines using each): Rescale (0), TryRescale (0), Operation (0), DecimalHelper (0), BignumDecimalScaleInput (0), GetPowerOfTen (0), RescaleState (0), rescale_state (0), arithmetic (5), heap (53), context (2100), RescaleBignum (0), TryStoreRescaledDecimal (0), cached_exponent (0), cached_power (0); no SQL name matched, so SQL tests were picked by the changed files' paths
+
+// ---- test/fuzzer/pedro/overflow_varchar_decimal_cast.test:9-12  (uses: path:cast, path:decimal)
+query I
+SELECT '552.123242346e+11'::DECIMAL;
+----
+55212324234600.000
+
+// ---- test/fuzzer/pedro/overflow_varchar_decimal_cast.test:14-17  (uses: path:cast, path:decimal)
+query I
+SELECT '-3.4028234663852886e+16'::DECIMAL(30);
+----
+-34028234663852886
+
+// ---- test/optimizer/test_try_cast_decimal.test:11-14  (uses: path:cast, path:decimal)
+statement ok
+CREATE  TABLE  t0(c0 INT , c1 BOOLEAN , PRIMARY KEY(c0));
+
+statement ok
+INSERT INTO t0(c0, c1) VALUES (890608529, false);
+
+query I
+SELECT (true AND((TRY_CAST(t0.c0 AS DECIMAL(10,2)) > 0))) AS r FROM t0;
+----
+NULL
+
+// ---- test/optimizer/test_try_cast_decimal.test:16-19  (uses: path:cast, path:decimal)
+statement ok
+CREATE  TABLE  t0(c0 INT , c1 BOOLEAN , PRIMARY KEY(c0));
+
+statement ok
+INSERT INTO t0(c0, c1) VALUES (890608529, false);
+
+query I
+SELECT (((TRY_CAST(t0.c0 AS DECIMAL(10,2)) > 0))) AS r FROM t0;
+----
+NULL
+
+// ---- test/sql/cast/boolean_to_decimal_cast.test:13-16  (uses: path:cast, path:decimal)
+query II
+SELECT TRY_CAST(true AS DECIMAL({width}, {width})) IS NULL, false::DECIMAL({width}, {width}) = 0
+----
+true	true
+
+// ---- test/sql/cast/boolean_to_decimal_cast.test:35-40  (uses: path:cast, path:decimal)
+query IIIII
+SELECT count(*), count(TRY_CAST(b AS DECIMAL(4,4))), count(TRY_CAST(b AS DECIMAL(18,18))),
+       count(TRY_CAST(b AS DECIMAL(38,38))), sum(TRY_CAST(b AS DECIMAL(9,9))) = 0
+FROM bools
+----
+5000	1666	1666	1666	true
+
+// ---- test/sql/cast/decimal_cast.test:5-8  (uses: path:cast, path:decimal)
+query I
+SELECT '9.90'::DECIMAL(4,3)::DECIMAL(3,2);
+----
+9.90
+
+// ---- test/sql/cast/decimal_cast.test:10-13  (uses: path:cast, path:decimal)
+query I
+SELECT '1.10'::DECIMAL(4,3)::DECIMAL(3,2);
+----
+1.10
+
+// ---- test/common/test_checked_integer.cpp:129-141  (uses: arithmetic)
+TEST_CASE("CheckedInteger cross-type arithmetic", "[checked_integer]") {
+	const uint64_t U64_MAX = NumericLimits<uint64_t>::Maximum();
+	const int64_t I64_MAX = NumericLimits<int64_t>::Maximum();
+	const int64_t I64_MIN = NumericLimits<int64_t>::Minimum();
+
+	SECTION("happy path matches native") {
+		// binary: one case per op, hitting different sign/width pairings
+		cu16 a(100);
+		auto r1 = a + int8_t(-30); // unsigned + negative-signed
+		REQUIRE(r1.GetValue() == 70u);
+
+		ci64 b(10);
+		auto r2 = b - uint32_t(30); // signed - unsigned
+
+// ---- test/common/test_hugeint_constexpr.cpp:76-105  (uses: arithmetic)
+TEST_CASE("HUGEINT constexpr and runtime arithmetic agree at boundaries", "[hugeint]") {
+	using namespace hugeint_constexpr_test;
+	for (const auto &test : divisions) {
+		const auto lhs = RuntimeValue(test.lhs);
+		const auto rhs = RuntimeValue(test.rhs);
+		hugeint_t remainder;
+		REQUIRE(lhs / rhs == test.quotient);
+		REQUIRE(Hugeint::DivMod(lhs, rhs, remainder) == test.quotient);
+		REQUIRE(remainder == test.remainder);
+		REQUIRE(lhs % rhs == test.remainder);
+	}
+	const auto min = RuntimeValue(minimum);
+	const auto max = RuntimeValue(maximum);
+	REQUIRE(min * 1 == min);
+	REQUIRE(min * -1 == min);
+	REQUIRE(-min == min);
+	REQUIRE(max + 1 == min);
+	REQUIRE(min - 1 == max);
+
+	const hugeint_t operands[] = {minimum, minimum + 1, -limb, -1, 0, 1, limb, maximum};
+	for (auto lhs : operands) {
+		for (auto rhs : operands) {
+			lhs = RuntimeValue(lhs);
+			rhs = RuntimeValue(rhs);
+			auto product = lhs;
+			product *= rhs;
+			REQUIRE(product == lhs * rhs);
+		}
+	}
+}
+
+// ---- test/optimizer/relation_statistics.cpp:585-597  (uses: arithmetic)
+TEST_CASE("SEMI and ANTI estimator arithmetic preserves fractional inputs and outputs",
+          "[optimizer][relation_statistics][cardinality_arithmetic]") {
+	for (bool fractional_input : {false, true}) {
+		for (auto join_type : {JoinType::SEMI, JoinType::ANTI}) {
+			for (idx_t rhs_rows : {idx_t(0), idx_t(1)}) {
+				CAPTURE(fractional_input, join_type, rhs_rows);
+				JoinRelationSetManager sets;
+				auto &left = sets.GetJoinRelation(RelationIndex(0));
+				auto &second = sets.GetJoinRelation(RelationIndex(1));
+				auto &rhs = sets.GetJoinRelation(RelationIndex(2));
+				auto &pair = sets.Union(left, second);
+				auto &preserved = fractional_input ? pair : left;
+				auto &root = sets.Union(preserved, rhs);
+
+// ---- test/sql_export/sql_export_plan_relations.cpp:270-294  (uses: arithmetic)
+	DuckDB db(nullptr);
+	Connection connection(db);
+	connection.BeginTransaction();
+	auto plan = OptimizeLogicalPlanExportQuery(
+	    connection, "SELECT sum(x) OVER (ORDER BY x RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) "
+	                "FROM (VALUES (1),(2),(4)) t(x)");
+	auto op = FindLogicalPlanExportOperator(*plan, LogicalOperatorType::LOGICAL_WINDOW);
+	REQUIRE(op);
+	auto &window = op->expressions[0]->Cast<BoundWindowExpression>();
+	auto endpoint = window.StartExpr()->Copy();
+	for (bool missing_offset : {false, true}) {
+		window.StartExprMutable() = endpoint->Copy();
+		auto &arithmetic = window.StartExprMutable()->Cast<BoundFunctionExpression>();
+		if (missing_offset) {
+			window.StartExprMutable() = window.OrderBy()[0].expression->Copy();
+		} else {
+			arithmetic.GetChildrenMutable()[0] = make_uniq<BoundConstantExpression>(Value::INTEGER(100));
+		}
+		auto exported = LogicalPlanSQLExporter::Export(*connection.context, *plan);
+		REQUIRE(exported.HasError());
+		REQUIRE(exported.GetIssues()[0].code == LogicalPlanVerificationIssueCode::UNSUPPORTED_EXPORT_FEATURE);
+		REQUIRE(exported.GetIssues()[0].construct->identifier == "window_range_offset");
+	}
+	for (idx_t recovery = 0; recovery < 3; recovery++) {
+		window.StartExprMutable() = endpoint->Copy();
+
+// ---- test/api/test_context.cpp:1-20  (uses: context)
+#include "catch.hpp"
+#include "duckdb.hpp"
+#include "test_helpers.hpp"
+#include "duckdb/common/query_context.hpp"
+#include "duckdb/main/client_config.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/database.hpp"
+#include "duckdb/main/context.hpp"
+#include "duckdb/main/query_profiler.hpp"
+#include "duckdb/parallel/task_executor.hpp"
+#include "duckdb/storage/temporary_memory_manager.hpp"
+
+using namespace duckdb;
+
+TEST_CASE("Test Context", "[api]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("SET max_execution_time=12345"));
+
+	SECTION("services owned by a ClientContext") {
+
+# Programs to repair
+
+## gen_01.cpp (compile)
+Intent: Probes basic wide-decimal rescale via DecimalHelper and client context integration.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_01.cpp:12:23: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto res = con.Query("SELECT '12345678901234567890.1234567890'::DECIMAL(38,10)::DECIMAL(38,5) AS r");
+  if (res->HasError()) {
+    std::cout << "Error: " << res->GetError() << std::endl;
+  } else {
+    std::cout << res->GetValue(0, 0).ToString() << std::endl;
+  }
+  return 0;
+}
+```
+
+## gen_02.cpp (detect)
+Intent: Probes explicit usage of DecimalHelper<bignum_t>::RescaleState and GetPowerOfTen method.
+DETECTION REWRITE. The program fails to compile against the OLD library because the API or type it uses is not accepted there; it compiles against the NEW one. Rewrite it so it compiles against both. Check whether the expression is well-formed with the detection idiom (std::void_t or requires), print that result, and use the expression ONLY inside a function template that depends on the types involved, guarded by `if constexpr`. This matters: `if constexpr` in a plain function such as main() does NOT discard the other branch, so the old library would still fail to compile. Call that function template from main. When the expression is supported, exercise it fully (print every result, wrap throwing calls in try/catch). Keep the same types and inputs. Skeleton:
+```cpp
+template <class J, class K, class = void> struct can_use : std::false_type {};
+template <class J, class K>
+struct can_use<J, K, std::void_t<decltype(std::declval<J&>()[std::declval<K>()])>> : std::true_type {};
+template <class J, class K> void probe(J& j, K&& k) {
+    std::cout << "supported: " << can_use<J, K>::value << "\n";
+    if constexpr (can_use<J, K>::value) { /* use j[k] here, print results */ }
+}
+```
+(Replace the decltype expression with the one under test.)
+Compiler errors:
+```
+gen_02.cpp:9:44: error: ‘RescaleState’ is not a member of ‘duckdb::DecimalHelper<duckdb::bignum_t>’
+gen_02.cpp:10:23: error: ‘state’ was not declared in this scope; did you mean ‘static’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include "duckdb/common/types/bignum_decimal.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  duckdb::DecimalHelper<duckdb::bignum_t>::RescaleState state(con.context);
+  const auto &power = state.GetPowerOfTen(5);
+  std::cout << "Power size: " << power.size() << std::endl;
+  return 0;
+}
+```
+
+## gen_03.cpp (compile)
+Intent: Probes widening scale rescaling for wide-decimals (target scale > source scale).
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_03.cpp:12:23: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto res = con.Query("SELECT '123.45'::DECIMAL(10,2)::DECIMAL(25,6) AS r");
+  if (res->HasError()) {
+    std::cout << "Error: " << res->GetError() << std::endl;
+  } else {
+    std::cout << res->GetValue(0, 0).ToString() << std::endl;
+  }
+  return 0;
+}
+```
+
+## gen_04.cpp (compile)
+Intent: Probes narrowing scale rescaling with rounding half away from zero for wide-decimals.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_04.cpp:12:23: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto res = con.Query("SELECT '123.45678'::DECIMAL(20,5)::DECIMAL(10,2) AS r");
+  if (res->HasError()) {
+    std::cout << "Error: " << res->GetError() << std::endl;
+  } else {
+    std::cout << res->GetValue(0, 0).ToString() << std::endl;
+  }
+  return 0;
+}
+```
+
+## gen_05.cpp (compile)
+Intent: Probes rescaling where source scale equals target scale returning original representation.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_05.cpp:12:23: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto res = con.Query("SELECT '987654321987654321.123456789'::DECIMAL(30,9)::DECIMAL(30,9) AS r");
+  if (res->HasError()) {
+    std::cout << "Error: " << res->GetError() << std::endl;
+  } else {
+    std::cout << res->GetValue(0, 0).ToString() << std::endl;
+  }
+  return 0;
+}
+```
+
+## gen_06.cpp (compile)
+Intent: Probes TryRescale and TryStoreRescaledDecimal behavior on out-of-range widths.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_06.cpp:12:24: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_06.cpp:12:64: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto res = con.Query("SELECT TRY_CAST('123456789012345678901234567890.12345' AS DECIMAL(10,2)) AS r");
+  if (res->HasError()) {
+    std::cout << "Error: " << res->GetError() << std::endl;
+  } else {
+    std::cout << (res->GetValue(0, 0).IsNull() ? "NULL" : res->GetValue(0, 0).ToString()) << std::endl;
+  }
+  return 0;
+}
+```
+
+## gen_07.cpp (compile)
+Intent: Probes vector casting for wide-decimals exercising BignumDecimalScaleOperator and cached scratch state.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_07.cpp:15:25: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  con.Query("CREATE TABLE t(c VARCHAR);");
+  con.Query("INSERT INTO t VALUES ('11111111112222222222.3333333'), ('44444444445555555555.6666666');");
+  auto res = con.Query("SELECT c::DECIMAL(38,4) FROM t ORDER BY c;");
+  if (res->HasError()) {
+    std::cout << "Error: " << res->GetError() << std::endl;
+  } else {
+    for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+      std::cout << res->GetValue(0, i).ToString() << std::endl;
+    }
+  }
+  return 0;
+}
+```
+
+## gen_08.cpp (compile)
+Intent: Probes rescaling negative wide-decimal values and proper rounding behavior.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_08.cpp:12:23: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto res = con.Query("SELECT '-123.567'::DECIMAL(18,3)::DECIMAL(18,1) AS r");
+  if (res->HasError()) {
+    std::cout << "Error: " << res->GetError() << std::endl;
+  } else {
+    std::cout << res->GetValue(0, 0).ToString() << std::endl;
+  }
+  return 0;
+}
+```
+
+## gen_09.cpp (detect)
+Intent: Probes calling GetPowerOfTen repeatedly with the same exponent to test caching logic in RescaleState.
+DETECTION REWRITE. The program fails to compile against the OLD library because the API or type it uses is not accepted there; it compiles against the NEW one. Rewrite it so it compiles against both. Check whether the expression is well-formed with the detection idiom (std::void_t or requires), print that result, and use the expression ONLY inside a function template that depends on the types involved, guarded by `if constexpr`. This matters: `if constexpr` in a plain function such as main() does NOT discard the other branch, so the old library would still fail to compile. Call that function template from main. When the expression is supported, exercise it fully (print every result, wrap throwing calls in try/catch). Keep the same types and inputs. Skeleton:
+```cpp
+template <class J, class K, class = void> struct can_use : std::false_type {};
+template <class J, class K>
+struct can_use<J, K, std::void_t<decltype(std::declval<J&>()[std::declval<K>()])>> : std::true_type {};
+template <class J, class K> void probe(J& j, K&& k) {
+    std::cout << "supported: " << can_use<J, K>::value << "\n";
+    if constexpr (can_use<J, K>::value) { /* use j[k] here, print results */ }
+}
+```
+(Replace the decltype expression with the one under test.)
+Compiler errors:
+```
+gen_09.cpp:9:44: error: ‘RescaleState’ is not a member of ‘duckdb::DecimalHelper<duckdb::bignum_t>’
+gen_09.cpp:10:20: error: ‘state’ was not declared in this scope; did you mean ‘static’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include "duckdb/common/types/bignum_decimal.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  duckdb::DecimalHelper<duckdb::bignum_t>::RescaleState state(con.context);
+  const auto &p1 = state.GetPowerOfTen(6);
+  const auto &p2 = state.GetPowerOfTen(6);
+  std::cout << "Match: " << (p1.data() == p2.data() ? "true" : "false") << std::endl;
+  return 0;
+}
+```
+
+## gen_10.cpp (detect)
+Intent: Probes calling GetPowerOfTen with changing exponents to test cache invalidation in RescaleState.
+DETECTION REWRITE. The program fails to compile against the OLD library because the API or type it uses is not accepted there; it compiles against the NEW one. Rewrite it so it compiles against both. Check whether the expression is well-formed with the detection idiom (std::void_t or requires), print that result, and use the expression ONLY inside a function template that depends on the types involved, guarded by `if constexpr`. This matters: `if constexpr` in a plain function such as main() does NOT discard the other branch, so the old library would still fail to compile. Call that function template from main. When the expression is supported, exercise it fully (print every result, wrap throwing calls in try/catch). Keep the same types and inputs. Skeleton:
+```cpp
+template <class J, class K, class = void> struct can_use : std::false_type {};
+template <class J, class K>
+struct can_use<J, K, std::void_t<decltype(std::declval<J&>()[std::declval<K>()])>> : std::true_type {};
+template <class J, class K> void probe(J& j, K&& k) {
+    std::cout << "supported: " << can_use<J, K>::value << "\n";
+    if constexpr (can_use<J, K>::value) { /* use j[k] here, print results */ }
+}
+```
+(Replace the decltype expression with the one under test.)
+Compiler errors:
+```
+gen_10.cpp:9:44: error: ‘RescaleState’ is not a member of ‘duckdb::DecimalHelper<duckdb::bignum_t>’
+gen_10.cpp:10:20: error: ‘state’ was not declared in this scope; did you mean ‘static’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include "duckdb/common/types/bignum_decimal.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  duckdb::DecimalHelper<duckdb::bignum_t>::RescaleState state(con.context);
+  const auto &p1 = state.GetPowerOfTen(4);
+  const auto &p2 = state.GetPowerOfTen(8);
+  const auto &p3 = state.GetPowerOfTen(4);
+  std::cout << "Size 4: " << p1.size() << ", Size 8: " << p2.size() << ", Size 4 again: " << p3.size() << std::endl;
+  return 0;
+}
+```
+
+## gen_11.cpp (compile)
+Intent: Probes rescaling zero values across different scales.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_11.cpp:12:23: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto res = con.Query("SELECT '0.00'::DECIMAL(10,2)::DECIMAL(20,6) AS r");
+  if (res->HasError()) {
+    std::cout << "Error: " << res->GetError() << std::endl;
+  } else {
+    std::cout << res->GetValue(0, 0).ToString() << std::endl;
+  }
+  return 0;
+}
+```
+
+## gen_12.cpp (compile)
+Intent: Probes rescaling wide decimals with large scale differences.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_12.cpp:12:23: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto res = con.Query("SELECT '1'::DECIMAL(38,0)::DECIMAL(38,15) AS r");
+  if (res->HasError()) {
+    std::cout << "Error: " << res->GetError() << std::endl;
+  } else {
+    std::cout << res->GetValue(0, 0).ToString() << std::endl;
+  }
+  return 0;
+}
+```
+
+## gen_13.cpp (compile)
+Intent: Probes specific rounding boundary behavior (.5 rounding away from zero) in wide-decimal down scaling.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_13.cpp:12:23: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_13.cpp:12:64: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto res = con.Query("SELECT '123.5'::DECIMAL(10,1)::DECIMAL(10,0) AS r1, '-123.5'::DECIMAL(10,1)::DECIMAL(10,0) AS r2");
+  if (res->HasError()) {
+    std::cout << "Error: " << res->GetError() << std::endl;
+  } else {
+    std::cout << res->GetValue(0, 0).ToString() << " " << res->GetValue(1, 0).ToString() << std::endl;
+  }
+  return 0;
+}
+```
+
+## gen_14.cpp (detect)
+Intent: Probes direct static overloaded calls to DecimalHelper<bignum_t>::TryRescale with RescaleState.
+DETECTION REWRITE. The program fails to compile against the OLD library because the API or type it uses is not accepted there; it compiles against the NEW one. Rewrite it so it compiles against both. Check whether the expression is well-formed with the detection idiom (std::void_t or requires), print that result, and use the expression ONLY inside a function template that depends on the types involved, guarded by `if constexpr`. This matters: `if constexpr` in a plain function such as main() does NOT discard the other branch, so the old library would still fail to compile. Call that function template from main. When the expression is supported, exercise it fully (print every result, wrap throwing calls in try/catch). Keep the same types and inputs. Skeleton:
+```cpp
+template <class J, class K, class = void> struct can_use : std::false_type {};
+template <class J, class K>
+struct can_use<J, K, std::void_t<decltype(std::declval<J&>()[std::declval<K>()])>> : std::true_type {};
+template <class J, class K> void probe(J& j, K&& k) {
+    std::cout << "supported: " << can_use<J, K>::value << "\n";
+    if constexpr (can_use<J, K>::value) { /* use j[k] here, print results */ }
+}
+```
+(Replace the decltype expression with the one under test.)
+Compiler errors:
+```
+gen_14.cpp:9:44: error: ‘RescaleState’ is not a member of ‘duckdb::DecimalHelper<duckdb::bignum_t>’
+gen_14.cpp:12:65: error: ‘state’ was not declared in this scope; did you mean ‘static’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include "duckdb/common/types/bignum_decimal.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  duckdb::DecimalHelper<duckdb::bignum_t>::RescaleState state(con.context);
+  duckdb::bignum_t val("12345");
+  std::string result_str;
+  bool ok = duckdb::DecimalHelper<duckdb::bignum_t>::TryRescale(state, val, 2, 10, 4, result_str);
+  std::cout << "Success: " << (ok ? "true" : "false") << ", Result: " << result_str << std::endl;
+  return 0;
+}
+```
+
+## gen_18.cpp (compile)
+Intent: Probes SQL queries performing intensive wide-decimal casting across multiple rows.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_18.cpp:15:25: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  con.Query("CREATE TABLE numbers(val VARCHAR);");
+  con.Query("INSERT INTO numbers VALUES ('1.1'), ('2.2'), ('3.3'), ('4.4'), ('5.5');");
+  auto res = con.Query("SELECT val::DECIMAL(38,10)::DECIMAL(38,2) FROM numbers ORDER BY val;");
+  if (res->HasError()) {
+    std::cout << "Error: " << res->GetError() << std::endl;
+  } else {
+    for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+      std::cout << res->GetValue(0, i).ToString() << std::endl;
+    }
+  }
+  return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

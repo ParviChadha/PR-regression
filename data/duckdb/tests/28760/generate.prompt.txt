@@ -1,0 +1,343 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28760: Let filters reach lateral UNNEST and table functions below delim join CTEs (minimal duckdb/duckdb#28639)
+
+## Description
+A smaller alternative to duckdb/duckdb#28639. It fixes the same two v2.0 regressions after delim joins became materialized CTEs: a lateral UNNEST runs out of memory, and a `json_valid` guard stops protecting a lateral table function in a correlated subquery. It uses the same two planner changes as duckdb/duckdb#28639 and leaves out the third.
+
+**Kept from duckdb/duckdb#28639**
+- `CanRestrictCorrelationDomain` now accepts `LOGICAL_UNNEST` and table in-out functions that are not volatile and have no final step. The CTE filter pusher can then move a guard on the outer rows into their input. This alone fixes the Malformed JSON errors for `range`, `unnest` and `json_each`.
+- The rewrite no longer wraps its two CTEs in identity projections (added in eb35d40269c for column pruning, which `RemoveUnusedColumns` now handles for materialized CTEs). A filter that can throw therefore no longer stops at a projection that isn't a query block boundary, and reaches the UNNEST output. This fixes the OOM. duckdb/duckdb#28639 used a projection flag for this instead.
+
+**Left out**
+- Running `EMPTY_RESULT_PULLUP` again after statistics propagation, together with the anti-join projection-map change it needs. On main this case already takes about 0.01 s (3M rows, the view example in duckdb/duckdb#28639). The extra pass also changed which errors get raised, and it forced edits to 4 unrelated tests (`deliminator.test`, `scalar_aggregate_merge_tpcds_plan.test`, `test_window_self_join.test`, `updating_the_join_node_hash_map_has_no_errors.test_slow`). None of those tests change here.
+- The two new test files are merged into one, `test/sql/subquery/lateral/lateral_filter_into_delim_cte.test`, without `PRAGMA enable_verification`. The file is skipped under `verify_serializer` and `disable_optimizer`, as in duckdb/duckdb#28639, because both drop the planner-only marks.
+
+**Extra test**
+- The new test also runs an `EXPLAIN` check that a wide table scanned under a delim join CTE still projects only the columns it needs (`id, pad1`), plus a result check on the same query. This confirms that dropping the identity projections keeps column pruning.
+
+**Results** (reldebug, before → after)
+
+| query | main | this PR |
+|---|---|---|
+| lateral UNNEST + throwing filter, 4 GB limit | Out of Memory | 20 rows counted, 0.34 s |
+| `NOT EXISTS` + `json_valid` guard (range / unnest / json_each) | Malformed JSON error | 2 |
+| empty filter on view with lateral UNNEST, 3M rows | 0.012 s | 0.008–0.011 s |
+
+Tests: the new test passes. `test/sql/subquery/*`, `test/optimizer/*`, `test/sql/cte/*`, `test/sql/optimizer/*`, `test/sql/json/*` and `test/sql/table_function/*` all pass (tpch/tpcds tests were skipped because those extensions weren't in this build). The code isn't clang-formatted, because there is no clang-format on the build box.
+
+## Commit message
+A smaller alternative to duckdb/duckdb#28639. It fixes the same two v2.0
+regressions after delim joins became materialized CTEs: a lateral UNNEST
+runs out of memory, and a `json_valid` guard stops protecting a lateral
+table function in a correlated subquery. It uses the same two planner
+changes as duckdb/duckdb#28639 and leaves out the third.
+
+**Kept from duckdb/duckdb#28639**
+- `CanRestrictCorrelationDomain` now accepts `LOGICAL_UNNEST` and table
+in-out functions that are not volatile and have no final step. The CTE
+filter pusher can then move a guard on the outer rows into their input.
+This alone fixes the Malformed JSON errors for `range`, `unnest` and
+`json_each`.
+- The rewrite no longer wraps its two CTEs in identity projections
+(added in eb35d40269c for column pruning, which `RemoveUnusedColumns`
+now handles for materialized CTEs). A filter that can throw therefore no
+longer stops at a projection that isn't a query block boundary, and
+reaches the UNNEST output. This fixes the OOM. duckdb/duckdb#28639 used
+a projection flag for this instead.
+
+**Left out**
+- Running `EMPTY_RESULT_PULLUP` again after statistics propagation,
+together with the anti-join projection-map change it needs. On main this
+case already takes about 0.01 s (3M rows, the view example in
+duckdb/duckdb#28639). The extra pass also changed which errors get
+raised, and it forced edits to 4 unrelated tests (`deliminator.test`,
+`scalar_aggregate_merge_tpcds_plan.test`, `test_window_self_join.test`,
+`updating_the_join_node_hash_map_has_no_errors.test_slow`). None of
+those tests change here.
+- The two new test files are merged into one,
+`test/sql/subquery/lateral/lateral_filter_into_delim_cte.test`, without
+`PRAGMA enable_verification`. The file is skipped under
+`verify_serializer` and `disable_optimizer`, as in duckdb/duckdb#28639,
+because both drop the planner-only marks.
+
+**Extra test**
+- The new test also runs an `EXPLAIN` check that a wide table scanned
+under a delim join CTE still projects only t
+[... truncated, 830 more characters]
+
+## Discussion before merge
+- Robinho-MR: CI fix pushed (94377976318): merged main, and updated two `test/optimizer/deliminator.test` checks that came in with #28649. Dropping the identity projections changes how these plans render:
+
+- The selected-domain `SEMI` now renders above the `MARK` join, so `MARK.*SEMI` no longer matched. The MARK and the domain SEMI are now checked separately.
+- Q22's `NOT EXISTS` now plans as an equality `ANTI` join on `c_custkey` instead of `MARK` + `FILTER` (`IS NOT DISTINCT FROM`). The Q22 check still requires the delim domain `SEMI` on `o_custkey = c_custkey`, and it now also requires the ANTI join on `c_custkey`.
+
+About the **TPCH plan-cost regression on q22** (build 19000 → 38000, probe 190069 → 380138): it comes from the metric, not from a worse plan. `scripts/plan_cost_runner.py` (`is_measured_join`) doesn't count `MARK` joins. On main, the NOT EXISTS stays a MARK join and isn't counted. With this PR it becomes a `RIGHT_ANTI` hash join, which is counted for the first time, and the added cost is exactly that join's inputs. q22 at SF1 takes the same time either way: about 23 ms on both, over 5 runs each.
+- Robinho-MR: The Regression Tests failure is the TPC-H q22 plan-cost check (build cost 19000 → 38000, total 190069 → 196453). It is the same result as on the 2026-11-16 run of this PR. q22's correlated `NOT EXISTS` now plans an ANTI join where main has a MARK join, and `scripts/plan_cost_runner.py` does not count MARK joins (`is_measured_join`). So main's cost leaves that join out, while this branch counts it. The plan-cost check therefore compares against a baseline that skips the join. IMDB plan cost shows no differences. The rest of the run is green apart from the Summary job, which only reflects this failure. It needs a maintainer to accept the q22 plan-cost difference.
+- duckdb-bot: Non-blocking: this check cannot fail with the current data. Every row of `docs` has five items, so the LEFT join has no unmatched rows. As a result, `count(*) = 0` holds whether or not the filter sees null-extended rows.
+
+Could we add a table with an empty list, a missing key and a duplicate id, so the test counts null-extended rows and their duplicates? This example passes on both this PR and main, so it guards the behavior rather than reproducing a bug.
+
+```
+statement ok
+CREATE TABLE sparse_docs AS SELECT * FROM (VALUES
+    (1, '[{"items": [{"type": "a"}]}]'),
+    (2, '[{"items": []}]'),
+    (3, '[{"other": 1}]'),
+    (3, '[{"other": 1}]')) v(id, doc);
+
+query II
+SELECT id, count(*)
+FROM sparse_docs LEFT JOIN LATERAL unnest(CAST(json_extract(sparse_docs.doc, '$[0].items') AS JSON[])) AS i(item) ON true
+WHERE item IS NULL
+GROUP BY id ORDER BY id;
+----
+2	1
+3	2
+```
+- Robinho-MR: Good point, thanks. Added in 73a11676acb: `sparse_docs`, with an empty list, a missing key and a duplicate outer row, so the null-extended rows and their duplicates are actually counted (`2 → 1`, `3 → 2`). I kept the original query next to it.
+- duckdb-bot: `sparse_docs` covers the null-extended rows and their duplicates, so that resolves the coverage gap. Nothing else from me on this PR.
+
+<!-- duckdb-bot reply 4557153337-1 -->
+agent_version:e6f560374cb621aa174e791a8563ef5b663d40f0
+
+## Changed functions (from changes.py)
+- duckdb::CanRestrictCorrelationDomain(LogicalOperator &, unordered_set<TableIndex> &) (private); reached from the public API through: duckdb::DelimJoinCTERewriter::Rewrite(Binder &, unique_ptr<LogicalOperator> &)
+- duckdb::DelimJoinCTERewriter::MaterializeDelimJoinAsCTE(unique_ptr<LogicalOperator> &, LogicalOperator &, bool, bool, bool) (private); reached from the public API through: duckdb::DelimJoinCTERewriter::Rewrite(Binder &, unique_ptr<LogicalOperator> &)
+- duckdb::CreateIdentityProjection(Binder &, unique_ptr<LogicalOperator>, BindingReplacementGraph &) (private); reached from the public API through: duckdb::DelimJoinCTERewriter::Rewrite(Binder &, unique_ptr<LogicalOperator> &)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/planner/subquery/delim_join_cte_rewriter.cpp b/src/planner/subquery/delim_join_cte_rewriter.cpp
+index 8db44462db3..9aa66885bd1 100644
+--- a/src/planner/subquery/delim_join_cte_rewriter.cpp
++++ b/src/planner/subquery/delim_join_cte_rewriter.cpp
+@@ -66,15 +66,6 @@ static BindingReplacementGraph CreateConstructedBindingReplacements(const vector
+ 	return result;
+ }
+ 
+-static unique_ptr<LogicalOperator> CreateIdentityProjection(Binder &binder, unique_ptr<LogicalOperator> child,
+-                                                            BindingReplacementGraph &replacements) {
+-	auto projection = LogicalProjection::CreateIdentity(binder.GenerateTableIndex(), std::move(child));
+-	projection->ResolveOperatorTypes();
+-	auto bindings = projection->children[0]->GetColumnBindings();
+-	replacements = CreateConstructedBindingReplacements(bindings, projection->GetColumnBindings());
+-	return std::move(projection);
+-}
+-
+ static idx_t RewriteDelimScanReferences(unique_ptr<LogicalOperator> &op, TableIndex delim_scan_index) {
+ 	if (op->type == LogicalOperatorType::LOGICAL_DELIM_JOIN) {
+ 		if (!op->children.empty()) {
+@@ -1918,11 +1909,17 @@ static bool HasPartitionedRecursiveKeys(LogicalRecursiveCTE &cte) {
+ // Decorrelation partitions the RHS by its domain. Only retain this fact for repeatable, locally owned inputs.
+ static bool CanRestrictCorrelationDomain(LogicalOperator &op, unordered_set<TableIndex> &local_ctes) {
+ 	switch (op.type) {
+-	case LogicalOperatorType::LOGICAL_GET:
+-		if (!op.Cast<LogicalGet>().GetTable()) {
++	case LogicalOperatorType::LOGICAL_GET: {
++		// a table in-out function without a final step turns each input row into rows of its own
++		auto &get = op.Cast<LogicalGet>();
++		auto &function = get.function;
++		const bool row_by_row = function.in_out_function && !function.in_out_function_final &&
++		                        function.stability != FunctionStability::VOLATILE;
++		if (!get.GetTable() && !row_by_row) {
+ 			return false;
+ 		}
+ 		break;
++	}
+ 	case LogicalOperatorType::LOGICAL_RECURSIVE_CTE: {
+ 		auto &cte = op.Cast<LogicalRecursiveCTE>();
+ 		if (!HasPartitionedRecursiveKeys(cte)) {
+@@ -1951,6 +1948,7 @@ static bool CanRestrictCorrelationDomain(LogicalOperator &op, unordered_set<Tabl
+ 	case LogicalOperatorType::LOGICAL_DUMMY_SCAN:
+ 	case LogicalOperatorType::LOGICAL_EMPTY_RESULT:
+ 	case LogicalOperatorType::LOGICAL_EXPRESSION_GET:
++	case LogicalOperatorType::LOGICAL_UNNEST:
+ 		break;
+ 	default:
+ 		return false;
+@@ -2116,15 +2114,11 @@ BindingReplacementGraph DelimJoinCTERewriter::MaterializeDelimJoinAsCTE(unique_p
+ 	dedup->children.push_back(std::move(dedup_child));
+ 
+ 	auto dedup_cte_name = Identifier("__duckdb_delim_dedup_" + to_string(dedup_cte_index.index));
+-	BindingReplacementGraph dedup_output_replacements;
+-	auto dedup_cte_child = CreateIdentityProjection(binder, std::move(plan), dedup_output_replacements);
+-	output_replacements.Merge(dedup_output_replacements);
++	auto dedup_cte_child = std::move(plan);
+ 	auto dedup_cte =
+ 	    make_uniq<LogicalMaterializedCTE>(dedup_cte_name, dedup_cte_index, dedup_types.size(), std::move(dedup),
+ 	                                      std::move(dedup_cte_child), CTEMaterialize::CTE_MATERIALIZE_DEFAULT);
+-	BindingReplacementGraph cte_output_replacements;
+-	auto cte_child = CreateIdentityProjection(binder, std::move(dedup_cte), cte_output_replacements);
+-	output_replacements.Merge(cte_output_replacements);
++	auto cte_child = std::move(dedup_cte);
+ 	auto cte = make_uniq<LogicalMaterializedCTE>(cte_name, cte_index, left_column_count, std::move(cte_source),
+ 	                                             std::move(cte_child), CTEMaterialize::CTE_MATERIALIZE_DEFAULT);
+ 	if (can_restrict_input) {
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit 31403465b that use the changed code.
+// Names searched (test lines using each): Rewrite (2), CanRestrictCorrelationDomain (0), MaterializeDelimJoinAsCTE (0), CreateIdentityProjection (0); no SQL name matched, so SQL tests were picked by the changed files' paths
+
+// ---- test/sql/join/pair_dependent_full_outer_join_subquery_cte.test:38-45  (uses: path:cte, path:join, path:subquery)
+query II
+EXECUTE pair_prepared_full(20, 2);
+----
+2	20
+3	NULL
+NULL	10
+NULL	30
+NULL	40
+
+// ---- test/sql/join/pair_dependent_full_outer_join_subquery_cte.test:64-74  (uses: path:cte, path:join, path:subquery)
+statement ok
+CREATE TABLE pair_effect_l(a INTEGER);
+
+statement ok
+CREATE TABLE pair_effect_r(b BIGINT);
+
+statement ok
+INSERT INTO pair_effect_l VALUES (1), (2);
+
+statement ok
+INSERT INTO pair_effect_r VALUES (1), (2), (3);
+
+query II
+WITH q AS (
+	SELECT count(*)::INTEGER AS count_value
+	FROM (SELECT a, nextval('pair_effect_seq') AS v FROM pair_effect_l) l
+	FULL OUTER JOIN pair_effect_r r ON EXISTS (
+		SELECT 1 WHERE l.v = r.b
+	)
+)
+SELECT count_value, currval('pair_effect_seq') FROM q;
+----
+3	2
+
+// ---- test/fuzzer/pedro/recursive_cte_dependent_join.test:5-8  (uses: path:cte, path:join)
+query I
+SELECT (WITH RECURSIVE t1 AS (SELECT 1 UNION SELECT 1 FROM t1 WHERE c2 < 3) SELECT 2 FROM t1) FROM (SELECT 1 c2) t1;
+----
+2
+
+// ---- test/optimizer/join_order_enumeration.cpp:13-61  (uses: Rewrite)
+TEST_CASE("Connected hypergraphs can require original cross products", "[optimizer][join_order]") {
+	DuckDB db;
+	Connection connection(db);
+	connection.BeginTransaction();
+	for (auto sql : {"CREATE TABLE a AS SELECT i FROM range(7) t(i)", "CREATE TABLE b AS SELECT i FROM range(100) t(i)",
+	                 "CREATE TABLE c AS SELECT i % 100 AS i, i AS j FROM range(10000) t(i)",
+	                 "CREATE TABLE d AS SELECT i, i % 7 AS j FROM range(100) t(i)"}) {
+		auto result = connection.Query(sql);
+		REQUIRE_NO_FAIL(*result);
+	}
+	const string query = R"(
+		SELECT count(*)
+		FROM a, b,
+		     (c SEMI JOIN
+		        (VALUES (1), (3), (5), (7), (9), (11), (13), (15), (17), (19)) v(j)
+		        ON c.j = v.j),
+		     d
+		WHERE a.i = d.j AND b.i = d.i AND c.i = d.i AND b.i = c.i
+	)";
+	for (auto threshold : {1, 30}) {
+		auto setting = connection.Query("SET approximate_join_order_threshold=" + to_string(threshold));
+		REQUIRE_NO_FAIL(*setting);
+		Parser parser(*connection.context);
+		parser.ParseQuery(query);
+		Planner planner(*connection.context);
+		planner.CreatePlan(std::move(parser.statements[0]));
+		Optimizer optimizer(*planner.binder, *connection.context);
+		FilterPushdown pushdown(optimizer);
+		auto plan = pushdown.Rewrite(std::move(planner.plan));
+		optional_ptr<LogicalOperator> root = plan.get();
+		while (root->children.size() == 1) {
+			root = root->children[0].get();
+		}
+		JoinOrderOptimizer join_optimizer(*connection.context);
+		QueryGraphManager graph(*connection.context);
+		REQUIRE(graph.Build(join_optimizer, *root));
+		REQUIRE_FALSE(graph.RequiresCrossProduct());
+		CardinalityEstimator estimator(graph.set_manager, graph.GetPredicateModel());
+		CostModel cost_model(estimator);
+		PlanEnumerator enumerator(graph, cost_model, graph.GetQueryGraphEdges());
+		enumerator.InitLeafPlans();
+		// Result correctness alone cannot distinguish successful enumeration from the original-plan fallback.
+		REQUIRE(enumerator.SolveJoinOrder());
+		auto result = connection.Query(query);
+		REQUIRE_NO_FAIL(*result);
+		CHECK_COLUMN(result, 0, {10});
+	}
+	connection.Rollback();
+}
+
+// ---- test/optimizer/join_order_enumeration.cpp:68-92  (uses: Rewrite)
+	                 "CREATE TABLE c AS SELECT * FROM b"}) {
+		auto result = connection.Query(sql);
+		REQUIRE_NO_FAIL(*result);
+	}
+	connection.BeginTransaction();
+	Parser parser(*connection.context);
+	parser.ParseQuery("SELECT * FROM a LEFT JOIN b ON a.k=b.k AND a.v<b.v "
+	                  "LEFT JOIN c ON a.k=c.k AND a.v<c.v");
+	Planner planner(*connection.context);
+	planner.CreatePlan(std::move(parser.statements[0]));
+	Optimizer optimizer(*planner.binder, *connection.context);
+	FilterPushdown pushdown(optimizer);
+	auto plan = pushdown.Rewrite(std::move(planner.plan));
+	optional_ptr<LogicalOperator> root = plan.get();
+	while (root->children.size() == 1) {
+		root = root->children[0].get();
+	}
+	JoinOrderOptimizer join_optimizer(*connection.context);
+	QueryGraphManager graph(*connection.context);
+	REQUIRE(graph.Build(join_optimizer, *root));
+	double cold_estimate = 0;
+	for (auto warm : {false, true}) {
+		CardinalityEstimator estimator(graph.set_manager, graph.GetPredicateModel());
+		CostModel costs(estimator);
+		PlanEnumerator enumerator(graph, costs, graph.GetQueryGraphEdges());
+
+# Task
+Write 20 test programs for this pull request. Return JSON with a "tests" array; each item has "name" (short snake_case), "intent" (one sentence: what behavior it probes) and "code" (the complete C++ program).

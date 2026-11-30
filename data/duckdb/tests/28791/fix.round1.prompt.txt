@@ -1,0 +1,817 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28791: Generate join filters for RIGHT ANTI joins
+
+## Description
+An anti join whose preserved side is small and whose other side is large ("accounts in this region that have no event", `small EXCEPT big`, an `ANTI JOIN` against a fact table) is flipped by the build side optimizer into a RIGHT ANTI join: the small side is built, the large side probes. The probe rows of a RIGHT ANTI join are never emitted, they only mark build rows as matched, and the join returns the build rows that were not marked. A probe row whose key does not occur on the build side cannot mark anything, so it does not have to reach the join at all. That is exactly the situation join filter pushdown exists for, and it already handles RIGHT SEMI joins this way, but `JoinFilterPushdownUtil::JoinTypeIsSupported` rejected RIGHT ANTI together with ANTI ("FIXME: anti/right_anti - we could do this, but need to invert the join conditions"). The inversion is only needed for a plain ANTI join, whose unmatched probe rows are the result. For RIGHT ANTI the build keys can be pushed into the probe side as they are.
+
+This PR makes RIGHT ANTI a supported join type of join filter pushdown:
+
+`JOIN_FILTER_PUSHDOWN` generates the filters (min/max, IN list, bloom filter, as for any other join) for RIGHT ANTI comparison joins, including the filters that are pushed into a materialized CTE on the probe side.
+
+With several equality keys the join gets the per-column bloom or prefix-range filters of #28726 under the same condition as any other join (build side at most 5% of the estimated probe side), and a scan that #28768 lets wait for a small filter producer waits for a RIGHT ANTI join as it does for a RIGHT SEMI join.
+
+Plain ANTI joins stay unsupported. The choice of the build side is not changed: `BUILD_SIDE_PROBE_SIDE` does not give RIGHT ANTI the dynamic filter bonus it gives RIGHT SEMI. An ANTI join with a small filtered preserved side is flipped by the size comparison already, and I found no case in which the bonus alone decides the orientation (it needs a preserved side that is at least 64 times smaller in rows than the scan on the other side and still more expensive to build). Nothing changes in the executor: the hash join already publishes its filters independently of the join type.
+
+### Preconditions
+
+* the join is a RIGHT ANTI comparison join (i.e. an ANTI join that the build side optimizer flipped);
+* everything `JOIN_FILTER_PUSHDOWN` requires for the other join types: the probe-side key expressions are not volatile, and the filter is only pushed through operators and into scans that accept it.
+
+The filters are part of `JOIN_FILTER_PUSHDOWN`: `SET disabled_optimizers = 'join_filter_pushdown'` disables them together with all other join filters.
+
+### Example
+
+```sql
+CREATE TABLE accounts AS SELECT i AS id, i % 50 AS region, i % 7 AS tier FROM range(2000000) t(i);
+CREATE TABLE events AS SELECT (i * 31) % 3000000 AS account_id, i % 365 AS day, i % 97 AS amount FROM range(60000000) t(i);
+
+SELECT count(*) FROM accounts a ANTI JOIN events e ON a.id = e.account_id WHERE a.region = 7 AND a.tier = 3;
+```
+
+`EXPLAIN ANALYZE`, before:
+
+```
+HASH_JOIN    Join Type: RIGHT_ANTI; Conditions: account_id = id
+  TABLE_SCAN events    Projections: account_id                                             60,000,000 rows
+  TABLE_SCAN accounts  Filters: region = 7, tier = 3                                            5,714 rows
+```
+
+After:
+
+```
+HASH_JOIN    Join Type: RIGHT_ANTI; Conditions: account_id = id
+  TABLE_SCAN events    Projections: account_id; Dynamic Filters: optional: account_id IN PRF(id)  114,280 rows
+  TABLE_SCAN accounts  Filters: region = 7, tier = 3                                               5,714 rows
+```
+
+User-mode instructions at one thread (`perf stat -e instructions:u`, median of 3, release build, `main` vs. this PR):
+
+| query | main | this PR | ratio |
+|---|---|---|---|
+| `ANTI JOIN` (above) | 3.19e9 | 2.14e9 | 0.67 |
+| `SELECT id FROM accounts WHERE region = 7 AND tier = 3 EXCEPT SELECT account_id FROM events` | 3.18e9 | 2.13e9 | 0.6
+[... truncated, 2376 more characters]
+
+## Commit message
+An anti join whose preserved side is small and whose other side is large
+("accounts in this region that have no event", `small EXCEPT big`, an
+`ANTI JOIN` against a fact table) is flipped by the build side optimizer
+into a RIGHT ANTI join: the small side is built, the large side probes.
+The probe rows of a RIGHT ANTI join are never emitted, they only mark
+build rows as matched, and the join returns the build rows that were not
+marked. A probe row whose key does not occur on the build side cannot
+mark anything, so it does not have to reach the join at all. That is
+exactly the situation join filter pushdown exists for, and it already
+handles RIGHT SEMI joins this way, but
+`JoinFilterPushdownUtil::JoinTypeIsSupported` rejected RIGHT ANTI
+together with ANTI ("FIXME: anti/right_anti - we could do this, but need
+to invert the join conditions"). The inversion is only needed for a
+plain ANTI join, whose unmatched probe rows are the result. For RIGHT
+ANTI the build keys can be pushed into the probe side as they are.
+
+This PR makes RIGHT ANTI a supported join type of join filter pushdown:
+
+`JOIN_FILTER_PUSHDOWN` generates the filters (min/max, IN list, bloom
+filter, as for any other join) for RIGHT ANTI comparison joins,
+including the filters that are pushed into a materialized CTE on the
+probe side.
+
+With several equality keys the join gets the per-column bloom or
+prefix-range filters of #28726 under the same condition as any other
+join (build side at most 5% of the estimated probe side), and a scan
+that #28768 lets wait for a small filter producer waits for a RIGHT ANTI
+join as it does for a RIGHT SEMI join.
+
+Plain ANTI joins stay unsupported. The choice of the build side is not
+changed: `BUILD_SIDE_PROBE_SIDE` does not give RIGHT ANTI the dynamic
+filter bonus it gives RIGHT SEMI. An ANTI join with a small filtered
+preserved side is flipped by the size comparison already, and I found no
+case in which the bonus alone decides the orientation (it needs a
+preserved side that is
+[... truncated, 4376 more characters]
+
+## Discussion before merge
+- h4nsmuller: Done in 455e35e58e9: the `join_filter_right_anti` optimizer type is removed and RIGHT ANTI filters are generated as part of `join_filter_pushdown` (disabled together with it); the PR no longer touches `OptimizerType`, `enum_util.cpp` or any header, and the build side choice is unchanged.
+- duckdb-bot: The new RIGHT ANTI build-side bonus is not covered by this test. It expects `RIGHT_ANTI` even with `join_filter_right_anti` disabled, so removing the bonus would still pass. Across preserved sides of 3,000 to 6,000,000 rows against a 2,000,000-row probe table, unfiltered and with filters on both sides, enabling the optimizer did not change the orientation. Could we pin a case where only the bonus flips the ANTI join, or is the bonus needed at all? This is a non-blocking question.
+- duckdb-bot: The single CTE reference leaves shared materialized-CTE filtering untested. That path combines filters from several consumers, which this query cannot exercise. With two RIGHT ANTI consumers, it materializes 6,073 of 909,092 rows and matches the disabled run. I would add both cases below to cover combined filters and ensure an unfiltered consumer still sees every CTE row. This is non-blocking.
+
+```sql
+query II
+WITH m AS MATERIALIZED (SELECT * FROM big WHERE v < 5) SELECT (SELECT count(*) FROM small s ANTI JOIN m ON s.k = m.k WHERE s.k < 500), (SELECT count(*) FROM other o ANTI JOIN m ON o.k = m.k WHERE o.k < 1000);
+----
+333	133
+
+query II
+WITH m AS MATERIALIZED (SELECT * FROM big WHERE v < 5) SELECT (SELECT count(*) FROM small s ANTI JOIN m ON s.k = m.k WHERE s.k < 500), (SELECT count(*) FROM m);
+----
+333	909092
+```
+- h4nsmuller: Removed in c0f60803b66: the bonus would only decide the orientation for a preserved side at least 64 times smaller in rows than the other side's scan and still more expensive to build, which I could not produce either, so build_probe_side_optimizer.cpp is unchanged from main now and the optimizer type only controls filter generation.
+- h4nsmuller: Added both queries in c0f60803b66; they return `333 133` and `333 909092` with the optimizer enabled, and the same on a build without this change.
+- duckdb-bot: Confirmed, the optimizer type now only controls filter generation. On `c0f60803b66`, `build_probe_side_optimizer.cpp` is identical to the merge base, and the new default argument keeps RIGHT ANTI out of the build-side bonus, as before.
+
+<!-- duckdb-bot reply 4566917910-1 -->
+agent_version:1b392601457ca4233e127d5b4bc2b545c940d786
+
+## Changed functions (from changes.py)
+- duckdb::JoinFilterPushdownOptimizer::CanGenerateJoinFilters(const LogicalComparisonJoin &) (private); reached from the public API through: duckdb::JoinFilterPushdownOptimizer::VisitOperator(LogicalOperator &)
+- duckdb::JoinFilterPushdownUtil::JoinTypeIsSupported(JoinType) (public)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/optimizer/join_filter_pushdown_optimizer.cpp b/src/optimizer/join_filter_pushdown_optimizer.cpp
+index 158610a822e..07759139ee9 100644
+--- a/src/optimizer/join_filter_pushdown_optimizer.cpp
++++ b/src/optimizer/join_filter_pushdown_optimizer.cpp
+@@ -188,7 +188,9 @@ bool JoinFilterPushdownUtil::JoinTypeIsSupported(JoinType join_type) {
+ 		// cannot generate join filters for these join types
+ 		// mark/single - cannot change cardinality of probe side
+ 		// left/outer always need to include every row from probe side
+-		// FIXME: anti/right_anti - we could do this, but need to invert the join conditions
++		// anti - the probe rows without a match are the result
++		// right_anti - join filters are generated (see CanGenerateJoinFilters), but the build side optimizer, which
++		// asks this function as well, does not take them into account
+ 		return false;
+ 	default:
+ 		return true;
+@@ -744,7 +746,10 @@ static void SimplifyJoinFilterCastChain(ClientContext &context, JoinFilterPushdo
+ }
+ 
+ bool JoinFilterPushdownOptimizer::CanGenerateJoinFilters(const LogicalComparisonJoin &join) {
+-	if (!JoinFilterPushdownUtil::JoinTypeIsSupported(join.join_type)) {
++	// a RIGHT ANTI join emits the build rows without a match: its probe rows only mark build rows as matched.
++	// a probe row whose key is not in the build side cannot mark anything, so it can be filtered out like for
++	// a RIGHT SEMI join
++	if (join.join_type != JoinType::RIGHT_ANTI && !JoinFilterPushdownUtil::JoinTypeIsSupported(join.join_type)) {
+ 		return false;
+ 	}
+ 	for (auto &condition : join.conditions) {
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit 98f3ef433 that use the changed code.
+// Names searched (test lines using each): JoinTypeIsSupported (0), VisitOperator (17), CanGenerateJoinFilters (0); no SQL name matched, so SQL tests were picked by the changed files' paths
+
+// ---- test/optimizer/pushdown/join_filter_pushdown.test:31-44  (uses: path:filter, path:join, path:optimizer, path:pushdown)
+statement ok
+CREATE TABLE jfpp_comment AS SELECT (i + 1000)::BIGINT AS messageid FROM range(1, 1001) t(i);
+
+query II
+EXPLAIN ANALYZE
+WITH limited(label, messageid) AS MATERIALIZED (
+	VALUES ('Post', 11::BIGINT), ('Post', 101::BIGINT), ('Comment', 1503::BIGINT), ('Comment', 1907::BIGINT)
+)
+SELECT COUNT(*)
+FROM limited l
+JOIN (
+	SELECT 'Post' AS label, messageid FROM jfpp_post
+	UNION ALL
+	SELECT 'Comment' AS label, messageid FROM jfpp_comment
+) x ON x.label = l.label AND x.messageid = l.messageid;
+----
+analyzed_plan	<REGEX>:.*Dynamic Filters:.*messageid IN.*
+
+// ---- test/optimizer/pushdown/join_filter_pushdown.test:46-58  (uses: path:filter, path:join, path:optimizer, path:pushdown)
+statement ok
+CREATE TABLE jfpp_comment AS SELECT (i + 1000)::BIGINT AS messageid FROM range(1, 1001) t(i);
+
+query I
+WITH limited(label, messageid) AS MATERIALIZED (
+	VALUES ('Post', 11::BIGINT), ('Post', 101::BIGINT), ('Comment', 1503::BIGINT), ('Comment', 1907::BIGINT)
+)
+SELECT COUNT(*)
+FROM limited l
+JOIN (
+	SELECT 'Post' AS label, messageid FROM jfpp_post
+	UNION ALL
+	SELECT 'Comment' AS label, messageid FROM jfpp_comment
+) x ON x.label = l.label AND x.messageid = l.messageid;
+----
+4
+
+// ---- test/optimizer/pushdown/join_filter_pushdown_bloom_cast.test:26-29  (uses: path:filter, path:join, path:optimizer, path:pushdown)
+statement ok
+CREATE TABLE build AS SELECT (i * 1000000)::INTEGER AS k FROM range(0, 2000, 5) t(i);
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM probe p JOIN build b ON CAST(p.k AS INTEGER)=b.k;
+----
+analyzed_plan	<REGEX>:.*IN BF.*
+
+// ---- test/optimizer/pushdown/join_filter_pushdown_bloom_cast.test:31-34  (uses: path:filter, path:join, path:optimizer, path:pushdown)
+statement ok
+CREATE TABLE build AS SELECT (i * 1000000)::INTEGER AS k FROM range(0, 2000, 5) t(i);
+
+query I
+SELECT count(*) FROM probe p JOIN build b ON CAST(p.k AS INTEGER)=b.k;
+----
+4000
+
+// ---- test/optimizer/pushdown/join_filter_pushdown_cast.test:22-25  (uses: path:filter, path:join, path:optimizer, path:pushdown)
+statement ok
+CREATE TABLE build_bigint AS SELECT b::BIGINT AS b FROM (VALUES (10), (20), (30), (50)) t(b);
+
+query II
+EXPLAIN ANALYZE SELECT COUNT(*) FROM (SELECT a::BIGINT AS a FROM probe_int) t JOIN build_bigint ON t.a = build_bigint.b;
+----
+analyzed_plan	<REGEX>:.*Dynamic Filters.*
+
+// ---- test/optimizer/pushdown/join_filter_pushdown_cast.test:27-30  (uses: path:filter, path:join, path:optimizer, path:pushdown)
+statement ok
+CREATE TABLE build_bigint AS SELECT b::BIGINT AS b FROM (VALUES (10), (20), (30), (50)) t(b);
+
+query I
+SELECT COUNT(*) FROM (SELECT a::BIGINT AS a FROM probe_int) t JOIN build_bigint ON t.a = build_bigint.b;
+----
+4
+
+// ---- test/optimizer/pushdown/join_filter_pushdown_cast_variant.test:61-64  (uses: path:filter, path:join, path:optimizer, path:pushdown)
+statement ok
+CREATE TABLE build_direct_variant AS SELECT b::VARIANT AS b FROM (VALUES (10), (20), (30), (50)) t(b);
+
+query II
+EXPLAIN ANALYZE SELECT COUNT(*) FROM probe_direct_variant JOIN build_direct_variant ON probe_direct_variant.a = build_direct_variant.b;
+----
+analyzed_plan	<REGEX>:.*Dynamic Filters.*
+
+// ---- test/optimizer/pushdown/join_filter_pushdown_cast_variant.test:66-69  (uses: path:filter, path:join, path:optimizer, path:pushdown)
+statement ok
+CREATE TABLE build_direct_variant AS SELECT b::VARIANT AS b FROM (VALUES (10), (20), (30), (50)) t(b);
+
+query I
+SELECT COUNT(*) FROM probe_direct_variant JOIN build_direct_variant ON probe_direct_variant.a = build_direct_variant.b;
+----
+4
+
+// ---- test/optimizer/build_probe_side_optimizer.cpp:75-99  (uses: VisitOperator)
+		projection_expressions.push_back(
+		    make_uniq<BoundColumnRefExpression>(anchor_cross->types[column_idx], anchor_bindings[column_idx]));
+	}
+	auto anchor_projection = make_uniq<LogicalProjection>(TableIndex(1000), std::move(projection_expressions));
+	anchor_projection->children.push_back(std::move(anchor));
+	recursive_cte->children[0] = std::move(anchor_projection);
+
+	SetAsymmetricCrossProductEstimates(*anchor_cross);
+	SetAsymmetricCrossProductEstimates(*nested_cross);
+	auto anchor_domain = anchor_cross->children[1].get();
+	auto nested_left = nested_cross->children[0].get();
+	BuildProbeSideOptimizer recursive_optimizer(*connection.context, *recursive_plan);
+	recursive_optimizer.VisitOperator(*recursive_plan);
+	REQUIRE(anchor_cross->children[1].get() == anchor_domain);
+	REQUIRE(nested_cross->children[1].get() == nested_left);
+	auto correlated_result = connection.Query(correlated_query);
+	REQUIRE_NO_FAIL(*correlated_result);
+	CHECK_COLUMN(correlated_result, 0, {2, 3});
+	CHECK_COLUMN(correlated_result, 1, {3000, 4000});
+
+	const string recursive_query = R"(
+		WITH RECURSIVE t(i, j) AS (
+			SELECT i, j FROM (VALUES (1)) a(i), range(1000) b(j)
+			UNION ALL
+			SELECT i, j FROM t WHERE false
+
+// ---- test/optimizer/build_probe_side_optimizer.cpp:100-124  (uses: VisitOperator)
+		)
+		SELECT * FROM t
+	)";
+	auto uncorrelated_plan = PlanBuildProbeQuery(connection, recursive_query);
+	auto uncorrelated_cte = FindBuildProbeOperator(*uncorrelated_plan, LogicalOperatorType::LOGICAL_RECURSIVE_CTE);
+	REQUIRE(uncorrelated_cte);
+	auto uncorrelated_cross =
+	    FindBuildProbeOperator(*uncorrelated_cte->children[0], LogicalOperatorType::LOGICAL_CROSS_PRODUCT);
+	REQUIRE(uncorrelated_cross);
+	SetAsymmetricCrossProductEstimates(*uncorrelated_cross);
+	auto uncorrelated_left = uncorrelated_cross->children[0].get();
+	BuildProbeSideOptimizer uncorrelated_optimizer(*connection.context, *uncorrelated_plan);
+	uncorrelated_optimizer.VisitOperator(*uncorrelated_plan);
+	REQUIRE(uncorrelated_cross->children[1].get() == uncorrelated_left);
+
+	auto ordinary_plan = PlanBuildProbeQuery(connection, "SELECT * FROM (VALUES (1)) a(i), range(1000) b(j)");
+	auto ordinary_cross = FindBuildProbeOperator(*ordinary_plan, LogicalOperatorType::LOGICAL_CROSS_PRODUCT);
+	REQUIRE(ordinary_cross);
+	SetAsymmetricCrossProductEstimates(*ordinary_cross);
+	auto ordinary_left = ordinary_cross->children[0].get();
+	BuildProbeSideOptimizer ordinary_optimizer(*connection.context, *ordinary_plan);
+	ordinary_optimizer.VisitOperator(*ordinary_plan);
+	REQUIRE(ordinary_cross->children[1].get() == ordinary_left);
+
+	connection.Rollback();
+
+# Programs to repair
+
+## gen_01.cpp (compile)
+Intent: Verify execution and result of a RIGHT ANTI join where join filter pushdown is active.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_01.cpp:17:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("CREATE TABLE accounts AS SELECT i AS id, i % 50 AS region, i % 7 AS tier FROM range(200000) t(i);");
+        if (r1->HasError()) std::cout << r1->GetError() << "\n";
+        auto r2 = con.Query("CREATE TABLE events AS SELECT (i * 31) % 300000 AS account_id, i % 365 AS day, i % 97 AS amount FROM range(600000) t(i);");
+        if (r2->HasError()) std::cout << r2->GetError() << "\n";
+        auto res = con.Query("SELECT count(*) FROM accounts a ANTI JOIN events e ON a.id = e.account_id WHERE a.region = 7 AND a.tier = 3;");
+        if (res->HasError()) {
+            std::cout << res->GetError() << "\n";
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << typeid(e).name() << ": " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_02.cpp (compile)
+Intent: Verify that EXPLAIN ANALYZE shows dynamic filters for a RIGHT ANTI comparison join.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_02.cpp:16:45: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE accounts AS SELECT i AS id, i % 50 AS region, i % 7 AS tier FROM range(20000) t(i);");
+        con.Query("CREATE TABLE events AS SELECT (i * 31) % 30000 AS account_id, i % 365 AS day, i % 97 AS amount FROM range(60000) t(i);");
+        auto res = con.Query("EXPLAIN ANALYZE SELECT count(*) FROM accounts a ANTI JOIN events e ON a.id = e.account_id WHERE a.region = 7 AND a.tier = 3;");
+        if (res->HasError()) {
+            std::cout << res->GetError() << "\n";
+        } else {
+            for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+                std::string plan_str = res->GetValue(1, i).ToString();
+                if (plan_str.find("Dynamic Filters") != std::string::npos || plan_str.find("PRF") != std::string::npos) {
+                    std::cout << "Found Dynamic Filters in plan\n";
+                    break;
+                }
+            }
+            std::cout << "Plan inspected successfully\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << typeid(e).name() << ": " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_03.cpp (compile)
+Intent: Verify RIGHT ANTI join executes correctly when join_filter_pushdown optimizer is disabled.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_03.cpp:16:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("SET disabled_optimizers = 'join_filter_pushdown';");
+        con.Query("CREATE TABLE accounts AS SELECT i AS id, i % 50 AS region, i % 7 AS tier FROM range(20000) t(i);");
+        con.Query("CREATE TABLE events AS SELECT (i * 31) % 30000 AS account_id, i % 365 AS day, i % 97 AS amount FROM range(60000) t(i);");
+        auto res = con.Query("SELECT count(*) FROM accounts a ANTI JOIN events e ON a.id = e.account_id WHERE a.region = 7 AND a.tier = 3;");
+        if (res->HasError()) {
+            std::cout << res->GetError() << "\n";
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << typeid(e).name() << ": " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_04.cpp (compile)
+Intent: Verify multi-column equality condition filtering for RIGHT ANTI joins with join filter pushdown.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_04.cpp:15:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE small_t AS SELECT i AS k1, i % 10 AS k2 FROM range(1000) t(i);");
+        con.Query("CREATE TABLE large_t AS SELECT i % 2000 AS k1, (i % 10) AS k2, i AS v FROM range(50000) t(i);");
+        auto res = con.Query("SELECT count(*) FROM small_t s ANTI JOIN large_t l ON s.k1 = l.k1 AND s.k2 = l.k2;");
+        if (res->HasError()) {
+            std::cout << res->GetError() << "\n";
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << typeid(e).name() << ": " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_05.cpp (compile)
+Intent: Verify RIGHT ANTI join with a single materialized CTE reference on the probe side.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_05.cpp:15:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE small AS SELECT i AS k FROM range(1000) t(i);");
+        con.Query("CREATE TABLE big AS SELECT i AS k, i % 10 AS v FROM range(10000) t(i);");
+        auto res = con.Query("WITH m AS MATERIALIZED (SELECT * FROM big WHERE v < 5) SELECT count(*) FROM small s ANTI JOIN m ON s.k = m.k WHERE s.k < 500;");
+        if (res->HasError()) {
+            std::cout << res->GetError() << "\n";
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << typeid(e).name() << ": " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_06.cpp (compile)
+Intent: Verify RIGHT ANTI join combining filters from multiple consumers of a materialized CTE.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_06.cpp:20:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_06.cpp:20:72: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE small AS SELECT i AS k FROM range(1000) t(i);");
+        con.Query("CREATE TABLE other AS SELECT i AS k FROM range(2000) t(i);");
+        con.Query(
+            "CREATE TABLE big AS SELECT i AS k, i % 10 AS v FROM range(10000) t(i);");
+        auto res = con.Query(
+            "WITH m AS MATERIALIZED (SELECT * FROM big WHERE v < 5) "
+            "SELECT (SELECT count(*) FROM small s ANTI JOIN m ON s.k = m.k WHERE s.k < 500), "
+            "       (SELECT count(*) FROM other o ANTI JOIN m ON o.k = m.k WHERE o.k < 1000);");
+        if (res->HasError()) {
+            std::cout << res->GetError() << "\n";
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << " " << res->GetValue(1, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << typeid(e).name() << ": " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_07.cpp (compile)
+Intent: Verify that an unfiltered consumer still sees every row from a materialized CTE referenced by a RIGHT ANTI join.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_07.cpp:18:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_07.cpp:18:72: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE small AS SELECT i AS k FROM range(1000) t(i);");
+        con.Query("CREATE TABLE big AS SELECT i AS k, i % 10 AS v FROM range(10000) t(i);");
+        auto res = con.Query(
+            "WITH m AS MATERIALIZED (SELECT * FROM big WHERE v < 5) "
+            "SELECT (SELECT count(*) FROM small s ANTI JOIN m ON s.k = m.k WHERE s.k < 500), "
+            "       (SELECT count(*) FROM m);");
+        if (res->HasError()) {
+            std::cout << res->GetError() << "\n";
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << " " << res->GetValue(1, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << typeid(e).name() << ": " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_08.cpp (compile)
+Intent: Verify RIGHT ANTI join behavior when the build side is empty.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_08.cpp:15:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE small (k INTEGER);");
+        con.Query("CREATE TABLE big AS SELECT i AS k FROM range(1000) t(i);");
+        auto res = con.Query("SELECT count(*) FROM small s ANTI JOIN big b ON s.k = b.k;");
+        if (res->HasError()) {
+            std::cout << res->GetError() << "\n";
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << typeid(e).name() << ": " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_09.cpp (compile)
+Intent: Verify RIGHT ANTI join behavior when the probe side is empty.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_09.cpp:15:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE small AS SELECT i AS k FROM range(1000) t(i);");
+        con.Query("CREATE TABLE big (k INTEGER);");
+        auto res = con.Query("SELECT count(*) FROM small s ANTI JOIN big b ON s.k = b.k ORDER BY 1;");
+        if (res->HasError()) {
+            std::cout << res->GetError() << "\n";
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << typeid(e).name() << ": " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_11.cpp (compile)
+Intent: Verify RIGHT ANTI join with casted keys between build and probe sides.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_11.cpp:15:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE build_t AS SELECT i::BIGINT AS k FROM range(100) t(i);");
+        con.Query("CREATE TABLE probe_t AS SELECT i::INTEGER AS k FROM range(200) t(i);");
+        auto res = con.Query("SELECT count(*) FROM build_t b ANTI JOIN probe_t p ON b.k = p.k;");
+        if (res->HasError()) {
+            std::cout << res->GetError() << "\n";
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << typeid(e).name() << ": " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_12.cpp (compile)
+Intent: Verify RIGHT ANTI join handling of NULL values in join keys.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_12.cpp:17:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE s (k INTEGER);");
+        con.Query("INSERT INTO s VALUES (1), (2), (NULL);");
+        con.Query("CREATE TABLE p (k INTEGER);");
+        con.Query("INSERT INTO p VALUES (2), (3), (NULL);");
+        auto res = con.Query("SELECT count(*) FROM s ANTI JOIN p ON s.k = p.k;");
+        if (res->HasError()) {
+            std::cout << res->GetError() << "\n";
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << typeid(e).name() << ": " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_13.cpp (compile)
+Intent: Verify RIGHT ANTI join combined with another join in a nested query tree.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_13.cpp:16:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE a AS SELECT i AS id FROM range(100) t(i);");
+        con.Query("CREATE TABLE b AS SELECT i AS id FROM range(50) t(i);");
+        con.Query("CREATE TABLE c AS SELECT i AS id FROM range(200) t(i);");
+        auto res = con.Query("SELECT count(*) FROM (SELECT a.id FROM a JOIN b ON a.id = b.id) x ANTI JOIN c ON x.id = c.id;");
+        if (res->HasError()) {
+            std::cout << res->GetError() << "\n";
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << typeid(e).name() << ": " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_14.cpp (compile)
+Intent: Verify RIGHT ANTI join with string keys and filter pushdown.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_14.cpp:15:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE small_str AS SELECT 'val_' || i AS k FROM range(100) t(i);");
+        con.Query("CREATE TABLE large_str AS SELECT 'val_' || (i * 2) AS k FROM range(500) t(i);");
+        auto res = con.Query("SELECT count(*) FROM small_str s ANTI JOIN large_str l ON s.k = l.k;");
+        if (res->HasError()) {
+            std::cout << res->GetError() << "\n";
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << typeid(e).name() << ": " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_15.cpp (compile)
+Intent: Verify RIGHT ANTI join combined with aggregation on the build side.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_15.cpp:15:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE t1 AS SELECT i % 50 AS k FROM range(1000) t(i);");
+        con.Query("CREATE TABLE t2 AS SELECT i AS k FROM range(2000) t(i);");
+        auto res = con.Query("SELECT count(*) FROM (SELECT k FROM t1 GROUP BY k) s ANTI JOIN t2 ON s.k = t2.k;");
+        if (res->HasError()) {
+            std::cout << res->GetError() << "\n";
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << typeid(e).name() << ": " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_16.cpp (compile)
+Intent: Verify that join filter pushdown correctly avoids pushing volatile expressions in RIGHT ANTI joins.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_16.cpp:15:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE small AS SELECT i AS k FROM range(100) t(i);");
+        con.Query("CREATE TABLE large AS SELECT i AS k FROM range(1000) t(i);");
+        auto res = con.Query("SELECT count(*) FROM small s ANTI JOIN large l ON s.k = l.k + random();");
+        if (res->HasError()) {
+            std::cout << res->GetError() << "\n";
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << "\n";
+        }
+    } catch (const std::exception &e) {
+        std::cout << typeid(e).name() << ": " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

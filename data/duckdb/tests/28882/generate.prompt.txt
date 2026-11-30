@@ -1,0 +1,219 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28882: Quote CSV values that contain a custom NEW_LINE
+
+## Description
+Hi team, I found the following SQL weird
+```sql
+memory D COPY (SELECT 'a;b' AS s) TO '/tmp/nl_repro.csv' (NEW_LINE ';', HEADER false);
+memory D SELECT content FROM read_text('/tmp/nl_repro.csv');
+┌─────────┐
+│ content │
+│ varchar │
+├─────────┤
+│ a;b;    │
+└─────────┘
+```
+I think the reason is, in the current implementation we didn't quote the newliner character, which could be any character. The first character is considered, following the same convention of delimeter [here](https://github.com/duckdb/duckdb/blob/50f9bb47fa2b7ad4ecd8b0d990ab7b1fd791c677/src/common/csv_writer.cpp#L40)
+
+## Commit message
+Hi team, I found the following SQL weird
+```sql
+memory D COPY (SELECT 'a;b' AS s) TO '/tmp/nl_repro.csv' (NEW_LINE ';', HEADER false);
+memory D SELECT content FROM read_text('/tmp/nl_repro.csv');
+┌─────────┐
+│ content │
+│ varchar │
+├─────────┤
+│ a;b;    │
+└─────────┘
+```
+I think the reason is, in the current implementation we didn't quote the
+newliner character, which could be any character. The first character is
+considered, following the same convention of delimeter
+[here](https://github.com/duckdb/duckdb/blob/50f9bb47fa2b7ad4ecd8b0d990ab7b1fd791c677/src/common/csv_writer.cpp#L40)
+
+## Discussion before merge
+- Mytherin: Thanks!
+
+## Changed functions (from changes.py)
+- duckdb::CSVWriterOptions::CSVWriterOptions(const string &, const char &, const string &, char) (public)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/common/csv_writer.cpp b/src/common/csv_writer.cpp
+index 719f694e4c2..24fa70fb6b0 100644
+--- a/src/common/csv_writer.cpp
++++ b/src/common/csv_writer.cpp
+@@ -42,6 +42,7 @@ CSVWriterOptions::CSVWriterOptions(const string &delim, const char &quote, const
+ 
+ 	if (!write_newline.empty()) {
+ 		newline = TransformNewLine(write_newline);
++		requires_quotes[static_cast<uint8_t>(newline[0])] = true;
+ 	}
+ }
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit 8bfa639eb that use the changed code.
+// Names searched (test lines using each): CSVWriterOptions (0), NEW_LINE (521)
+
+// ---- test/sql/copy/csv/csv_duck_fuzz.test:8-8  (uses: NEW_LINE)
+foreach parameter sep delim quote new_line escape nullstr columns auto_type_candidates header auto_detect sample_size all_varchar dateformat timestampformat normalize_names compression skip max_line_size maximum_line_size ignore_errors store_rejects rejects_table rejects_scan rejects_limit force_not_null buffer_size decimal_separator parallel null_padding allow_quoted_nulls column_types dtypes types names column_names comment encoding strict_mode
+
+// ---- test/sql/copy/csv/parallel/csv_parallel_buffer_size.test:77-80  (uses: NEW_LINE)
+query I
+SELECT sum(a) FROM read_csv('{DATA_DIR}/csv/test/new_line_string.csv',  COLUMNS=STRUCT_PACK(a := 'INTEGER', b := 'INTEGER', c := 'INTEGER', d := 'VARCHAR'), quote ='"', escape ='"', comment = '', auto_detect='true', delim = '|', buffer_size=100, new_line = '\r\n', strict_mode = false)
+----
+111
+
+// ---- test/sql/copy/csv/parallel/test_multiple_files.test:187-200  (uses: NEW_LINE)
+query IIII rowsort
+select * from read_csv('{DATA_DIR}/csv/auto/glob/[0-9].csv', sample_size=-1,  new_line = '\r\n', columns={'row_id':'BIGINT','integer':'INTEGER','float':'DOUBLE', 'text':'VARCHAR'})
+----
+0	0	1.0	zero
+1	1	1.1	one
+10	10	2.0	zero
+11	11	2.1	one
+12	12	2.2	two
+13	13	2.3	three
+14	14	2.4	four
+15	15	2.5	five
+16	16	2.6	six
+17	17	2.7	seven
+18	18	2.8	eight
+
+// ---- test/sql/copy/csv/test_block_scan_comment.test:14-18  (uses: NEW_LINE)
+# file, strict
+statement error
+SELECT count(*) FROM read_csv('{DATA_DIR}/csv/block_scan_comment.csv', delim=',', quote='"', escape='"', comment='#', header=false, new_line='\n', auto_detect=false, columns={'a':'INTEGER','b':'VARCHAR','c':'VARCHAR','d':'INTEGER'})
+----
+Invalid Input Error: CSV Error on Line: 6
+
+// ---- test/sql/copy/csv/test_block_scan_comment.test:20-30  (uses: NEW_LINE)
+# file, ignore_errors, selecting *
+query IIII
+SELECT a, replace(replace(b, chr(10), '<LF>'), chr(13), '<CR>') AS b, replace(replace(c, chr(10), '<LF>'), chr(13), '<CR>') AS c, d FROM read_csv('{DATA_DIR}/csv/block_scan_comment.csv', delim=',', quote='"', escape='"', comment='#', header=false, new_line='\n', auto_detect=false, columns={'a':'INTEGER','b':'VARCHAR','c':'VARCHAR','d':'INTEGER'}, ignore_errors=true) ORDER BY ALL
+----
+1	ann	x	7
+2	q#q	x	8
+3	bob	x	9
+9	 	x	13
+10	b	x	14
+11	b	x	15
+13	b	x	16
+
+// ---- test/sql/copy/csv/test_block_scan_cr.test:15-19  (uses: NEW_LINE)
+# file, strict
+statement error
+SELECT count(*) FROM read_csv('{DATA_DIR}/csv/block_scan_cr.csv', delim=',', quote='"', escape='"', header=false, new_line='\r', auto_detect=false, columns={'a':'INTEGER','b':'VARCHAR','c':'VARCHAR','d':'INTEGER'})
+----
+Invalid Input Error: CSV Error on Line: 5
+
+// ---- test/sql/copy/csv/test_block_scan_cr.test:21-32  (uses: NEW_LINE)
+# file, ignore_errors, selecting *
+query IIII
+SELECT a, replace(replace(b, chr(10), '<LF>'), chr(13), '<CR>') AS b, replace(replace(c, chr(10), '<LF>'), chr(13), '<CR>') AS c, d FROM read_csv('{DATA_DIR}/csv/block_scan_cr.csv', delim=',', quote='"', escape='"', header=false, new_line='\r', auto_detect=false, columns={'a':'INTEGER','b':'VARCHAR','c':'VARCHAR','d':'INTEGER'}, ignore_errors=true) ORDER BY ALL
+----
+1	ann	x	7
+2	q<CR>q	x	8
+4	NULL	x	10
+5	c	x	11
+9	 	x	13
+12	pppppppppppppppppppppppppppppppppppppppppppppppp	x	16
+13	b	x	17
+14	b	x	18
+
+// ---- test/sql/copy/csv/test_block_scan_handover.test:8-9  (uses: NEW_LINE)
+statement ok
+COPY (SELECT i, repeat('x', i % 151) AS s, i * 2 AS d FROM range(6000) t(i)) TO '{TEST_DIR}/blocks_crlf.csv' (FORMAT CSV, HEADER false, NEW_LINE '\r\n');
+
+// ---- test/sql/copy/csv/test_block_scan_handover.test:17-18  (uses: NEW_LINE)
+statement ok
+COPY (SELECT line FROM (SELECT i AS o, 'p' || i || ',' || repeat('q', i % 61) AS line FROM range(200) t(i) UNION ALL SELECT 500 + unnest(range(5)) AS o, unnest(['1,a', '2,b' || chr(10) || '3,c', '4,d', '5,e' || chr(13) || '6,f', '7,g']) AS line UNION ALL SELECT 1000 + i AS o, 'p' || (1000 + i) || ',' || repeat('q', i % 61) AS line FROM range(200) t(i)) ORDER BY o) TO '{TEST_DIR}/irregular_crlf.csv' (FORMAT CSV, HEADER false, QUOTE '', ESCAPE '', NEW_LINE '\r\n');
+
+// ---- test/sql/copy/csv/test_block_scan_multibyte.test:16-20  (uses: NEW_LINE)
+# file, strict
+statement error
+SELECT count(*) FROM read_csv('{DATA_DIR}/csv/block_scan_multibyte.csv', delim='||', quote='"', escape='"', header=false, new_line='\n', auto_detect=false, columns={'a':'INTEGER','b':'VARCHAR','c':'VARCHAR','d':'INTEGER'})
+----
+Invalid Input Error: CSV Error on Line: 8
+
+// ---- test/sql/copy/csv/test_block_scan_multibyte.test:22-37  (uses: NEW_LINE)
+# file, ignore_errors, selecting *
+query IIII
+SELECT a, replace(replace(b, chr(10), '<LF>'), chr(13), '<CR>') AS b, replace(replace(c, chr(10), '<LF>'), chr(13), '<CR>') AS c, d FROM read_csv('{DATA_DIR}/csv/block_scan_multibyte.csv', delim='||', quote='"', escape='"', header=false, new_line='\n', auto_detect=false, columns={'a':'INTEGER','b':'VARCHAR','c':'VARCHAR','d':'INTEGER'}, ignore_errors=true) ORDER BY ALL
+----
+1	ann	x	7
+2	q||q	x	8
+3	a|b	x	9
+4	NULL	x	10
+5	a	|x	11
+6	c	x	12
+7	c"|	y	13
+10	 	x	14
+11	m<LF>l	x	15
+12	ppppppppppppppppppppppppppppppppppp	x	16
+13	qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq	x	17
+14	b	x	18
+
+// ---- test/sql/copy/csv/test_block_scan_quotes.test:8-9  (uses: NEW_LINE)
+statement ok
+COPY (SELECT line FROM (SELECT i AS o, 'p' || i || ',"' || repeat('q', i % 61) || '",' || i AS line FROM range(300) t(i) UNION ALL SELECT 1000 + unnest(range(12)) AS o, unnest(['1,"a",x', '2,"a""b",x', '3,"",x', '4,"a' || chr(10) || 'b",x', '5,"a' || chr(13) || chr(10) || 'b",x', '6,c"d,x', '7,"a" ,x', '8,"a"b,x', '9, "a",x', '10,  "a",x', '11,"a""",x', '12,"""a",x']) AS line UNION ALL SELECT 2000 + i AS o, 'p' || (2000 + i) || ',"' || repeat('q', i % 61) || '",' || i AS line FROM range(300) t(i)) ORDER BY o) TO '{TEST_DIR}/quotes_crlf.csv' (FORMAT CSV, HEADER false, QUOTE '', ESCAPE '', NEW_LINE '\r\n');
+
+// ---- test/sql/copy/csv/test_block_scan_quotes.test:20-24  (uses: NEW_LINE)
+# quotes in quotes.csv, escape='"', strict_mode=true
+statement error
+SELECT a, replace(replace(b, chr(13), '<CR>'), chr(10), '<LF>'), c FROM read_csv('{TEST_DIR}/quotes.csv', delim=',', quote='"', escape='"', header=false, new_line='\n', auto_detect=false, strict_mode=true, columns={'a':'VARCHAR','b':'VARCHAR','c':'VARCHAR'}) WHERE a NOT LIKE 'p%' ORDER BY a::INT
+----
+CSV Error on Line: 308
+
+// ---- test/sql/copy/csv/test_copy.test:183-187  (uses: NEW_LINE)
+# Try new_line option
+query I
+COPY test TO '{TEMP_DIR}/test_crlf.csv' (new_line  '\r\n');
+----
+5000
+
+# Task
+Write 20 test programs for this pull request. Return JSON with a "tests" array; each item has "name" (short snake_case), "intent" (one sentence: what behavior it probes) and "code" (the complete C++ program).

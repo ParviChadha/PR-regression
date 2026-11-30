@@ -1,0 +1,407 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28968: RLE Scan Performance
+
+## Description
+Reuse RLE scan selection buffers and reduce decoding/filtering overhead. On TPC-DS SF1 with one thread on c8g.metal, Q42/Q73/Q79 improve by approximately 4%/5%/3%; the other four measured RLE-heavy queries are essentially unchanged.
+
+## Commit message
+Reuse RLE scan selection buffers and reduce decoding/filtering overhead.
+On TPC-DS SF1 with one thread on c8g.metal, Q42/Q73/Q79 improve by
+approximately 4%/5%/3%; the other four measured RLE-heavy queries are
+essentially unchanged.
+
+## Discussion before merge
+- Mytherin: Thanks!
+
+## Changed functions (from changes.py)
+- duckdb::RLEFilter(ColumnSegment &, ColumnScanState &, idx_t, Vector &, SelectionVector &, idx_t &, const TableFilter &, TableFilterState &) (public)
+- duckdb::RLEScanPartialInternal(ColumnSegment &, ColumnScanState &, idx_t, Vector &, idx_t) (public)
+- duckdb::RowGroup::ProcessPreparedScan(ScanOptions, CollectionScanState &, DataChunk &) (public)
+- duckdb::RLEScanState (public)
+- duckdb::RLEScanState::VisitSelectedRows(idx_t, const SelectionVector &, idx_t, OP) (public)
+- duckdb::RLEScanState::GetSelectionBuffer(idx_t) (public)
+- duckdb::RLEScanState::selected_rows (public)
+- duckdb::RLEScanState::run_indices (public)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/storage/compression/rle.cpp b/src/storage/compression/rle.cpp
+index a3215966b7d..43a8fc96307 100644
+--- a/src/storage/compression/rle.cpp
++++ b/src/storage/compression/rle.cpp
+@@ -419,6 +419,37 @@ struct RLEScanState : public SegmentScanState {
+ 		return position_in_entry >= run_length;
+ 	}
+ 
++	template <class OP>
++	void VisitSelectedRows(idx_t vector_count, const SelectionVector &sel, idx_t sel_count, OP operation) {
++		auto run = GetCurrentRun();
++		auto entry_index = entry_pos;
++		idx_t run_end = run.length - position_in_entry;
++		idx_t previous = 0;
++		for (idx_t i = 0; i < sel_count; i++) {
++			const auto row = sel.get_index(i);
++			if (row < previous || row >= vector_count) {
++				InternalException::Throw("Invalid row selection in RLE scan");
++			}
++			while (row >= run_end) {
++				run = layout.GetValidatedRun(++entry_index);
++				run_end += run.length;
++			}
++			operation(row, entry_index, run.value);
++			previous = row;
++		}
++		entry_pos = entry_index;
++		position_in_entry = run.length - (run_end - previous);
++		SkipInternal(vector_count - previous);
++	}
++
++	SelectionVector &GetSelectionBuffer(idx_t count) {
++		// A previous result may still reference the selected rows.
++		if (selected_rows.Capacity() < count || selected_rows.sel_data().use_count() > 1) {
++			selected_rows.Initialize(count);
++		}
++		return selected_rows;
++	}
++
+ 	BufferHandle handle;
+ 	//! Segment row count loaded from the file and used to validate runs as they are reached.
+ 	const idx_t segment_count;
+@@ -428,6 +459,7 @@ struct RLEScanState : public SegmentScanState {
+ 	//! If we are running a filter over the column - the runs that match the filter
+ 	unique_ptr<TableFilterCache> filter_cache;
+ 	SelectionVector run_indices;
++	SelectionVector selected_rows;
+ 	vector<idx_t> run_offsets;
+ 	vector<idx_t> run_row_counts;
+ };
+@@ -500,17 +532,19 @@ void RLEScanPartialInternal(ColumnSegment &segment, ColumnScanState &state, idx_
+ 	auto result_data = FlatVector::GetDataMutable<T>(result);
+ 
+ 	const idx_t result_end = result_offset + scan_count;
++	auto entry_pos = scan_state.entry_pos;
++	auto position_in_entry = scan_state.position_in_entry;
+ 	while (result_offset < result_end) {
+ 		// An empty run writes nothing and advances below, so this loop need not skip it separately.
+-		auto run = scan_state.layout.GetValidatedRun(scan_state.entry_pos);
+-		auto run_count = run.length - scan_state.position_in_entry;
++		auto run = scan_state.layout.GetValidatedRun(entry_pos);
++		auto run_count = run.length - position_in_entry;
+ 		idx_t remaining_scan_count = result_end - result_offset;
+ 		T element = run.value;
+ 		if (DUCKDB_UNLIKELY(run_count > remaining_scan_count)) {
+ 			for (idx_t i = 0; i < remaining_scan_count; i++) {
+ 				result_data[result_offset + i] = element;
+ 			}
+-			scan_state.position_in_entry += remaining_scan_count;
++			position_in_entry += remaining_scan_count;
+ 			break;
+ 		}
+ 
+@@ -519,8 +553,11 @@ void RLEScanPartialInternal(ColumnSegment &segment, ColumnScanState &state, idx_
+ 		}
+ 
+ 		result_offset += run_count;
+-		scan_state.ForwardToNextRun();
++		entry_pos++;
++		position_in_entry = 0;
+ 	}
++	scan_state.entry_pos = entry_pos;
++	scan_state.position_in_entry = position_in_entry;
+ }
+ 
+ template <class T>
+@@ -616,7 +653,7 @@ void RLEFilter(ColumnSegment &segment, ColumnScanState &state, idx_t vector_coun
+ 	}
+ 	if (!sel.IsSet()) {
+ 		if (const auto matches = scan_state.filter_cache->GetPureMask()) {
+-			SelectionVector selected_rows(sel_count);
++			auto &selected_rows = scan_state.GetSelectionBuffer(sel_count);
+ 			result.SetVectorType(VectorType::FLAT_VECTOR);
+ 			auto writer = FlatVector::ScatterWriter<T>(result);
+ 			idx_t offset = 0;
+@@ -669,7 +706,7 @@ void RLEFilter(ColumnSegment &segment, ColumnScanState &state, idx_t vector_coun
+ 		    scan_state.run_indices,
+ 		    array_ptr<const idx_t>(scan_state.run_row_counts.data(), scan_state.run_row_counts.size()), selected_runs,
+ 		    selected_run_count);
+-		SelectionVector selected_rows(sel_count);
++		auto &selected_rows = scan_state.GetSelectionBuffer(sel_count);
+ 		result.SetVectorType(VectorType::FLAT_VECTOR);
+ 		auto writer = FlatVector::ScatterWriter<T>(result);
+ 		idx_t accepted_rows = 0;
+@@ -689,24 +726,29 @@ void RLEFilter(ColumnSegment &segment, ColumnScanState &state, idx_t vector_coun
+ 		sel_count = accepted_rows;
+ 		return;
+ 	}
++	result.SetVectorType(VectorType::FLAT_VECTOR);
++	auto writer = FlatVector::ScatterWriter<T>(result);
++	if (const auto matches = scan_state.filter_cache->GetPureMask()) {
++		auto &selected_rows = scan_state.GetSelectionBuffer(sel_count);
++		idx_t accepted_rows = 0;
++		scan_state.VisitSelectedRows(vector_count, sel, sel_count, [&](idx_t row, idx_t run, T value) {
++			if ((*matches)[run]) {
++				writer[row] = value;
++				selected_rows.set_index(accepted_rows++, row);
++			}
++		});
++		if (accepted_rows != sel_count) {
++			sel.Initialize(selected_rows);
++		}
++		sel_count = accepted_rows;
++		return;
++	}
+ 	if (scan_state.run_indices.Capacity() < vector_count) {
+ 		scan_state.run_indices.Initialize(vector_count);
+ 	}
+-	idx_t previous = 0;
+-	for (idx_t i = 0; i < sel_count; i++) {
+-		const auto row = sel.get_index(i);
+-		if (row < previous || row >= vector_count) {
+-			throw InternalException("Invalid row selection in RLE filter");
+-		}
+-		scan_state.SkipInternal(row - previous);
+-		scan_state.GetCurrentRun();
+-		scan_state.run_indices.set_index(row, scan_state.entry_pos);
+-		previous = row;
+-	}
+-	scan_state.SkipInternal(vector_count - previous);
++	scan_state.VisitSelectedRows(vector_count, sel, sel_count,
++	                             [&](idx_t row, idx_t run, T) { scan_state.run_indices.set_index(row, run); });
+ 	scan_state.filter_cache->Filter(scan_state.run_indices, sel, sel_count);
+-	result.SetVectorType(VectorType::FLAT_VECTOR);
+-	auto writer = FlatVector::ScatterWriter<T>(result);
+ 	for (idx_t i = 0; i < sel_count; i++) {
+ 		const auto row = sel.get_index(i);
+ 		writer[row] = run_values[scan_state.run_indices.get_index(row)];
+diff --git a/src/storage/table/row_group.cpp b/src/storage/table/row_group.cpp
+index 72cb72e230c..c6782705671 100644
+--- a/src/storage/table/row_group.cpp
++++ b/src/storage/table/row_group.cpp
+@@ -1019,8 +1019,8 @@ void RowGroup::ProcessPreparedScan(ScanOptions options, CollectionScanState &sta
+ 		// partial scan: we have deletions or table filters
+ 		idx_t approved_tuple_count = count;
+ 		SelectionVector sel;
+-		SelectionVector intersect_sel(STANDARD_VECTOR_SIZE);
+ 		if (has_sample_selection && count != max_count) {
++			SelectionVector intersect_sel(STANDARD_VECTOR_SIZE);
+ 			approved_tuple_count = IntersectSelections(state.valid_sel, count, sample_sel, sample_count, intersect_sel);
+ 			if (approved_tuple_count == 0) {
+ 				NextVector(state);
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit 3c557aebf that use the changed code.
+// Names searched (test lines using each): RLEFilter (0), RLEScanPartialInternal (0), ProcessPreparedScan (0), RLEScanState (0), VisitSelectedRows (0), GetSelectionBuffer (0), selected_rows (7), run_indices (0); no SQL name matched, so SQL tests were picked by the changed files' paths
+
+// ---- test/sql/storage/compression/bitpacking/bitpacking_corrupt_group_offset.test:14-17  (uses: path:compression, path:group, path:storage)
+query I
+SELECT compression FROM pragma_storage_info('t') WHERE column_name='a' AND compression='BitPacking';
+----
+BitPacking
+
+// ---- test/sql/storage/compression/chimp/chimp_corrupt_group_count.test:14-17  (uses: path:compression, path:group, path:storage)
+query I
+SELECT compression FROM pragma_storage_info('t') WHERE segment_type='DOUBLE' LIMIT 1;
+----
+Chimp
+
+// ---- test/sql/storage/compression/chimp/chimp_fetch_row.test:13-18  (uses: path:compression, path:row, path:storage)
+query T
+SELECT temperature::VARCHAR FROM temperatures_double LIMIT 3;
+----
+49.4
+48.8
+46.4
+
+// ---- test/sql/storage/compression/chimp/chimp_fetch_row.test:20-25  (uses: path:compression, path:row, path:storage)
+query T
+SELECT temperature::VARCHAR FROM temperatures_float LIMIT 3;
+----
+49.4
+48.8
+46.4
+
+// ---- test/common/test_tuple_data_allocation.cpp:29-53  (uses: selected_rows)
+		keys.WriteValue(1);
+		keys.WriteValue(2);
+		keys.WriteNull();
+		keys.WriteValue(99);
+		keys.WriteValue(-1);
+	}
+	source.Append(source_state, chunk);
+
+	IntegerPartitionedTupleData target(buffer_manager, layout, MemoryTag::ORDER_BY, 0, Value::BIGINT(0), 3);
+	PartitionedTupleDataAppendState target_state;
+	target.InitializeAppendState(target_state);
+	SelectionVector selection(5);
+	const idx_t selected_rows[] = {4, 2, 3, 5, 2};
+	for (idx_t i = 0; i < 5; i++) {
+		selection.set_index(i, selected_rows[i]);
+	}
+	target.Append(target_state, source_state.chunk_state, 5, selection);
+	target.FlushAppendState(target_state);
+	REQUIRE(target.Count() == 5);
+
+	vector<vector<Value>> expected {{},
+	                                {},
+	                                {Value::BIGINT(2), Value::BIGINT(2)},
+	                                {Value(LogicalType::BIGINT)},
+	                                {Value::BIGINT(99), Value::BIGINT(-1)}};
+
+// ---- test/sql/filter/adaptive_filter_cache.cpp:235-259  (uses: selected_rows)
+	}
+	for (const bool incoming : {false, true}) {
+		auto state = TableFilterState::Initialize(*con.context, filter);
+		auto oracle = TableFilterState::Initialize(*con.context, filter);
+		auto cache = state->CreateCache(dictionary, dictionary.size());
+		for (idx_t batch = 0; batch < vectors * 6; batch++) {
+			const idx_t count = STANDARD_VECTOR_SIZE - batch % 2;
+			vector<idx_t> lengths {count - 1, 1};
+			if (batch % 2) {
+				std::swap(lengths[0], lengths[1]);
+			}
+			const idx_t first_code = batch < vectors ? 1 : 0;
+			SelectionVector run_codes(2), codes(count), selected_runs, selected_rows, expected;
+			run_codes.set_index(0, first_code);
+			run_codes.set_index(1, 1 - first_code);
+			Vector input(LogicalType::BIGINT, count);
+			{
+				auto writer = FlatVector::Writer<int64_t>(input, count);
+				for (idx_t row = 0; row < count; row++) {
+					const auto code = row < lengths[0] ? first_code : 1 - first_code;
+					codes.set_index(row, code);
+					writer.WriteValue(code == 0 ? 1 : 3000);
+				}
+			}
+			idx_t run_count = 2, expected_count = count;
+
+// ---- test/sql/filter/adaptive_filter_cache.cpp:265-289  (uses: selected_rows)
+				expected.Initialize(count);
+				selected_rows.Initialize(count);
+				for (idx_t row = 0; row < expected_count; row++) {
+					expected.set_index(row, row);
+					selected_rows.set_index(row, row);
+				}
+			}
+			const auto before_count = expected_count;
+			ColumnSegment::FilterSelection(expected, input, *oracle, count, expected_count);
+			vector<idx_t> actual;
+			if (batch % 2) {
+				idx_t selected_count = before_count;
+				ColumnSegment::FilterSelection(selected_rows, input, *state, count, selected_count);
+				for (idx_t row = 0; row < selected_count; row++) {
+					actual.push_back(selected_rows.get_index(row));
+				}
+			} else {
+				cache->FilterRuns(run_codes, array_ptr<const idx_t>(lengths.data(), lengths.size()), selected_runs,
+				                  run_count);
+				for (idx_t i = 0; i < run_count; i++) {
+					const auto run = selected_runs.get_index(i);
+					const auto offset = run == 0 ? 0 : lengths[0];
+					for (idx_t row = 0; row < lengths[run]; row++) {
+						actual.push_back(offset + row);
+					}
+
+# Programs to repair
+
+## gen_18.cpp (compile)
+Intent: Probes RLE compressed segments participating in multi-column joins and scans.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_18.cpp:13:38: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t1 AS SELECT i % 5 AS id, i AS val FROM range(1000) tbl(i);");
+		con.Query("CREATE TABLE t2 AS SELECT i % 5 AS id, i * 2 AS val2 FROM range(1000) tbl(i);");
+		auto q = con.Query("SELECT sum(t1.val) FROM t1 JOIN t2 ON t1.id = t2.id WHERE t1.id = 2;");
+		if (q->HasError()) std::cout << q->GetError() << std::endl;
+		else std::cout << q->GetValue(0, 0).ToString() << std::endl;
+	} catch(const std::exception &e) {
+		std::cout << typeid(e).name() << ": " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_20.cpp (compile)
+Intent: Probes RLE compression and scan behavior specifically on BOOLEAN columns.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_20.cpp:14:49: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_20.cpp:14:89: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t AS SELECT i % 2 = 0 AS b FROM range(2000) tbl(i);");
+		auto q = con.Query("SELECT b, count(*) FROM t GROUP BY b ORDER BY b;");
+		if (q->HasError()) std::cout << q->GetError() << std::endl;
+		else {
+			for(idx_t i = 0; i < q->RowCount(); i++) {
+				std::cout << q->GetValue(0, i).ToString() << ": " << q->GetValue(1, i).ToString() << std::endl;
+			}
+		}
+	} catch(const std::exception &e) {
+		std::cout << typeid(e).name() << ": " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

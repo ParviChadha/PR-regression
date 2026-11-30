@@ -1,0 +1,769 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28706: `UPDATE EXTENSIONS` scans user-provided repositories
+
+## Description
+A (partial-ish) fix for public issue #28150 / internal issue [#11824](https://github.com/duckdblabs/duckdb-internal/issues/11824), and a follow up to [PR #28663](https://github.com/duckdb/duckdb/pull/28663).
+
+`UPDATE EXTENSIONS` now updates _all_ extensions, including those in user-provided repos. However `UPDATE EXTENSIONS x` still only scans the default extension directory, and not any subdirectories housed under `<ext_directory>/repositories/<user-provided>`. This is because we now have the possibility of having two extensions installed with the same name. I have a follow up issue for this, as it was determined that fixing `UPDATE EXTENSIONS` is sufficient for `v2.0.1` (cc @carlopi).
+
+## Commit message
+A (partial-ish) fix for public issue #28150 / internal issue
+[#11824](https://github.com/duckdblabs/duckdb-internal/issues/11824),
+and a follow up to [PR
+#28663](https://github.com/duckdb/duckdb/pull/28663).
+
+`UPDATE EXTENSIONS` now updates _all_ extensions, including those in
+user-provided repos. However `UPDATE EXTENSIONS x` still only scans the
+default extension directory, and not any subdirectories housed under
+`<ext_directory>/repositories/<user-provided>`. This is because we now
+have the possibility of having two extensions installed with the same
+name. I have a follow up issue for this, as it was determined that
+fixing `UPDATE EXTENSIONS` is sufficient for `v2.0.1` (cc @carlopi).
+
+## Discussion before merge
+- carlopi: @lghavami: could you resolve the merge conflicts?
+- carlopi: Actually, maybe @lnkuiper could you make a pass? Thanks!
+
+## Changed functions (from changes.py)
+- duckdb::UpdateExtensionInternal(ClientContext &, DatabaseInstance &, FileSystem &, const string &, const string &, const string &) (private); reached from the public API through: duckdb::ExtensionHelper::UpdateExtension(ClientContext &, const string &), duckdb::ExtensionHelper::UpdateExtensions(ClientContext &)
+- duckdb::UpdateExtensionInternal(ClientContext &, DatabaseInstance &, FileSystem &, const string &, const string &) (private); reached from the public API through: duckdb::ExtensionHelper::UpdateExtension(ClientContext &, const string &), duckdb::ExtensionHelper::UpdateExtensions(ClientContext &)
+- duckdb::ExtensionHelper::UpdateExtensions(ClientContext &) (public)
+- duckdb::ExtensionHelper::GetInstalledExtensionDirectories(DatabaseInstance &, FileSystem &) (public)
+- duckdb::ExtensionHelper::InstallExtension(ClientContext &, const string &, ExtensionInstallOptions &) (public)
+- duckdb::ExtensionHelper::InstallExtension(DatabaseInstance &, FileSystem &, const string &, ExtensionInstallOptions &) (public)
+- duckdb::ExtensionHelper::UpdateExtension(ClientContext &, const string &) (public)
+- duckdb::ExtensionUpdateResultTag (public)
+- duckdb::InstalledExtensionDirectory (public)
+- duckdb::ExtensionInstallOptions (public)
+- duckdb::ExtensionInstallOptions::extension_directory (public)
+- duckdb::ExtensionUpdateResultTag::REPOSITORY_NOT_FOUND (public)
+- duckdb::ExtensionUpdateResultTag::REPOSITORY_NOT_TRUSTED (public)
+- duckdb::ExtensionUpdateResultTag::REPOSITORY_UNREADABLE (public)
+- duckdb::InstalledExtensionDirectory::extension_directory (public)
+- duckdb::ExtensionInstallOptions::throw_on_origin_mismatch (public)
+- duckdb::ExtensionUpdateResultTag::MISSING_INSTALL_INFO (public)
+- duckdb::InstalledExtensionDirectory::path (public)
+- duckdb::InstalledExtensionDirectory::repository (public)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/include/duckdb/main/extension_helper.hpp b/src/include/duckdb/main/extension_helper.hpp
+index 6a774776305..0e220a9c204 100644
+--- a/src/include/duckdb/main/extension_helper.hpp
++++ b/src/include/duckdb/main/extension_helper.hpp
+@@ -63,6 +63,12 @@ enum class ExtensionUpdateResultTag : uint8_t {
+ 	STATICALLY_LOADED = 4,
+ 	// This means the .info file written during installation was missing or malformed
+ 	MISSING_INSTALL_INFO = 5,
++	// The user-provided repository the extension was installed from no longer exists
++	REPOSITORY_NOT_FOUND = 6,
++	// The user-provided repository the extension was installed from is not trusted (allow_extension_repositories)
++	REPOSITORY_NOT_TRUSTED = 7,
++	// The file of the user-provided repository the extension was installed from could not be read
++	REPOSITORY_UNREADABLE = 8,
+ 
+ 	// The extension was re-downloaded from the repository, but due to a lack of version information
+ 	// its impossible to tell if the extension is actually updated
+@@ -94,11 +100,16 @@ struct ExtensionInstallOptions {
+ 	bool use_etags = false;
+ 	//! Throw an error when installing an extension with a different origin than the one that is installed
+ 	bool throw_on_origin_mismatch = false;
++	//! Install into this extension directory instead of the primary one
++	string extension_directory;
+ };
+ 
+ struct InstalledExtensionDirectory {
+ 	string path;
++	//! The user-provided repository of a per-repository folder, empty for the flat folder
+ 	string repository;
++	//! The extension directory the folder is in
++	string extension_directory;
+ };
+ 
+ class ExtensionHelper {
+diff --git a/src/main/extension/extension_helper.cpp b/src/main/extension/extension_helper.cpp
+index 45f24d1b340..b8afd227377 100644
+--- a/src/main/extension/extension_helper.cpp
++++ b/src/main/extension/extension_helper.cpp
+@@ -251,7 +251,8 @@ bool ExtensionHelper::TryAutoLoadAvailableExtension(DatabaseInstance &instance,
+ }
+ 
+ static ExtensionUpdateResult UpdateExtensionInternal(ClientContext &context, DatabaseInstance &db, FileSystem &fs,
+-                                                     const string &full_extension_path, const string &extension_name) {
++                                                     const string &full_extension_path, const string &extension_name,
++                                                     const string &extension_directory) {
+ 	ExtensionUpdateResult result;
+ 	result.extension_name = extension_name;
+ 
+@@ -295,7 +296,7 @@ static ExtensionUpdateResult UpdateExtensionInternal(ClientContext &context, Dat
+ 		return result;
+ 	}
+ 
+-	// update the extension from the repository it was installed from, so that it is verified against the same keys
++	// update the extension from the repository it was installed from
+ 	auto repository_from_info = ExtensionRepository::GetRepositoryByUrl(extension_install_info->repository_url);
+ 	repository_from_info.type = extension_install_info->repository_type;
+ 	if (!extension_install_info->repository_name.empty()) {
+@@ -303,11 +304,38 @@ static ExtensionUpdateResult UpdateExtensionInternal(ClientContext &context, Dat
+ 	}
+ 	result.repository = repository_from_info.ToReadableString();
+ 
+-	// Force install the full url found in this file, enabling etags to ensure efficient updating
++	// an extension from a user-provided repository can only be updated while that repository exists and is trusted
++	if (extension_install_info->repository_type == ExtensionRepositoryType::USER_PROVIDED &&
++	    !extension_install_info->repository_name.empty()) {
++		ExtensionRepository user_repository;
++		bool repository_found;
++		try {
++			repository_found = ExtensionRepositoryManager::TryGetRepository(
++			    db, fs, extension_install_info->repository_name, user_repository);
++		} catch (std::exception &) {
++			result.tag = ExtensionUpdateResultTag::REPOSITORY_UNREADABLE;
++			result.installed_version = result.prev_version;
++			return result;
++		}
++		if (!repository_found) {
++			result.tag = ExtensionUpdateResultTag::REPOSITORY_NOT_FOUND;
++			result.installed_version = result.prev_version;
++			return result;
++		}
++		if (!ExtensionRepositoryManager::TrustsRepository(db, user_repository)) {
++			result.tag = ExtensionUpdateResultTag::REPOSITORY_NOT_TRUSTED;
++			result.installed_version = result.prev_version;
++			return result;
++		}
++		repository_from_info = user_repository;
++	}
++
++	// Force install from the repository
+ 	ExtensionInstallOptions options;
+ 	options.repository = repository_from_info;
+ 	options.force_install = true;
+-	options.use_etags = true;
++	options.use_etags = repository_from_info.path == extension_install_info->repository_url;
++	options.extension_directory = extension_directory;
+ 
+ 	unique_ptr<ExtensionInstallInfo> install_result;
+ 	try {
+@@ -339,20 +367,22 @@ vector<ExtensionUpdateResult> ExtensionHelper::UpdateExtensions(ClientContext &c
+ #ifndef WASM_LOADABLE_EXTENSIONS
+ 	identifier_set_t seen_extensions;
+ 
+-	// scan the install directory for installed extensions
+-	auto ext_directory = ExtensionHelper::ExtensionDirectory(db, fs);
+-	fs.ListFiles(ext_directory, [&](const string &path, bool is_directory) {
+-		if (!ExtensionHelper::IsInstalledExtensionFile(path)) {
+-			return;
+-		}
++	// scan the install directories for installed extensions, each is updated in the directory it was found in
++	for (auto &ext_directory : ExtensionHelper::GetInstalledExtensionDirectories(db, fs)) {
++		fs.ListFiles(ext_directory.path, [&](const string &path, bool is_directory) {
++			if (!ExtensionHelper::IsInstalledExtensionFile(path)) {
++				return;
++			}
+ 
+-		auto extension_file_name = StringUtil::GetFileName(path);
+-		auto extension_name = StringUtil::Split(extension_file_name, ".")[0];
++			auto extension_file_name = StringUtil::GetFileName(path);
++			auto extension_name = StringUtil::Split(extension_file_name, ".")[0];
+ 
+-		seen_extensions.insert(Identifier(extension_name));
++			seen_extensions.insert(Identifier(extension_name));
+ 
+-		result.push_back(UpdateExtensionInternal(context, db, fs, fs.JoinPath(ext_directory, path), extension_name));
+-	});
++			result.push_back(UpdateExtensionInternal(context, db, fs, fs.JoinPath(ext_directory.path, path),
++			                                         extension_name, ext_directory.extension_directory));
++		});
++	}
+ #endif
+ 
+ 	return result;
+@@ -365,7 +395,7 @@ ExtensionUpdateResult ExtensionHelper::UpdateExtension(ClientContext &context, c
+ 
+ 	auto full_extension_path = fs.JoinPath(ext_directory, extension_name + ".duckdb_extension");
+ 
+-	auto update_result = UpdateExtensionInternal(context, db, fs, full_extension_path, extension_name);
++	auto update_result = UpdateExtensionInternal(context, db, fs, full_extension_path, extension_name, ext_directory);
+ 
+ 	if (update_result.tag == ExtensionUpdateResultTag::NOT_INSTALLED) {
+ 		throw InvalidInputException("Failed to update the extension '%s', the extension is not installed!",
+diff --git a/src/main/extension/extension_install.cpp b/src/main/extension/extension_install.cpp
+index efb4a3b1e09..81a206813a6 100644
+--- a/src/main/extension/extension_install.cpp
++++ b/src/main/extension/extension_install.cpp
+@@ -149,7 +149,7 @@ vector<InstalledExtensionDirectory> ExtensionHelper::GetInstalledExtensionDirect
+ 	auto extension_directories = GetExtensionDirectoryPath(db, fs);
+ 	vector<InstalledExtensionDirectory> result;
+ 	for (auto &directory : extension_directories) {
+-		result.push_back({directory, string()});
++		result.push_back({directory, string(), directory});
+ 	}
+ 
+ 	// Per-repository install folders are discovered on disk, independent of whether their repository is trusted
+@@ -169,7 +169,7 @@ vector<InstalledExtensionDirectory> ExtensionHelper::GetInstalledExtensionDirect
+ 		});
+ 		std::sort(repository_names.begin(), repository_names.end());
+ 		for (auto &name : repository_names) {
+-			result.push_back({fs.JoinPath(repositories_directory, name), name});
++			result.push_back({fs.JoinPath(repositories_directory, name), name, directory});
+ 		}
+ 	}
+ 	return result;
+@@ -239,7 +239,7 @@ unique_ptr<ExtensionInstallInfo> ExtensionHelper::InstallExtension(DatabaseInsta
+ 	// Install is currently a no-op
+ 	return nullptr;
+ #endif
+-	string local_path = ExtensionDirectory(db, fs);
++	string local_path = options.extension_directory.empty() ? ExtensionDirectory(db, fs) : options.extension_directory;
+ 	return InstallExtensionInternal(db, fs, local_path, extension, options);
+ }
+ 
+@@ -251,7 +251,7 @@ unique_ptr<ExtensionInstallInfo> ExtensionHelper::InstallExtension(ClientContext
+ #endif
+ 	auto &db = DatabaseInstance::GetDatabase(context);
+ 	auto &fs = FileSystem::GetFileSystem(context);
+-	string local_path = ExtensionDirectory(context);
++	string local_path = options.extension_directory.empty() ? ExtensionDirectory(context) : options.extension_directory;
+ 	return InstallExtensionInternal(db, fs, local_path, extension, options, context);
+ }
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit ab1d353db that use the changed code.
+// Names searched (test lines using each): UpdateExtensions (0), GetInstalledExtensionDirectories (0), InstallExtension (0), UpdateExtension (0), ExtensionUpdateResultTag (0), InstalledExtensionDirectory (0), ExtensionInstallOptions (5), extension_directory (30), REPOSITORY_NOT_FOUND (0), REPOSITORY_NOT_TRUSTED (0), REPOSITORY_UNREADABLE (0), throw_on_origin_mismatch (0), MISSING_INSTALL_INFO (0), path (1090), repository (18), UpdateExtensionInternal (0)
+
+// ---- test/common/test_http_transport_manager.cpp:1276-1294  (uses: ExtensionInstallOptions, extension_directory)
+TEST_CASE("Extension downloads without an HTTP client", "[http_transport_manager]") {
+	auto extension_directory = TestCreatePath("http_transport_manager_no_client");
+	TestDeleteDirectory(extension_directory);
+	DBConfig config;
+	config.SetOptionByName("extension_directory", extension_directory);
+	DuckDB db(nullptr, &config);
+	Connection connection(db);
+	db.instance->config.SetHTTPUtil(make_shared_ptr<NoClientHTTPUtil>());
+
+	ExtensionInstallOptions options;
+	options.force_install = true;
+	const string extension_url = "http://mock.test/no_client.duckdb_extension";
+	auto error = CaptureExceptionMessage(
+	    [&]() { ExtensionHelper::InstallExtension(*connection.context, extension_url, options); });
+	CHECK(StringUtil::Contains(error, "HTTP provider 'none' has no HTTP client"));
+	CHECK(StringUtil::Contains(error, extension_url));
+	CHECK(StringUtil::Contains(error, "ENABLE_BUILTIN_HTTPLIB=ON"));
+	TestDeleteDirectory(extension_directory);
+}
+
+// ---- test/api/test_extension_repositories.cpp:402-426  (uses: extension_directory, repository)
+TEST_CASE("Test that a user repository does not block an unsigned load", "[api]") {
+	auto repository_directory = TestCreatePath("ext_repo_devflow");
+	auto extension_directory = TestCreatePath("ext_repo_devflow_ext");
+
+	// pointing at a build folder to test autoloading is a real workflow: with allow_unsigned_extensions the trust
+	// model is off, so a user-provided origin must not impose an extra load barrier
+	DBConfig config;
+	config.SetOptionByName("extension_repository_directory", repository_directory);
+	config.SetOptionByName("extension_directory", extension_directory);
+	config.SetOptionByName("allow_extension_repositories", "allowed");
+	config.SetOptionByName("allow_unsigned_extensions", true);
+	config.SetOptionByName("allow_extensions_metadata_mismatch", true);
+	DuckDB db(nullptr, &config);
+	Connection con(db);
+
+	REQUIRE_NO_FAIL(con.Query(StringUtil::Format(
+	    "CREATE EXTENSION REPOSITORY quackquack WITH PREFIX 'http://quackquack.com' USING PUBLIC KEY '%s'",
+	    TEST_PUBLIC_KEY)));
+	StageUserRepoExtensionFlat(*db.instance, "some_ext", "quackquack");
+
+	auto bare = con.Query("LOAD some_ext");
+	REQUIRE(bare->HasError());
+	// it fails on the stub binary, not on a user-provided-origin rule: the dev flow is not blocked
+	REQUIRE(!StringUtil::Contains(bare->GetError(), "installed from a user-provided repository"));
+}
+
+// ---- test/common/test_http_transport_manager.cpp:1108-1144  (uses: ExtensionInstallOptions)
+	SECTION("client-context and database openers preserve provider capture") {
+		auto first = make_shared_ptr<MockHTTPUtil>(HTTPTransportReusePolicy::SHARED, "first");
+		auto second = make_shared_ptr<MockHTTPUtil>(HTTPTransportReusePolicy::SHARED, "second");
+		first->state->response_body = extension_body;
+		second->state->response_body = extension_body;
+		db.instance->config.SetHTTPUtil(first);
+		std::atomic<bool> republished {false};
+		first->state->callback = [&]() {
+			if (!republished.exchange(true)) {
+				db.instance->config.SetHTTPUtil(second);
+			}
+		};
+
+		ExtensionInstallOptions options;
+		options.force_install = true;
+		options.use_etags = true;
+		auto context_info = ExtensionHelper::InstallExtension(*connection.context, extension_url, options);
+		first->state->callback = nullptr;
+		REQUIRE(context_info);
+		CHECK(context_info->etag == "mock-etag");
+		CHECK(first->state->initialized_paths == vector<string> {extension_url});
+		CHECK(first->state->initialized_with_context == vector<bool> {true});
+		CHECK(first->state->created == 1);
+		CHECK(first->state->live == 0);
+		CHECK(second->state->created == 0);
+
+		second->state->response_mode = MockResponseMode::NOT_MODIFIED;
+		auto &local_fs = FileSystem::GetLocal(*db.instance);
+		auto database_info = ExtensionHelper::InstallExtension(*db.instance, local_fs, extension_url, options);
+		REQUIRE(database_info);
+		CHECK(database_info->etag == "mock-etag");
+		CHECK(second->state->initialized_paths == vector<string> {extension_url});
+		CHECK(second->state->initialized_with_context == vector<bool> {false});
+		CHECK(second->state->observed_if_none_match == "mock-etag");
+		CHECK(second->state->created == 1);
+		CHECK(second->state->live == 1);
+	}
+
+// ---- test/api/test_external_extension_provider.cpp:53-73  (uses: path, repository)
+TEST_CASE("Automatic installs go to the linked local extension repository unless a setting says otherwise", "[api]") {
+	DuckDB db(nullptr);
+	auto &config = DBConfig::GetConfig(*db.instance);
+	bool linked = false;
+	for (auto &entry : config.linked_extensions) {
+		linked = linked || entry.name == "local_extension_repository";
+	}
+	auto core = ExtensionRepository::GetCoreRepository();
+	auto repository = ExtensionHelper::GetAutoinstallRepository(*db.instance);
+	CHECK(linked == !config.options.default_autoinstall_repository.empty());
+	CHECK(repository.path == (linked ? config.options.default_autoinstall_repository : core.path));
+
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("SET custom_extension_repository = 'http://custom.test'"));
+	CHECK(ExtensionHelper::GetAutoinstallRepository(*db.instance).path == "http://custom.test");
+	REQUIRE_NO_FAIL(con.Query("SET autoinstall_extension_repository = 'http://autoinstall.test'"));
+	CHECK(ExtensionHelper::GetAutoinstallRepository(*db.instance).path == "http://autoinstall.test");
+	REQUIRE_NO_FAIL(con.Query("RESET autoinstall_extension_repository"));
+	REQUIRE_NO_FAIL(con.Query("RESET custom_extension_repository"));
+	CHECK(ExtensionHelper::GetAutoinstallRepository(*db.instance).path == repository.path);
+}
+
+// ---- test/common/test_parse_load_statement.cpp:16-25  (uses: repository)
+TEST_CASE("Parse INSTALL / FORCE INSTALL statements", "[parse_load]") {
+	REQUIRE(ParseLoad("INSTALL x")->load_type == LoadType::INSTALL);
+	REQUIRE(ParseLoad("FORCE INSTALL x")->load_type == LoadType::FORCE_INSTALL);
+
+	auto from_repo = ParseLoad("FORCE INSTALL x FROM 'some_repo'");
+	REQUIRE(from_repo->load_type == LoadType::FORCE_INSTALL);
+	REQUIRE(from_repo->repository == "some_repo");
+
+	REQUIRE(ParseLoad("LOAD x")->load_type == LoadType::LOAD);
+}
+
+// ---- test/api/test_copy_output_lifecycle.cpp:541-543  (uses: path)
+	SECTION("Default Hive partition path") {
+		directory = "p=1";
+	}
+
+# Programs to repair
+
+## gen_20.cpp (compile)
+Intent: Retrieve extension directory from DatabaseInstance and FileSystem via ExtensionHelper.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_20.cpp:8:26: error: ‘duckdb::ExtensionHelper’ has not been declared
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  auto &fs = duckdb::FileSystem::GetFileSystem(*db.instance);
+  auto ext_dir = duckdb::ExtensionHelper::ExtensionDirectory(*db.instance, fs);
+  std::cout << "ExtensionDirectory retrieved (empty check): " << ext_dir.empty() << std::endl;
+  return 0;
+}
+```
+
+## gen_21.cpp (compile)
+Intent: Verify existence and numeric values of new extension update result tag enums.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_21.cpp:6:67: error: ‘REPOSITORY_NOT_FOUND’ is not a member of ‘duckdb::ExtensionUpdateResultTag’
+gen_21.cpp:7:67: error: ‘REPOSITORY_NOT_TRUSTED’ is not a member of ‘duckdb::ExtensionUpdateResultTag’
+gen_21.cpp:8:67: error: ‘REPOSITORY_UNREADABLE’ is not a member of ‘duckdb::ExtensionUpdateResultTag’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  std::cout << static_cast<int>(duckdb::ExtensionUpdateResultTag::REPOSITORY_NOT_FOUND) << std::endl;
+  std::cout << static_cast<int>(duckdb::ExtensionUpdateResultTag::REPOSITORY_NOT_TRUSTED) << std::endl;
+  std::cout << static_cast<int>(duckdb::ExtensionUpdateResultTag::REPOSITORY_UNREADABLE) << std::endl;
+  return 0;
+}
+```
+
+## gen_22.cpp (compile)
+Intent: Check the presence of repository and extension_directory fields in InstalledExtensionDirectory.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_22.cpp:6:11: error: ‘InstalledExtensionDirectory’ is not a member of ‘duckdb’
+gen_22.cpp:7:3: error: ‘dir’ was not declared in this scope; did you mean ‘div’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::InstalledExtensionDirectory dir;
+  dir.path = "some_path";
+  dir.repository = "some_repo";
+  dir.extension_directory = "some_ext_dir";
+  std::cout << dir.path << "|" << dir.repository << "|" << dir.extension_directory << std::endl;
+  return 0;
+}
+```
+
+## gen_23.cpp (compile)
+Intent: Verify that ExtensionInstallOptions exposes the extension_directory configuration member.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_23.cpp:6:11: error: ‘ExtensionInstallOptions’ is not a member of ‘duckdb’; did you mean ‘ExtensionLoadOptions’?
+gen_23.cpp:7:3: error: ‘options’ was not declared in this scope
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::ExtensionInstallOptions options;
+  options.extension_directory = "custom_dir_val";
+  options.throw_on_origin_mismatch = true;
+  std::cout << options.extension_directory << "|" << options.throw_on_origin_mismatch << std::endl;
+  return 0;
+}
+```
+
+## gen_24.cpp (compile)
+Intent: Call GetInstalledExtensionDirectories on a fresh database instance and print count.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_24.cpp:9:23: error: ‘duckdb::ExtensionHelper’ has not been declared
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto &fs = duckdb::FileSystem::GetFileSystem(*db.instance);
+  auto dirs = duckdb::ExtensionHelper::GetInstalledExtensionDirectories(*db.instance, fs);
+  std::cout << "Count: " << dirs.size() << std::endl;
+  for (auto &d : dirs) {
+    std::cout << "Path: " << d.path << " Repo: " << d.repository << " ExtDir: " << d.extension_directory << std::endl;
+  }
+  return 0;
+}
+```
+
+## gen_25.cpp (compile)
+Intent: Run UpdateExtensions on an empty database instance and check return list size.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_25.cpp:9:28: error: ‘duckdb::ExtensionHelper’ has not been declared
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  try {
+    auto results = duckdb::ExtensionHelper::UpdateExtensions(*con.context);
+    std::cout << "Update count: " << results.size() << std::endl;
+  } catch (std::exception &e) {
+    std::cout << "Exception: " << e.what() << std::endl;
+  }
+  return 0;
+}
+```
+
+## gen_26.cpp (compile)
+Intent: Attempt to update a nonexistent extension via UpdateExtension and capture exception tag behavior.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_26.cpp:9:13: error: ‘duckdb::ExtensionHelper’ has not been declared
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  try {
+    duckdb::ExtensionHelper::UpdateExtension(*con.context, "nonexistent_ext_xyz");
+    std::cout << "No throw" << std::endl;
+  } catch (std::exception &e) {
+    std::cout << "Caught expected exception: " << e.what() << std::endl;
+  }
+  return 0;
+}
+```
+
+## gen_27.cpp (compile)
+Intent: Exercise InstallExtension overloading using ExtensionInstallOptions with a custom directory target.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_27.cpp:8:11: error: ‘ExtensionInstallOptions’ is not a member of ‘duckdb’; did you mean ‘ExtensionLoadOptions’?
+gen_27.cpp:9:3: error: ‘options’ was not declared in this scope
+gen_27.cpp:12:13: error: ‘duckdb::ExtensionHelper’ has not been declared
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  duckdb::ExtensionInstallOptions options;
+  options.extension_directory = "/tmp/dummy_ext_dir";
+  options.force_install = true;
+  try {
+    duckdb::ExtensionHelper::InstallExtension(*db.instance, duckdb::FileSystem::GetFileSystem(*db.instance), "http://invalid.test/ext.duckdb_extension", options);
+    std::cout << "Installed" << std::endl;
+  } catch (std::exception &e) {
+    std::cout << "Error caught as expected: " << e.what() << std::endl;
+  }
+  return 0;
+}
+```
+
+## gen_28.cpp (compile)
+Intent: Exercise ClientContext-based InstallExtension with custom ExtensionInstallOptions.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_28.cpp:8:11: error: ‘ExtensionInstallOptions’ is not a member of ‘duckdb’; did you mean ‘ExtensionLoadOptions’?
+gen_28.cpp:9:3: error: ‘options’ was not declared in this scope
+gen_28.cpp:12:13: error: ‘duckdb::ExtensionHelper’ has not been declared
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  duckdb::ExtensionInstallOptions options;
+  options.extension_directory = "/tmp/dummy_ext_dir2";
+  options.force_install = true;
+  try {
+    duckdb::ExtensionHelper::InstallExtension(*con.context, "http://invalid.test/ext2.duckdb_extension", options);
+    std::cout << "Installed" << std::endl;
+  } catch (std::exception &e) {
+    std::cout << "Error caught as expected: " << e.what() << std::endl;
+  }
+  return 0;
+}
+```
+
+## gen_29.cpp (compile)
+Intent: Test aggregate initialization and copying of InstalledExtensionDirectory struct objects.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_29.cpp:6:11: error: ‘InstalledExtensionDirectory’ is not a member of ‘duckdb’
+gen_29.cpp:7:16: error: ‘item’ was not declared in this scope; did you mean ‘tm’?
+gen_29.cpp:8:11: error: ‘InstalledExtensionDirectory’ is not a member of ‘duckdb’
+gen_29.cpp:9:16: error: ‘item2’ was not declared in this scope
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::InstalledExtensionDirectory item {"/a/path", "my_repo", "/base/dir"};
+  std::cout << item.path << "," << item.repository << "," << item.extension_directory << std::endl;
+  duckdb::InstalledExtensionDirectory item2 = item;
+  std::cout << item2.path << "," << item2.repository << "," << item2.extension_directory << std::endl;
+  return 0;
+}
+```
+
+## gen_30.cpp (compile)
+Intent: Print all named ExtensionUpdateResultTag enumerator values to track any changes or reorderings.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_30.cpp:6:55: error: ‘NOT_INSTALLED’ is not a member of ‘duckdb::ExtensionUpdateResultTag’
+gen_30.cpp:7:55: error: ‘UP_TO_DATE’ is not a member of ‘duckdb::ExtensionUpdateResultTag’
+gen_30.cpp:8:55: error: ‘UPDATED’ is not a member of ‘duckdb::ExtensionUpdateResultTag’
+gen_30.cpp:9:55: error: ‘STATICALLY_LOADED’ is not a member of ‘duckdb::ExtensionUpdateResultTag’
+gen_30.cpp:10:55: error: ‘MISSING_INSTALL_INFO’ is not a member of ‘duckdb::ExtensionUpdateResultTag’
+gen_30.cpp:11:55: error: ‘REPOSITORY_NOT_FOUND’ is not a member of ‘duckdb::ExtensionUpdateResultTag’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  std::cout << (int)duckdb::ExtensionUpdateResultTag::NOT_INSTALLED << std::endl;
+  std::cout << (int)duckdb::ExtensionUpdateResultTag::UP_TO_DATE << std::endl;
+  std::cout << (int)duckdb::ExtensionUpdateResultTag::UPDATED << std::endl;
+  std::cout << (int)duckdb::ExtensionUpdateResultTag::STATICALLY_LOADED << std::endl;
+  std::cout << (int)duckdb::ExtensionUpdateResultTag::MISSING_INSTALL_INFO << std::endl;
+  std::cout << (int)duckdb::ExtensionUpdateResultTag::REPOSITORY_NOT_FOUND << std::endl;
+  std::cout << (int)duckdb::ExtensionUpdateResultTag::REPOSITORY_NOT_TRUSTED << std::endl;
+  std::cout << (int)duckdb::ExtensionUpdateResultTag::REPOSITORY_UNREADABLE << std::endl;
+  return 0;
+}
+```
+
+## gen_31.cpp (compile)
+Intent: Check default values of ExtensionInstallOptions new and existing fields.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_31.cpp:6:11: error: ‘ExtensionInstallOptions’ is not a member of ‘duckdb’; did you mean ‘ExtensionLoadOptions’?
+gen_31.cpp:7:37: error: ‘opt’ was not declared in this scope
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::ExtensionInstallOptions opt;
+  std::cout << "force_install: " << opt.force_install << std::endl;
+  std::cout << "use_etags: " << opt.use_etags << std::endl;
+  std::cout << "throw_on_origin_mismatch: " << opt.throw_on_origin_mismatch << std::endl;
+  std::cout << "extension_directory empty: " << opt.extension_directory.empty() << std::endl;
+  return 0;
+}
+```
+
+## gen_32.cpp (compile)
+Intent: Directly call ExtensionHelper::UpdateExtensions from C++ client context and check result collection.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_32.cpp:8:26: error: ‘duckdb::ExtensionHelper’ has not been declared
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto results = duckdb::ExtensionHelper::UpdateExtensions(*con.context);
+  std::cout << "Results vector size: " << results.size() << std::endl;
+  return 0;
+}
+```
+
+## gen_33.cpp (compile)
+Intent: Test copy constructor and assignment operator for ExtensionInstallOptions struct.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_33.cpp:6:11: error: ‘ExtensionInstallOptions’ is not a member of ‘duckdb’; did you mean ‘ExtensionLoadOptions’?
+gen_33.cpp:7:3: error: ‘opt1’ was not declared in this scope
+gen_33.cpp:10:11: error: ‘ExtensionInstallOptions’ is not a member of ‘duckdb’; did you mean ‘ExtensionLoadOptions’?
+gen_33.cpp:11:16: error: ‘opt2’ was not declared in this scope
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::ExtensionInstallOptions opt1;
+  opt1.extension_directory = "/custom/path/val";
+  opt1.throw_on_origin_mismatch = true;
+  opt1.use_etags = true;
+  duckdb::ExtensionInstallOptions opt2(opt1);
+  std::cout << opt2.extension_directory << "|" << opt2.throw_on_origin_mismatch << "|" << opt2.use_etags << std::endl;
+  return 0;
+}
+```
+
+## gen_34.cpp (compile)
+Intent: Create and manipulate a vector of InstalledExtensionDirectory objects.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_34.cpp:7:23: error: ‘InstalledExtensionDirectory’ is not a member of ‘duckdb’
+gen_34.cpp:7:50: error: template argument 1 is invalid
+gen_34.cpp:7:50: error: template argument 2 is invalid
+gen_34.cpp:8:8: error: request for member ‘push_back’ in ‘dirs’, which is of non-class type ‘int’
+gen_34.cpp:9:8: error: request for member ‘push_back’ in ‘dirs’, which is of non-class type ‘int’
+gen_34.cpp:10:33: error: request for member ‘size’ in ‘dirs’, which is of non-class type ‘int’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+#include <vector>
+int main() {
+  std::vector<duckdb::InstalledExtensionDirectory> dirs;
+  dirs.push_back({"/path/one", "repo1", "/ext/dir1"});
+  dirs.push_back({"/path/two", "repo2", "/ext/dir2"});
+  std::cout << "Size: " << dirs.size() << std::endl;
+  for (auto &d : dirs) {
+    std::cout << d.path << ":" << d.repository << ":" << d.extension_directory << std::endl;
+  }
+  return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

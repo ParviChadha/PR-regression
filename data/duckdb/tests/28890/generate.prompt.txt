@@ -1,0 +1,363 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28890: Buffer managed indexes 6a builder prefix handle
+
+## Description
+https://github.com/duckdblabs/duckdb-internal/issues/12030
+
+Ports prefix creation in ARTBuilder (CREATE INDEX) from the legacy Prefix::New to PrefixHandle::New. The last prefix node now stays pinned while the builder makes its child NodePtr point to the new leaf or inner node.
+
+PrefixHandle::New always allocates at least one prefix node, so the builder only calls it if the keys share bytes before the next node. Otherwise, the NodePtr above (the ART root, or a child of the parent inner node) points directly to the leaf or inner node, as before. Prefix::New loses its last caller and is removed.
+
+The builder's stack still holds unpinned NodePtr references into parent inner nodes; that is the next chunk.
+
+## Commit message
+https://github.com/duckdblabs/duckdb-internal/issues/12030
+
+Ports prefix creation in ARTBuilder (CREATE INDEX) from the legacy
+Prefix::New to PrefixHandle::New. The last prefix node now stays pinned
+while the builder makes its child NodePtr point to the new leaf or inner
+node.
+
+PrefixHandle::New always allocates at least one prefix node, so the
+builder only calls it if the keys share bytes before the next node.
+Otherwise, the NodePtr above (the ART root, or a child of the parent
+inner node) points directly to the leaf or inner node, as before.
+Prefix::New loses its last caller and is removed.
+
+The builder's stack still holds unpinned NodePtr references into parent
+inner nodes; that is the next chunk.
+
+## Changed functions (from changes.py)
+- duckdb::ARTBuilder::Build() (public)
+- duckdb::Prefix (public)
+- duckdb::Prefix::New(ART &, reference<NodePtr> &, const ARTKey &, const idx_t, idx_t) (public)
+- duckdb::ARTKey (public)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/execution/index/art/art_builder.cpp b/src/execution/index/art/art_builder.cpp
+index 8eb83cd19f4..060f7a4891a 100644
+--- a/src/execution/index/art/art_builder.cpp
++++ b/src/execution/index/art/art_builder.cpp
+@@ -1,7 +1,8 @@
+ #include "duckdb/execution/index/art/art_builder.hpp"
+ 
++#include "duckdb/common/optional.hpp"
+ #include "duckdb/execution/index/art/art_key.hpp"
+-#include "duckdb/execution/index/art/prefix.hpp"
++#include "duckdb/execution/index/art/prefix_handle.hpp"
+ #include "duckdb/execution/index/art/leaf.hpp"
+ #include "duckdb/execution/index/art/art_operator.hpp"
+ 
+@@ -35,9 +36,16 @@ ARTConflictType ARTBuilder::Build() {
+ 				return ARTConflictType::CONSTRAINT;
+ 			}
+ 
++			// Create the prefix, if any. The tail stays pinned while we fill its child.
+ 			reference<NodePtr> node_ptr_ref(entry.node_ptr);
++			optional<PrefixHandle> tail;
+ 			auto count = UnsafeNumericCast<idx_t>(start.len - prefix_depth);
+-			Prefix::New(art, node_ptr_ref, start, prefix_depth, count);
++			if (count != 0) {
++				auto chain = PrefixHandle::New(art, start, prefix_depth, count);
++				entry.node_ptr = chain.root_ptr;
++				tail = std::move(chain.tail);
++				node_ptr_ref = tail->Child(art);
++			}
+ 
+ 			// Inline the row ID.
+ 			if (row_id_count == 1) {
+@@ -56,10 +64,16 @@ ARTConflictType ARTBuilder::Build() {
+ 			continue;
+ 		}
+ 
+-		// Create the prefix. Returns early, if the prefix_length is zero.
++		// Create the prefix, if any. The tail stays pinned while we fill its child.
+ 		reference<NodePtr> node_ptr_ref(entry.node_ptr);
++		optional<PrefixHandle> tail;
+ 		auto prefix_length = entry.depth - prefix_depth;
+-		Prefix::New(art, node_ptr_ref, start, prefix_depth, prefix_length);
++		if (prefix_length != 0) {
++			auto chain = PrefixHandle::New(art, start, prefix_depth, prefix_length);
++			entry.node_ptr = chain.root_ptr;
++			tail = std::move(chain.tail);
++			node_ptr_ref = tail->Child(art);
++		}
+ 
+ 		vector<idx_t> child_offsets;
+ 		child_offsets.emplace_back(entry.start);
+diff --git a/src/execution/index/art/prefix.cpp b/src/execution/index/art/prefix.cpp
+index 4feaeab203f..44e51f417d3 100644
+--- a/src/execution/index/art/prefix.cpp
++++ b/src/execution/index/art/prefix.cpp
+@@ -2,7 +2,6 @@
+ 
+ #include "duckdb/common/swap.hpp"
+ #include "duckdb/execution/index/art/art.hpp"
+-#include "duckdb/execution/index/art/art_key.hpp"
+ #include "duckdb/execution/index/art/base_leaf.hpp"
+ #include "duckdb/execution/index/art/base_node.hpp"
+ #include "duckdb/execution/index/art/const_prefix_handle.hpp"
+@@ -54,20 +53,6 @@ Prefix Prefix::NewInternal(ART &art, NodePtr &node_ptr, const data_ptr_t data, c
+ 	return prefix;
+ }
+ 
+-void Prefix::New(ART &art, reference<NodePtr> &node_ptr_ref, const ARTKey &key, const idx_t depth, idx_t count) {
+-	idx_t offset = 0;
+-
+-	while (count) {
+-		auto min = MinValue(UnsafeNumericCast<idx_t>(art.PrefixCount()), count);
+-		auto this_count = UnsafeNumericCast<uint8_t>(min);
+-		auto prefix = NewInternal(art, node_ptr_ref, key.data, this_count, offset + depth);
+-
+-		node_ptr_ref = *prefix.child_slot;
+-		offset += this_count;
+-		count -= this_count;
+-	}
+-}
+-
+ void Prefix::Reduce(ART &art, NodePtr &node_ptr, const idx_t pos) {
+ 	D_ASSERT(node_ptr.HasMetadata());
+ 	D_ASSERT(pos < art.PrefixCount());
+diff --git a/src/include/duckdb/execution/index/art/prefix.hpp b/src/include/duckdb/execution/index/art/prefix.hpp
+index ed65a1279ef..97eef79763e 100644
+--- a/src/include/duckdb/execution/index/art/prefix.hpp
++++ b/src/include/duckdb/execution/index/art/prefix.hpp
+@@ -13,8 +13,6 @@
+ 
+ namespace duckdb {
+ 
+-class ARTKey;
+-
+ //! Prefix is a wrapper class to access a prefix.
+ //! The prefix contains up to the ART's prefix size bytes and an additional byte for the count.
+ //! It also contains a child NodePtr.
+@@ -41,9 +39,6 @@ public:
+ 	static uint8_t GetByte(const ART &art, const NodePtr &node_ptr, const uint8_t pos);
+ 
+ public:
+-	//! Get a new list of prefix nodes. The node reference holds the child of the last prefix node.
+-	static void New(ART &art, reference<NodePtr> &node_ptr_ref, const ARTKey &key, const idx_t depth, idx_t count);
+-
+ 	//! Removes up to pos bytes from the prefix.
+ 	//! Shifts all subsequent bytes by pos. Frees empty nodes.
+ 	static void Reduce(ART &art, NodePtr &node_ptr, const idx_t pos);
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit 9a5d13571 that use the changed code.
+// Names searched (test lines using each): Build (5), Prefix (14), New (0), ARTKey (89); no SQL name matched, so SQL tests were picked by the changed files' paths
+
+// ---- test/sql/index/art/nodes/test_art_prefix_concat.test:190-193  (uses: path:art, path:index, path:prefix)
+statement ok
+INSERT INTO gate_inline_all_the_way_up SELECT CASE WHEN i IN (0, 256) THEN 1 ELSE i + 10 END, i FROM range(300) r(i);
+
+query I
+SELECT bool_and(rowid = v) FROM gate_inline_all_the_way_up;
+----
+true
+
+// ---- test/sql/index/art/nodes/test_art_prefix_concat.test:208-211  (uses: path:art, path:index, path:prefix)
+statement ok
+INSERT INTO gate_inline_into_node SELECT CASE WHEN i IN (0, 256, 65536) THEN 1 ELSE i + 10 END, i FROM range(65537) r(i);
+
+query I
+SELECT bool_and(rowid = v) FROM gate_inline_into_node;
+----
+true
+
+// ---- test/sql/index/art/nodes/test_art_prefix_transform_deprecated_gated.test:55-61  (uses: path:art, path:index, path:prefix)
+statement ok
+CREATE TABLE db.t(k1 VARCHAR, k2 VARCHAR, k VARCHAR, payload INTEGER);
+
+query II
+EXPLAIN ANALYZE
+SELECT payload
+FROM db.t
+WHERE k = repeat('a', 80) || 'gate' || repeat('b', 80) || 'tail';
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+// ---- test/sql/index/art/nodes/test_art_prefix_transform_deprecated_gated.test:63-77  (uses: path:art, path:index, path:prefix)
+statement ok
+CREATE TABLE db.t(k1 VARCHAR, k2 VARCHAR, k VARCHAR, payload INTEGER);
+
+query I
+SELECT payload
+FROM db.t
+WHERE k = repeat('a', 80) || 'gate' || repeat('b', 80) || 'tail'
+ORDER BY payload;
+----
+1
+2
+3
+4
+5
+6
+7
+8
+9
+
+// ---- test/optimizer/dynamic_filter_groups.cpp:338-362  (uses: Build)
+		for (idx_t i = 0; i < build_count; i++) {
+			writer.WriteValue(values[i + 1 == build_count ? 1 : 0].GetValue<int32_t>());
+		}
+	}
+	if (multiple_keys) {
+		keys.data[1].Reference(keys.data[0]);
+	}
+	DataChunk payload;
+	payload.Initialize(allocator, {});
+	payload.SetChildCardinality(build_count);
+	PartitionedTupleDataAppendState append_state;
+	ht->GetSinkCollection().InitializeAppendState(append_state);
+	ht->Build(append_state, keys, payload);
+	ht->GetSinkCollection().FlushAppendState(append_state);
+	ht->Unpartition();
+	REQUIRE(ht->Count() == build_count);
+
+	JoinFilterPushdownInfo pushdown;
+	pushdown.join_condition = {0};
+	pushdown.build_side_has_filter = true;
+	for (idx_t target = 0; target < 4; target++) {
+		JoinFilterPushdownColumn column;
+		column.join_filter_idx = 0;
+		column.probe_column_index = ColumnBinding(TableIndex(target), ProjectionIndex(0));
+		column.storage_type = type;
+
+// ---- test/optimizer/join_order_enumeration.cpp:13-61  (uses: Build)
+TEST_CASE("Connected hypergraphs can require original cross products", "[optimizer][join_order]") {
+	DuckDB db;
+	Connection connection(db);
+	connection.BeginTransaction();
+	for (auto sql : {"CREATE TABLE a AS SELECT i FROM range(7) t(i)", "CREATE TABLE b AS SELECT i FROM range(100) t(i)",
+	                 "CREATE TABLE c AS SELECT i % 100 AS i, i AS j FROM range(10000) t(i)",
+	                 "CREATE TABLE d AS SELECT i, i % 7 AS j FROM range(100) t(i)"}) {
+		auto result = connection.Query(sql);
+		REQUIRE_NO_FAIL(*result);
+	}
+	const string query = R"(
+		SELECT count(*)
+		FROM a, b,
+		     (c SEMI JOIN
+		        (VALUES (1), (3), (5), (7), (9), (11), (13), (15), (17), (19)) v(j)
+		        ON c.j = v.j),
+		     d
+		WHERE a.i = d.j AND b.i = d.i AND c.i = d.i AND b.i = c.i
+	)";
+	for (auto threshold : {1, 30}) {
+		auto setting = connection.Query("SET approximate_join_order_threshold=" + to_string(threshold));
+		REQUIRE_NO_FAIL(*setting);
+		Parser parser(*connection.context);
+		parser.ParseQuery(query);
+		Planner planner(*connection.context);
+		planner.CreatePlan(std::move(parser.statements[0]));
+		Optimizer optimizer(*planner.binder, *connection.context);
+		FilterPushdown pushdown(optimizer);
+		auto plan = pushdown.Rewrite(std::move(planner.plan));
+		optional_ptr<LogicalOperator> root = plan.get();
+		while (root->children.size() == 1) {
+			root = root->children[0].get();
+		}
+		JoinOrderOptimizer join_optimizer(*connection.context);
+		QueryGraphManager graph(*connection.context);
+		REQUIRE(graph.Build(join_optimizer, *root));
+		REQUIRE_FALSE(graph.RequiresCrossProduct());
+		CardinalityEstimator estimator(graph.set_manager, graph.GetPredicateModel());
+		CostModel cost_model(estimator);
+		PlanEnumerator enumerator(graph, cost_model, graph.GetQueryGraphEdges());
+		enumerator.InitLeafPlans();
+		// Result correctness alone cannot distinguish successful enumeration from the original-plan fallback.
+		REQUIRE(enumerator.SolveJoinOrder());
+		auto result = connection.Query(query);
+		REQUIRE_NO_FAIL(*result);
+		CHECK_COLUMN(result, 0, {10});
+	}
+	connection.Rollback();
+}
+
+// ---- test/optimizer/join_order_enumeration.cpp:75-99  (uses: Build)
+	                  "LEFT JOIN c ON a.k=c.k AND a.v<c.v");
+	Planner planner(*connection.context);
+	planner.CreatePlan(std::move(parser.statements[0]));
+	Optimizer optimizer(*planner.binder, *connection.context);
+	FilterPushdown pushdown(optimizer);
+	auto plan = pushdown.Rewrite(std::move(planner.plan));
+	optional_ptr<LogicalOperator> root = plan.get();
+	while (root->children.size() == 1) {
+		root = root->children[0].get();
+	}
+	JoinOrderOptimizer join_optimizer(*connection.context);
+	QueryGraphManager graph(*connection.context);
+	REQUIRE(graph.Build(join_optimizer, *root));
+	double cold_estimate = 0;
+	for (auto warm : {false, true}) {
+		CardinalityEstimator estimator(graph.set_manager, graph.GetPredicateModel());
+		CostModel costs(estimator);
+		PlanEnumerator enumerator(graph, costs, graph.GetQueryGraphEdges());
+		enumerator.InitLeafPlans();
+		auto &plans = enumerator.GetPlans();
+		auto &a = *plans.at(graph.set_manager.GetJoinRelation(RelationIndex(0)));
+		auto &b = *plans.at(graph.set_manager.GetJoinRelation(RelationIndex(1)));
+		auto &c = *plans.at(graph.set_manager.GetJoinRelation(RelationIndex(2)));
+		auto &ab_set = graph.set_manager.Union(a.set, b.set);
+		auto &ac_set = graph.set_manager.Union(a.set, c.set);
+
+// ---- test/sql/filter/prefix_range_filter_lookup.cpp:15-27  (uses: Prefix)
+TEST_CASE("Prefix range membership collisions follow the configured representation", "[filter][prefix_range]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto &context = *con.context;
+	constexpr idx_t MAX_BITS = 64;
+
+	SECTION("Numeric span below the budget is exact") {
+		auto filter = PrefixRangeFilter::CreatePrefixRangeFilter(LogicalType::BIGINT);
+		filter->Initialize(context, 2, Value::BIGINT(0), Value::BIGINT(MAX_BITS - 1), MAX_BITS);
+		REQUIRE_FALSE(filter->IsInitialized());
+
+		Vector keys(LogicalType::BIGINT, 2);
+		{
+
+# Task
+Write 20 test programs for this pull request. Return JSON with a "tests" array; each item has "name" (short snake_case), "intent" (one sentence: what behavior it probes) and "code" (the complete C++ program).

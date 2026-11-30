@@ -1,0 +1,637 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28795: Filter the outer scan of a correlated EXISTS by a predicate on the outer key only
+
+## Description
+## The query shape
+
+A correlated `EXISTS` (or correlated `IN`) whose subquery also carries a predicate on the outer key only:
+
+```sql
+SELECT ... FROM orders o
+WHERE EXISTS (SELECT 1 FROM customers c WHERE c.customer_id = o.customer_id AND o.customer_id > 17000);
+```
+
+This is what query generators and hand-written reports produce when a restriction on the outer row is written next to the correlation instead of in the outer `WHERE`: the two places are equivalent for `EXISTS`, and a view or a template often only allows adding conditions inside the subquery. Written in the outer `WHERE`, the predicate is pushed into the scan of `orders`. Written inside the subquery it is not: the outer rows are produced in full and the predicate is only applied to the duplicate-eliminated domain.
+
+## What happens today
+
+The subquery is decorrelated into a materialized CTE of the outer rows with two references: the outer rows on the left side of a MARK join, and the domain of distinct keys below the subquery. The predicate `o.customer_id > 17000` ends up as a filter on the domain reference only. The CTE filter pusher restricts a CTE only when every reference is filtered, so the scan of `orders` stays unfiltered:
+
+```
+CTE __duckdb_delim
+  SEQ_SCAN orders  [customer_id, amount]                                ~3,000,000 rows
+  FILTER  SUBQUERY
+    HASH_JOIN  MARK; customer_id IS NOT DISTINCT FROM customer_id
+      CTE_SCAN                                                          ~3,000,000 rows
+      ... HASH_JOIN INNER customer_id = customer_id
+            (GROUP BY over FILTER (#[0.0] > 17000) over CTE_SCAN)
+            SEQ_SCAN customers  Filters: customer_id > 17000
+```
+
+## The change
+
+The change lives in the CTE filter pusher. Before it pushes the filters of the references into a CTE, it treats a join that keeps only the matching rows of a CTE reference as one more consumer filter of that reference:
+
+```
+SEMI[l = r](CTE_REF c, R)                 ->  SEMI[l = r](FILTER[p(l)](CTE_REF c), R)
+FILTER[mark](MARK[l = r](CTE_REF c, R))   ->  FILTER[mark](MARK[l = r](FILTER[p(l)](CTE_REF c), R))
+                                              when p(r) is TRUE for every row of R
+```
+
+A left row survives a SEMI join, or a MARK join under a filter on the bare mark, only together with a right row whose key equals its own. A comparison with constants that is TRUE for the key of every right row is therefore TRUE for the key of every surviving left row, and filtering the left side by it first removes only rows that the join drops anyway. With the filter on the outer rows' reference every reference of the CTE is filtered, and the pusher moves the predicate into the CTE definition as it does for any other consumer filter:
+
+```
+CTE __duckdb_delim
+  SEQ_SCAN orders  [customer_id, amount]  Filters: customer_id > 17000  ~600,000 rows
+  FILTER  SUBQUERY
+    HASH_JOIN  MARK; customer_id IS NOT DISTINCT FROM customer_id
+      FILTER (#[0.0] > 17000)
+        CTE_SCAN
+      ... (unchanged)
+```
+
+It is built from three parts:
+
+- **Orchestration: `CTEFilterPusher::GenerateSemiJoinFilters`**, called from `CTEFilterPusher::Optimize` right after it has collected the CTEs and their references (implemented in `src/optimizer/cte_semi_join_filter_transfer.cpp`). It uses the pusher's own reference inventory to decide whether a reference qualifies (every other reference of the CTE is filtered already) and records the new filter there, so the push that follows sees an ordinary filtered reference. It is part of the `cte_filter_pusher` optimizer and is switched off with it.
+- **Discovery: which filters hold for every right row.** A small search follows the right join key down through filters, table filters of a scan, column-reference projections, the groups of an aggregate, the preserved side of joins and the equalities of INNER joins, and collects the filters that compare that column with constants. It does not look at the left side and does not rewrite anything. The positive-MARK case i
+[... truncated, 6448 more characters]
+
+## Commit message
+## The query shape
+
+A correlated `EXISTS` (or correlated `IN`) whose subquery also carries a
+predicate on the outer key only:
+
+```sql
+SELECT ... FROM orders o
+WHERE EXISTS (SELECT 1 FROM customers c WHERE c.customer_id = o.customer_id AND o.customer_id > 17000);
+```
+
+This is what query generators and hand-written reports produce when a
+restriction on the outer row is written next to the correlation instead
+of in the outer `WHERE`: the two places are equivalent for `EXISTS`, and
+a view or a template often only allows adding conditions inside the
+subquery. Written in the outer `WHERE`, the predicate is pushed into the
+scan of `orders`. Written inside the subquery it is not: the outer rows
+are produced in full and the predicate is only applied to the
+duplicate-eliminated domain.
+
+## What happens today
+
+The subquery is decorrelated into a materialized CTE of the outer rows
+with two references: the outer rows on the left side of a MARK join, and
+the domain of distinct keys below the subquery. The predicate
+`o.customer_id > 17000` ends up as a filter on the domain reference
+only. The CTE filter pusher restricts a CTE only when every reference is
+filtered, so the scan of `orders` stays unfiltered:
+
+```
+CTE __duckdb_delim
+  SEQ_SCAN orders  [customer_id, amount]                                ~3,000,000 rows
+  FILTER  SUBQUERY
+    HASH_JOIN  MARK; customer_id IS NOT DISTINCT FROM customer_id
+      CTE_SCAN                                                          ~3,000,000 rows
+      ... HASH_JOIN INNER customer_id = customer_id
+            (GROUP BY over FILTER (#[0.0] > 17000) over CTE_SCAN)
+            SEQ_SCAN customers  Filters: customer_id > 17000
+```
+
+## The change
+
+The change lives in the CTE filter pusher. Before it pushes the filters
+of the references into a CTE, it treats a join that keeps only the
+matching rows of a CTE reference as one more consumer filter of that
+reference:
+
+```
+SEMI[l = r](CTE_REF c, R)                 ->  SEMI[l = r](FILTER[p(l)](CTE_REF c),
+[... truncated, 8448 more characters]
+
+## Discussion before merge
+- duckdb-bot: This absorption can remove rows a CTE consumer needs. `Expression::Equals` treats DOUBLE `0.0` and `-0.0` as equal, but `signbit` distinguishes them. If another reference’s conjuncts all match conjuncts here, the pusher drops this reference’s filter, even though implication doesn’t hold.
+
+```sql
+CREATE TABLE t(k DOUBLE);
+INSERT INTO t VALUES (-1), (1), (20);
+WITH c AS MATERIALIZED (SELECT * FROM t)
+SELECT k FROM c WHERE signbit(k * '0.0'::DOUBLE)
+UNION ALL
+SELECT k FROM c WHERE k > 10
+UNION ALL
+SELECT k FROM c WHERE signbit(k * '-0.0'::DOUBLE) AND k < 10
+ORDER BY k;
+```
+
+This returns `-1, 20`; disabling `cte_filter_pusher` or using base `f467491ecae` returns `-1, 1, 20`. Disabling `semi_join_key_filter_transfer` leaves absorption enabled.
+
+Could we compare the conjuncts by representation here (for example, constants with their exact value, sign of zero included), or skip the absorption when a conjunct contains a floating-point constant?
+- h4nsmuller: Fixed in 211a4133e17: the absorption in the CTE filter pusher now applies only to CTEs for which the new pass filtered a reference, and only when every conjunct of the reference that is kept compares a bare column with constants (comparison, BETWEEN, IN list, NULL test, AND/OR over those), so predicates such as `signbit(k * 0.0)` keep the disjunction; the repro returns -1, 1, 20 and is in the test.
+- duckdb-bot: Confirmed, the repro returns -1, 1, 20 on `211a4133e17`, and the targeted fuzz matches. Details are in the new review round.
+
+
+<!-- duckdb-bot reply 4566288341-1 -->
+agent_version:1b392601457ca4233e127d5b4bc2b545c940d786
+- duckdb-bot: The `CanThrow` bailout still needs coverage; this need not block. This case's left side is a scan, not a CTE reference, so it exits before `CanThrow`, as case 6 notes.
+
+Pair these materialized CTE queries, asserting that `k < 4` reaches the CTE's scan of `fact` with the pusher on. In contrast, `k::UTINYINT < 4` is not transferred, and that query still returns `(1, 10), (1, 11), (2, 20), (3, 30), (3, 31)` without casting `-1`.
+
+```sql
+WITH c AS MATERIALIZED (SELECT * FROM fact)
+SELECT * FROM c WHERE k IN (SELECT k FROM dim WHERE k::UTINYINT < 4) ORDER BY ALL;
+WITH c AS MATERIALIZED (SELECT * FROM fact)
+SELECT * FROM c WHERE k IN (SELECT k FROM dim WHERE k < 4) ORDER BY ALL;
+```
+
+## Changed functions (from changes.py)
+- duckdb::GuaranteedColumnFilters(LogicalOperator &, const BoundColumnRefExpression &, idx_t &, vector<unique_ptr<Expression>> &) (private)
+- duckdb::CTEFilterPusher::GenerateSemiJoinFilters(LogicalOperator &) (private)
+- duckdb::FilteringJoin(LogicalOperator &) (private)
+- duckdb::AddColumnFilters(const Expression &, const BoundColumnRefExpression &, vector<unique_ptr<Expression>> &) (private)
+- duckdb::PlainColumn(const Expression &) (private)
+- duckdb::HasBinding(LogicalOperator &, const ColumnBinding &) (private)
+- duckdb::IsEquality(const JoinCondition &) (private)
+- duckdb::MAX_SEARCH_STEPS (private)
+- duckdb::CTEFilterPusher::FindCandidates(LogicalOperator &) (private)
+- duckdb::CTEFilterPusher::Optimize(unique_ptr<LogicalOperator>) (public)
+- duckdb::CTEFilterPusher (public)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/include/duckdb/optimizer/cte_filter_pusher.hpp b/src/include/duckdb/optimizer/cte_filter_pusher.hpp
+index aeb2c731156..e528b4155f1 100644
+--- a/src/include/duckdb/optimizer/cte_filter_pusher.hpp
++++ b/src/include/duckdb/optimizer/cte_filter_pusher.hpp
+@@ -38,6 +38,10 @@ private:
+ private:
+ 	//! Find all materialized CTEs and their refs
+ 	void FindCandidates(LogicalOperator &op);
++	//! Filters the reference of a materialized CTE on the left side of a SEMI join (or of a MARK join below a filter on
++	//! its mark) by what the filters on the right side imply for the join keys, when that makes every reference of the
++	//! CTE a filtered one
++	void GenerateSemiJoinFilters(LogicalOperator &op);
+ 	bool CanPushFilter(const MaterializedCTEInfo &info);
+ 	bool HasValidDependency(const MaterializedCTEInfo &info);
+ 	//! Creates an OR filter and pushes it into a materialized CTE
+diff --git a/src/optimizer/cte_filter_pusher.cpp b/src/optimizer/cte_filter_pusher.cpp
+index 73b8202733a..0d719ead09b 100644
+--- a/src/optimizer/cte_filter_pusher.cpp
++++ b/src/optimizer/cte_filter_pusher.cpp
+@@ -22,6 +22,8 @@ CTEFilterPusher::CTEFilterPusher(Optimizer &optimizer_p) : optimizer(optimizer_p
+ 
+ unique_ptr<LogicalOperator> CTEFilterPusher::Optimize(unique_ptr<LogicalOperator> op) {
+ 	FindCandidates(*op);
++	// A join that keeps only the matching rows of a CTE reference filters that reference like a consumer filter.
++	GenerateSemiJoinFilters(*op);
+ 	if (cte_info_map.empty()) {
+ 		return op;
+ 	}
+diff --git a/src/optimizer/cte_semi_join_filter_transfer.cpp b/src/optimizer/cte_semi_join_filter_transfer.cpp
+new file mode 100644
+index 00000000000..277aad053dd
+--- /dev/null
++++ b/src/optimizer/cte_semi_join_filter_transfer.cpp
+@@ -0,0 +1,333 @@
++#include "duckdb/optimizer/cte_filter_pusher.hpp"
++
++#include "duckdb/optimizer/filter_combiner.hpp"
++#include "duckdb/planner/expression/bound_columnref_expression.hpp"
++#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
++#include "duckdb/planner/expression_iterator.hpp"
++#include "duckdb/planner/filter/expression_filter.hpp"
++#include "duckdb/planner/operator/logical_aggregate.hpp"
++#include "duckdb/planner/operator/logical_comparison_join.hpp"
++#include "duckdb/planner/operator/logical_cteref.hpp"
++#include "duckdb/planner/operator/logical_filter.hpp"
++#include "duckdb/planner/operator/logical_get.hpp"
++#include "duckdb/planner/operator/logical_projection.hpp"
++
++namespace duckdb {
++
++//! The search follows one column, but the equalities of an INNER join fork it: the bound keeps it linear
++static constexpr idx_t MAX_SEARCH_STEPS = 256;
++
++static optional_ptr<const BoundColumnRefExpression> PlainColumn(const Expression &expr) {
++	if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
++		return nullptr;
++	}
++	auto &column_ref = expr.Cast<BoundColumnRefExpression>();
++	if (column_ref.Depth() != 0) {
++		return nullptr;
++	}
++	return &column_ref;
++}
++
++static bool IsEquality(const JoinCondition &condition) {
++	return condition.IsComparison() && (condition.GetComparisonType() == ExpressionType::COMPARE_EQUAL ||
++	                                    condition.GetComparisonType() == ExpressionType::COMPARE_NOT_DISTINCT_FROM);
++}
++
++static bool HasBinding(LogicalOperator &op, const ColumnBinding &binding) {
++	for (auto &op_binding : op.GetColumnBindings()) {
++		if (op_binding == binding) {
++			return true;
++		}
++	}
++	return false;
++}
++
++//! Adds the conjuncts of the filter that compare `column` with constants and cannot throw
++static void AddColumnFilters(const Expression &filter, const BoundColumnRefExpression &column,
++                             vector<unique_ptr<Expression>> &result) {
++	if (filter.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
++		for (auto &child : filter.Cast<BoundConjunctionExpression>().GetChildren()) {
++			AddColumnFilters(*child, column, result);
++		}
++		return;
++	}
++	auto compared = FilterCombiner::GetComparedExpression(filter);
++	if (compared && compared->Equals(column) && !filter.CanThrow()) {
++		result.push_back(filter.Copy());
++	}
++}
++
++//! Adds the filters that compare `column`, a column of `op`, with constants and that every row of `op` passes
++static void GuaranteedColumnFilters(LogicalOperator &op, const BoundColumnRefExpression &column, idx_t &steps,
++                                    vector<unique_ptr<Expression>> &result) {
++	if (++steps > MAX_SEARCH_STEPS) {
++		return;
++	}
++	// the filters on a column of the child that is passed on as `column`
++	auto follow = [&](LogicalOperator &child, const BoundColumnRefExpression &source) {
++		if (source.Binding() == column.Binding()) {
++			GuaranteedColumnFilters(child, column, steps, result);
++			return;
++		}
++		if (source.GetReturnType() != column.GetReturnType()) {
++			return;
++		}
++		vector<unique_ptr<Expression>> source_filters;
++		GuaranteedColumnFilters(child, source, steps, source_filters);
++		for (auto &filter : source_filters) {
++			result.push_back(ExpressionIterator::ReplaceExpression(*filter, source, column));
++		}
++	};
++	auto &binding = column.Binding();
++	switch (op.type) {
++	case LogicalOperatorType::LOGICAL_FILTER:
++		for (auto &expr : op.expressions) {
++			AddColumnFilters(*expr, column, result);
++		}
++		follow(*op.children[0], column);
++		break;
++	case LogicalOperatorType::LOGICAL_PROJECTION: {
++		auto &projection = op.Cast<LogicalProjection>();
++		if (binding.table_index != projection.table_index || binding.column_index.GetIndex() >= op.expressions.size()) {
++			break;
++		}
++		auto source = PlainColumn(*op.expressions[binding.column_index.GetIndex()]);
++		if (source) {
++			follow(*op.children[0], *source);
++		}
++		break;
++	}
++	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
++		// grouping sets add NULL groups that the filters below do not describe
++		auto &aggregate = op.Cast<LogicalAggregate>();
++		if (binding.table_index != aggregate.group_index || aggregate.grouping_sets.size() > 1 ||
++		    binding.column_index.GetIndex() >= aggregate.groups.size()) {
++			break;
++		}
++		auto source = PlainColumn(*aggregate.groups[binding.column_index.GetIndex()]);
++		if (source) {
++			follow(*op.children[0], *source);
++		}
++		break;
++	}
++	case LogicalOperatorType::LOGICAL_GET: {
++		auto &get = op.Cast<LogicalGet>();
++		if (binding.table_index != get.table_index || !op.children.empty()) {
++			break;
++		}
++		auto filter = get.table_filters.TryGetFilterByColumnIndex(binding.column_index);
++		// an optional filter is a hint the scan may ignore
++		if (!filter || ExpressionFilter::IsOptionalFilter(*filter)) {
++			break;
++		}
++		AddColumnFilters(*filter->ToExpression(column), column, result);
++		break;
++	}
++	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
++		auto &join = op.Cast<LogicalComparisonJoin>();
++		if (op.children.size() != 2) {
++			break;
++		}
++		optional_idx side;
++		for (idx_t child_idx = 0; child_idx < 2; child_idx++) {
++			if (HasBinding(*op.children[child_idx], binding)) {
++				side = child_idx;
++				break;
++			}
++		}
++		if (!side.IsValid()) {
++			break;
++		}
++		// the side that an outer join extends with NULLs has rows its filters do not describe
++		const auto side_idx = side.GetIndex();
++		bool preserved;
++		switch (join.join_type) {
++		case JoinType::INNER:
++			preserved = true;
++			break;
++		case JoinType::LEFT:
++		case JoinType::SEMI:
++		case JoinType::ANTI:
++		case JoinType::MARK:
++			preserved = side_idx == 0;
++			break;
++		case JoinType::RIGHT:
++			preserved = side_idx == 1;
++			break;
++		default:
++			preserved = false;
++			break;
++		}
++		if (!preserved) {
++			break;
++		}
++		follow(*op.children[side_idx], column);
++		if (join.join_type != JoinType::INNER) {
++			break;
++		}
++		// the rows of an INNER join also pass what the filters on the other side imply through its equalities
++		auto &other_child = *op.children[1 - side_idx];
++		vector<unique_ptr<Expression>> other_filters;
++		for (auto &condition : join.conditions) {
++			if (!IsEquality(condition)) {
++				continue;
++			}
++			auto own = PlainColumn(side_idx == 0 ? condition.GetLHS() : condition.GetRHS());
++			auto other = PlainColumn(side_idx == 0 ? condition.GetRHS() : condition.GetLHS());
++			if (own && other && own->Binding() == binding && HasBinding(other_child, other->Binding())) {
++				GuaranteedColumnFilters(other_child, *other, steps, other_filters);
++			}
++		}
++		vector<reference<const Expression>> filters;
++		for (auto &filter : other_filters) {
++			filters.push_back(*filter);
++		}
++		FilterCombiner::GenerateJoinFilters(join.conditions, filters, side_idx == 0 ? JoinSide::LEFT : JoinSide::RIGHT,
++		                                    [&](unique_ptr<Expression> filter) {
++			                                    // an equality of the other column with another column of this side
++			                                    AddColumnFilters(*filter, column, result);
++		                                    });
++		break;
++	}
++	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
++		for (auto &child : op.children) {
++			if (HasBinding(*child, binding)) {
++				follow(*child, column);
++				break;
++			}
++		}
++		break;
++	case LogicalOperatorType::LOGICAL_ORDER_BY:
++	case LogicalOperatorType::LOGICAL_LIMIT:
++	case LogicalOperatorType::LOGICAL_TOP_N:
++	case LogicalOperatorType::LOGICAL_DISTINCT:
++	case LogicalOperatorType::LOGICAL_WINDOW:
++		// rows are removed, reordered or kept, the columns of the child pass through under their own bindings
++		if (op.children.size() == 1 && HasBinding(*op.children[0], bindi
+[... truncated, 4953 more characters]
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit 23d0a7a15 that use the changed code.
+// Names searched (test lines using each): Optimize (27), CTEFilterPusher (0), GuaranteedColumnFilters (0), GenerateSemiJoinFilters (0), FilteringJoin (0), AddColumnFilters (0), PlainColumn (0), HasBinding (0), IsEquality (0), MAX_SEARCH_STEPS (0), FindCandidates (0); no SQL name matched, so SQL tests were picked by the changed files' paths
+
+// ---- test/optimizer/statistics/right_semi_join_filter.test:20-23  (uses: path:filter, path:join, path:optimizer, path:semi)
+statement ok
+CREATE TABLE probe(k INTEGER);
+
+statement ok
+INSERT INTO probe VALUES (5), (7), (NULL), (200000);
+
+statement ok
+CREATE TABLE build AS SELECT i::INTEGER AS k FROM range(100000) r(i) UNION ALL SELECT NULL;
+
+query II
+EXPLAIN SELECT count(*) FROM probe WHERE k IN (SELECT k FROM build GROUP BY k);
+----
+physical_plan	<REGEX>:.*RIGHT_SEMI.*Hash Group By.*Filters: k <= 99999.*Filters: k >= 5.*
+
+// ---- test/optimizer/statistics/right_semi_join_filter.test:25-28  (uses: path:filter, path:join, path:optimizer, path:semi)
+statement ok
+CREATE TABLE probe(k INTEGER);
+
+statement ok
+INSERT INTO probe VALUES (5), (7), (NULL), (200000);
+
+statement ok
+CREATE TABLE build AS SELECT i::INTEGER AS k FROM range(100000) r(i) UNION ALL SELECT NULL;
+
+query I
+SELECT count(*) FROM probe WHERE k IN (SELECT DISTINCT k FROM build);
+----
+2
+
+// ---- test/optimizer/outer_join_simplification_anti_on_filter.test:11-15  (uses: path:filter, path:join, path:optimizer)
+statement ok
+CREATE TABLE t(i INT, n INT);
+
+statement ok
+INSERT INTO t VALUES (1,1),(2,NULL),(3,3);
+
+query I
+SELECT a.i FROM t a LEFT JOIN (SELECT * FROM t LIMIT 100) b ON a.i=b.i AND b.n IS NULL WHERE b.i IS NULL ORDER BY 1;
+----
+1
+3
+
+// ---- test/optimizer/outer_join_simplification_anti_on_filter.test:17-21  (uses: path:filter, path:join, path:optimizer)
+statement ok
+CREATE TABLE t(i INT, n INT);
+
+statement ok
+INSERT INTO t VALUES (1,1),(2,NULL),(3,3);
+
+query I
+SELECT a.i FROM t a LEFT JOIN t b ON a.i=b.i AND b.n IS NULL WHERE b.i IS NULL ORDER BY 1;
+----
+1
+3
+
+// ---- test/optimizer/pushdown/join_filter_pushdown.test:31-44  (uses: path:filter, path:join, path:optimizer)
+statement ok
+CREATE TABLE jfpp_comment AS SELECT (i + 1000)::BIGINT AS messageid FROM range(1, 1001) t(i);
+
+query II
+EXPLAIN ANALYZE
+WITH limited(label, messageid) AS MATERIALIZED (
+	VALUES ('Post', 11::BIGINT), ('Post', 101::BIGINT), ('Comment', 1503::BIGINT), ('Comment', 1907::BIGINT)
+)
+SELECT COUNT(*)
+FROM limited l
+JOIN (
+	SELECT 'Post' AS label, messageid FROM jfpp_post
+	UNION ALL
+	SELECT 'Comment' AS label, messageid FROM jfpp_comment
+) x ON x.label = l.label AND x.messageid = l.messageid;
+----
+analyzed_plan	<REGEX>:.*Dynamic Filters:.*messageid IN.*
+
+// ---- test/optimizer/pushdown/join_filter_pushdown.test:46-58  (uses: path:filter, path:join, path:optimizer)
+statement ok
+CREATE TABLE jfpp_comment AS SELECT (i + 1000)::BIGINT AS messageid FROM range(1, 1001) t(i);
+
+query I
+WITH limited(label, messageid) AS MATERIALIZED (
+	VALUES ('Post', 11::BIGINT), ('Post', 101::BIGINT), ('Comment', 1503::BIGINT), ('Comment', 1907::BIGINT)
+)
+SELECT COUNT(*)
+FROM limited l
+JOIN (
+	SELECT 'Post' AS label, messageid FROM jfpp_post
+	UNION ALL
+	SELECT 'Comment' AS label, messageid FROM jfpp_comment
+) x ON x.label = l.label AND x.messageid = l.messageid;
+----
+4
+
+// ---- test/api/serialized_plans/test_plan_serialization_bwc.cpp:102-141  (uses: Optimize)
+TEST_CASE("Generate specific serialized plans", "[.][serialization]") {
+	auto cases = std::getenv("GEN_PLAN_CASES");
+	if (cases == nullptr) {
+		return;
+	}
+	DuckDB db;
+
+	auto &fs = db.GetFileSystem();
+	auto dir_location = get_full_file_name("cases");
+
+	for (auto &name : StringUtil::Split(string(cases), ',')) {
+		auto statements = read_case_statements(fs.JoinPath(dir_location, name + ".sql"));
+		REQUIRE(!statements.empty());
+
+		Connection con(db);
+		con.BeginTransaction();
+		for (idx_t i = 0; i < statements.size() - 1; i++) {
+			REQUIRE_NO_FAIL(con.Query(statements[i]));
+		}
+
+		Parser p(*con.context);
+		p.ParseQuery(statements.back());
+		Planner planner(*con.context);
+		planner.CreatePlan(std::move(p.statements[0]));
+		auto plan = std::move(planner.plan);
+		if (StringUtil::StartsWith(name, "optimized_")) {
+			Optimizer optimizer(*planner.binder, *con.context);
+			plan = optimizer.Optimize(std::move(plan));
+		}
+
+		BufferedFileWriter target(fs, fs.JoinPath(dir_location, name + ".bin"));
+		BinarySerializer serializer(target);
+		serializer.Begin();
+		plan->Serialize(serializer);
+		serializer.End();
+		target.Sync();
+
+		con.Rollback();
+	}
+}
+
+// ---- test/api/serialized_plans/test_plan_serialization_bwc.cpp:205-229  (uses: Optimize)
+		for (idx_t i = 0; i < statements.size() - 1; i++) {
+			REQUIRE_NO_FAIL(con.Query(statements[i]));
+		}
+
+		// Now execute the original statement as well and compare results
+		Parser p(*con.context);
+		p.ParseQuery(target_stmt);
+		Planner planner(*con.context);
+		planner.CreatePlan(std::move(p.statements[0]));
+		auto expected_plan = std::move(planner.plan);
+		if (StringUtil::StartsWith(fs.ExtractName(bin_file), "optimized_")) {
+			Optimizer optimizer(*planner.binder, *con.context);
+			expected_plan = optimizer.Optimize(std::move(expected_plan));
+		}
+		expected_plan->ResolveOperatorTypes();
+		auto expected_results = con.Query(target_stmt);
+		REQUIRE_NO_FAIL(*expected_results);
+
+		// ignore names
+		if (!deserialized_results->Equals(*expected_results, false)) {
+			fprintf(stderr, "-----------------------------------\n");
+			fprintf(stderr, "Deserialized result does not match!\n");
+			fprintf(stderr, "-----------------------------------\n");
+			fprintf(stderr, "Query: %s\n", target_stmt.c_str());
+			fprintf(stderr, "-------------Deserialized----------\n");
+
+// ---- test/api/test_api.cpp:945-968  (uses: Optimize)
+TEST_CASE("Test executing an optimized plan with a flipped delim join", "[api]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE integers(i INTEGER)"));
+	REQUIRE_NO_FAIL(con.Query("INSERT INTO integers VALUES (1), (2), (3), (NULL)"));
+
+	REQUIRE_NO_FAIL(con.Query("SET delim_join_as_cte = false"));
+	con.BeginTransaction();
+	Parser parser(*con.context);
+	parser.ParseQuery(
+	    "SELECT a.i, b.i, x FROM integers a, integers b JOIN LATERAL (VALUES (a.i)) ss(x) ON (true) ORDER BY ALL");
+	Planner planner(*con.context);
+	planner.CreatePlan(std::move(parser.statements[0]));
+	Optimizer optimizer(*planner.binder, *con.context);
+	auto plan = optimizer.Optimize(std::move(planner.plan));
+	con.Commit();
+	REQUIRE(HasFlippedDelimJoin(*plan));
+	REQUIRE_NO_FAIL(con.Query("SET delim_join_as_cte = true"));
+
+	REQUIRE_NO_FAIL(con.Query("PRAGMA disable_optimizer"));
+	auto result = con.Query(make_uniq<LogicalPlanStatement>(std::move(plan)));
+	REQUIRE_NO_FAIL(*result);
+	REQUIRE(result->RowCount() == 16);
+}
+
+# Task
+Write 20 test programs for this pull request. Return JSON with a "tests" array; each item has "name" (short snake_case), "intent" (one sentence: what behavior it probes) and "code" (the complete C++ program).

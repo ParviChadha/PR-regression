@@ -1,0 +1,337 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28904: Fix INTERNAL error in batched COPY with ROW_GROUP_SIZE_BYTES but no ROW_GROUP_SIZE
+
+## Description
+A batched `COPY ... TO` given `ROW_GROUP_SIZE_BYTES` without `ROW_GROUP_SIZE` fails:
+
+```sql
+SET threads=2;
+CREATE TABLE t AS FROM range(1000000);
+COPY t TO 'out.csv' (ROW_GROUP_SIZE_BYTES '256KB');
+-- INTERNAL Error: Attempting to get the index of an optional_idx that is not set
+```
+
+`CorrectSizeForBatch` calls `batch_size.GetIndex()` without checking that a row target is set. It is
+reached for the leftover batch of a non-final repartition, so the error depends on timing: the
+query above failed on every run at 2 threads here (tested on Linux x86_64; Apple ARM64).
+
+With no row target, the byte target now decides, through `CopyFunctionBatchAnalyzer::IsAcceptable()`,
+as it does elsewhere. The new test
+(`test/sql/copy/csv/batched_write/batch_csv_row_group_size_bytes.test`) fails before the fix and
+passes after.
+
+## Demonstration
+
+OSX using a fresh install of v2.0:
+
+```bash
+(base) 13:01:00 (dtmcdonald@when):~$ md5 /Users/dtmcdonald/.duckdb/cli/latest/duckdb
+MD5 (/Users/dtmcdonald/.duckdb/cli/latest/duckdb) = b2fdfbcc753c7ad59e812516b4bb0c8a
+(base) 13:01:03 (dtmcdonald@when):~$ /Users/dtmcdonald/.duckdb/cli/latest/duckdb
+DuckDB v2.0.0 (Cyanoptera)
+Enter ".help" for usage hints.
+memory D SET threads=2;
+memory D CREATE TABLE t AS FROM range(1000000);
+memory D COPY t TO 'out.csv' (ROW_GROUP_SIZE_BYTES '256KB');
+INTERNAL Error:
+Attempting to get the index of an optional_idx that is not set
+
+Stack Trace:
+
+0        duckdb::Exception::ToJSON(duckdb::ExceptionType, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>> const&) + 48
+1        duckdb::optional_idx::ThrowNotSet() + 112
+2        duckdb::PhysicalBatchCopyToFile::RepartitionBatches(duckdb::ClientContext&, duckdb::GlobalSinkState&, unsigned long long, bool) const + 3000
+3        duckdb::PhysicalBatchCopyToFile::AddLocalBatch(duckdb::ClientContext&, duckdb::GlobalSinkState&, duckdb::LocalSinkState&) const + 184
+4        duckdb::PhysicalBatchCopyToFile::NextBatch(duckdb::ExecutionContext&, duckdb::OperatorSinkNextBatchInput&) const + 44
+5        duckdb::PipelineExecutor::NextBatch(duckdb::OperatorPartitionData, bool, duckdb::optional_idx) + 372
+6        duckdb::PipelineExecutor::NextBatch(duckdb::DataChunk&, duckdb::PipelineExecutor::SourceFetchResult const&) + 392
+7        duckdb::PipelineExecutor::Execute(unsigned long long) + 492
+8        duckdb::PipelineTask::ExecuteTask(duckdb::TaskExecutionMode) + 324
+9        duckdb::ExecutorTask::Execute(duckdb::TaskExecutionMode) + 240
+10       duckdb::TaskScheduler::TryDequeueAndProcessTask(duckdb::DBConfig const&, duckdb::TaskSchedulerQueue&, duckdb::ConsumerToken&, duckdb::shared_ptr<duckdb::Task, true>&) + 120
+11       duckdb::TaskScheduler::ExecuteForever(std::__1::atomic<bool>*, duckdb::TaskSchedulerType) + 500
+12       void* std::__1::__thread_proxy[abi:ne200100]<std::__1::tuple<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct>>, void (*)(duckdb::TaskScheduler*, std::__1::atomic<bool>*, duckdb::TaskSchedulerType), duckdb::TaskScheduler*, std::__1::atomic<bool>*, duckdb::TaskSchedulerType>>(void*) + 60
+13       _pthread_start + 136
+14       thread_start + 8
+
+This error signals an assertion failure within DuckDB. This usually occurs due to unexpected conditions or errors in the program's logic.
+For more information, see https://duckdb.org/docs/current/dev/internal_errors
+```
+
+Linux x86_64, fresh build of `v2.0-cyanoptera` from source:
+
+```bash
+(base) 13:07:05 (dtmcdonald@teedee):duckdb@v2.0-cyanoptera$ ./build/debug/duckdb
+DuckDB v2.0.0-dev89659 (Development Version, 0dac66f208)
+Enter ".help" for usage hints.
+memory D SET threads=2;
+memory D CREATE TABLE t AS FROM range(1000000);
+memory D COPY t TO 'out.csv' (ROW_GROUP_SIZE_BYTES '256KB');
+INTERNAL Error:
+Attempting to get the index of an optional_idx that is not set
+
+Stack Trace:
+
+./build/debug/duckdb(+0x2b6576fd) [0x55a43bb906fd]
+./build/debug/duckdb(+0x2b65708d) [0x55a43bb9008d]
+./build/debug/duckdb(+0x2
+[... truncated, 1704 more characters]
+
+## Commit message
+A batched `COPY ... TO` given `ROW_GROUP_SIZE_BYTES` without
+`ROW_GROUP_SIZE` fails:
+
+```sql
+SET threads=2;
+CREATE TABLE t AS FROM range(1000000);
+COPY t TO 'out.csv' (ROW_GROUP_SIZE_BYTES '256KB');
+-- INTERNAL Error: Attempting to get the index of an optional_idx that is not set
+```
+
+`CorrectSizeForBatch` calls `batch_size.GetIndex()` without checking
+that a row target is set. It is
+reached for the leftover batch of a non-final repartition, so the error
+depends on timing: the
+query above failed on every run at 2 threads here (tested on Linux
+x86_64; Apple ARM64).
+
+With no row target, the byte target now decides, through
+`CopyFunctionBatchAnalyzer::IsAcceptable()`,
+as it does elsewhere. The new test
+(`test/sql/copy/csv/batched_write/batch_csv_row_group_size_bytes.test`)
+fails before the fix and
+passes after.
+
+## Demonstration
+
+OSX using a fresh install of v2.0:
+
+```bash
+(base) 13:01:00 (dtmcdonald@when):~$ md5 /Users/dtmcdonald/.duckdb/cli/latest/duckdb
+MD5 (/Users/dtmcdonald/.duckdb/cli/latest/duckdb) = b2fdfbcc753c7ad59e812516b4bb0c8a
+(base) 13:01:03 (dtmcdonald@when):~$ /Users/dtmcdonald/.duckdb/cli/latest/duckdb
+DuckDB v2.0.0 (Cyanoptera)
+Enter ".help" for usage hints.
+memory D SET threads=2;
+memory D CREATE TABLE t AS FROM range(1000000);
+memory D COPY t TO 'out.csv' (ROW_GROUP_SIZE_BYTES '256KB');
+INTERNAL Error:
+Attempting to get the index of an optional_idx that is not set
+
+Stack Trace:
+
+0        duckdb::Exception::ToJSON(duckdb::ExceptionType, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>> const&) + 48
+1        duckdb::optional_idx::ThrowNotSet() + 112
+2        duckdb::PhysicalBatchCopyToFile::RepartitionBatches(duckdb::ClientContext&, duckdb::GlobalSinkState&, unsigned long long, bool) const + 3000
+3        duckdb::PhysicalBatchCopyToFile::AddLocalBatch(duckdb::ClientContext&, duckdb::GlobalSinkState&, duckdb::LocalSinkState&) const + 184
+4        duckdb::PhysicalBatchCopyToFile::NextBatch(duckdb::ExecutionContext&, du
+[... truncated, 3704 more characters]
+
+## Discussion before merge
+- Mytherin: Thanks!
+
+## Changed functions (from changes.py)
+- duckdb::CorrectSizeForBatch(const ColumnDataCollection &, const optional_idx &, const optional_idx &) (private); reached from the public API through: duckdb::PhysicalBatchCopyToFile::RepartitionBatches(ClientContext &, GlobalSinkState &, idx_t, bool)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/execution/operator/persistent/physical_batch_copy_to_file.cpp b/src/execution/operator/persistent/physical_batch_copy_to_file.cpp
+index d8971bddf8a..03ca1f7db6a 100644
+--- a/src/execution/operator/persistent/physical_batch_copy_to_file.cpp
++++ b/src/execution/operator/persistent/physical_batch_copy_to_file.cpp
+@@ -422,6 +422,10 @@ void PhysicalBatchCopyToFile::AddRawBatchData(ClientContext &context, GlobalSink
+ 
+ static bool CorrectSizeForBatch(const ColumnDataCollection &batch, const optional_idx &batch_size,
+                                 const optional_idx &batch_size_bytes) {
++	if (!batch_size.IsValid()) {
++		// no row target (only ROW_GROUP_SIZE_BYTES): the byte target alone decides
++		return CopyFunctionBatchAnalyzer(batch, batch_size, batch_size_bytes).IsAcceptable();
++	}
+ 	if (batch_size.GetIndex() == 0) {
+ 		// a batch size of 0 indicates we are happy with any batch size
+ 		return true;
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit ea2dd0a54 that use the changed code.
+// Names searched (test lines using each): RepartitionBatches (0), CorrectSizeForBatch (0), ROW_GROUP_SIZE_BYTES (0), ROW_GROUP_SIZE (94)
+
+// ---- test/optimizer/eager_aggregate_execution.test:11-12  (uses: ROW_GROUP_SIZE)
+statement ok
+ATTACH '{TEST_DIR}/eager_agg.duckdb' AS db (ROW_GROUP_SIZE 2048)
+
+// ---- test/optimizer/eager_aggregate_execution.test:30-31  (uses: ROW_GROUP_SIZE)
+statement ok
+ATTACH '{TEST_DIR}/eager_agg.duckdb' AS db (ROW_GROUP_SIZE 2048)
+
+// ---- test/optimizer/partial_aggregate_precomputation.test:10-11  (uses: ROW_GROUP_SIZE)
+statement ok
+ATTACH '{TEST_DIR}/partial_agg.duckdb' AS db (ROW_GROUP_SIZE 2048)
+
+// ---- test/optimizer/partial_aggregate_precomputation.test:30-31  (uses: ROW_GROUP_SIZE)
+statement ok
+ATTACH '{TEST_DIR}/partial_agg.duckdb' AS db (ROW_GROUP_SIZE 2048)
+
+// ---- test/optimizer/statistics/statistics_filter_pruning.test:357-359  (uses: ROW_GROUP_SIZE)
+# struct_pack always constructs a non-NULL parent, even when a child is NULL.
+statement ok
+ATTACH '{TEST_DIR}/struct_pack_pruning.duckdb' AS struct_pack_db (ROW_GROUP_SIZE 2048)
+
+// ---- test/optimizer/statistics/statistics_numeric_comparison_pruning.test:5-6  (uses: ROW_GROUP_SIZE)
+statement ok
+ATTACH '{TEST_DIR}/numeric_comparison.duckdb' AS db (ROW_GROUP_SIZE 2048);
+
+// ---- test/optimizer/statistics/statistics_try_cast.test:62-63  (uses: ROW_GROUP_SIZE)
+statement ok
+ATTACH '{TEST_DIR}/cast_null_pruning.duckdb' AS rg (ROW_GROUP_SIZE 2048);
+
+// ---- test/optimizer/statistics/statistics_unsigned_arithmetic_pruning.test:5-6  (uses: ROW_GROUP_SIZE)
+statement ok
+ATTACH '{TEST_DIR}/uint_arith_pruning.duckdb' AS db (ROW_GROUP_SIZE 2048);
+
+// ---- test/sql/attach/attach_database_options.test:5-7  (uses: ROW_GROUP_SIZE)
+# attach a new database
+statement ok
+ATTACH DATABASE ':memory:' AS new_database (BLOCK_SIZE 262144, ROW_GROUP_SIZE 2048);
+
+// ---- test/sql/attach/attach_database_options.test:14-17  (uses: ROW_GROUP_SIZE)
+query I
+SELECT options['row_group_size'] from duckdb_databases() where database_name = 'new_database';
+----
+2048
+
+// ---- test/sql/attach/attach_row_group_size.test:5-8  (uses: ROW_GROUP_SIZE)
+statement error
+ATTACH '{TEST_DIR}/attach_row_group_size.db' AS db1 (STORAGE_VERSION 'v1.0.0', ROW_GROUP_SIZE 245760);
+----
+Explicitly specify a newer storage version when creating the database to enable larger row groups
+
+// ---- test/sql/attach/attach_row_group_size.test:20-21  (uses: ROW_GROUP_SIZE)
+statement ok
+ATTACH '{TEST_DIR}/attach_row_group_size.db' AS db1 (STORAGE_VERSION 'v1.2.0', ROW_GROUP_SIZE 245760);
+
+// ---- test/sql/attach/attach_row_group_size_decreasing.test:5-6  (uses: ROW_GROUP_SIZE)
+statement ok
+ATTACH '{TEST_DIR}/attach_row_group_size_decreasing.db' as test (ROW_GROUP_SIZE 4096);
+
+// ---- test/sql/attach/attach_row_group_size_decreasing.test:22-24  (uses: ROW_GROUP_SIZE)
+# Now we re-attach, but with a smaller row group size
+statement ok
+ATTACH '{TEST_DIR}/attach_row_group_size_decreasing.db' as test (ROW_GROUP_SIZE 2048);
+
+// ---- test/sql/function/array/array_inner_product.test:62-64  (uses: ROW_GROUP_SIZE)
+# Strict binary array functions are NULL when either parent array is NULL.
+statement ok
+ATTACH '{TEST_DIR}/array_fold_validity.duckdb' AS array_fold_db (ROW_GROUP_SIZE 2048)
+
+// ---- test/sql/function/list/flatten.test:160-162  (uses: ROW_GROUP_SIZE)
+statement ok
+CREATE TABLE lists AS SELECT i % 4 i, list(j ORDER BY rowid) j FROM nums GROUP BY i
+
+# Output validity follows the outer list, not its inner lists.
+statement ok
+ATTACH '{TEST_DIR}/flatten_validity.duckdb' AS flatten_db (ROW_GROUP_SIZE 2048)
+
+// ---- test/sql/function/string/regex_extract_dictionary.test:5-6  (uses: ROW_GROUP_SIZE)
+statement ok
+ATTACH '{TEST_DIR}/regex_extract_dictionary.db' AS regex_db (ROW_GROUP_SIZE 2048)
+
+// ---- test/sql/join/inner/test_prefix_range_filter_allnull_pruning.test:5-6  (uses: ROW_GROUP_SIZE)
+statement ok
+ATTACH '{TEST_DIR}/prf_allnull_pruning.duckdb' AS prf_allnull (ROW_GROUP_SIZE 2048);
+
+// ---- test/sql/join/inner/test_prefix_range_filter_pushdown.test:365-366  (uses: ROW_GROUP_SIZE)
+statement ok
+ATTACH ':memory:' AS prf_row_group_bug (ROW_GROUP_SIZE 2);
+
+// ---- test/sql/join/inner/test_prefix_range_filter_pushdown_strinline.test:165-166  (uses: ROW_GROUP_SIZE)
+statement ok
+ATTACH '{TEST_DIR}/prf_string_nul_stats.db' AS prf_string_nul_stats (ROW_GROUP_SIZE 2048);
+
+// ---- test/sql/optimizer/aggregate_stats_propagation.test:5-6  (uses: ROW_GROUP_SIZE)
+statement ok
+ATTACH '{TEST_DIR}/aggregate_stats_prune.duckdb' AS db (ROW_GROUP_SIZE 2048);
+
+// ---- test/sql/optimizer/array_extract_row_group_pruning.test:5-6  (uses: ROW_GROUP_SIZE)
+statement ok
+ATTACH '{TEST_DIR}/array_extract_row_group_pruning.duckdb' AS db (ROW_GROUP_SIZE 2048);
+
+// ---- test/sql/optimizer/barrier_row_group_pruning.test:5-6  (uses: ROW_GROUP_SIZE)
+statement ok
+ATTACH '{TEST_DIR}/barrier_row_group_pruning.duckdb' AS db (ROW_GROUP_SIZE 2048);
+
+// ---- test/sql/optimizer/bool_ref_row_group_pruning.test:5-6  (uses: ROW_GROUP_SIZE)
+statement ok
+ATTACH '{TEST_DIR}/bool_ref_pruning.duckdb' AS db (ROW_GROUP_SIZE 2048);
+
+// ---- test/sql/optimizer/boolean_row_group_pruning.test:5-6  (uses: ROW_GROUP_SIZE)
+statement ok
+ATTACH '{TEST_DIR}/bool_prune.duckdb' AS db (ROW_GROUP_SIZE 2048);
+
+// ---- test/sql/optimizer/boolean_wrapper_pushdown.test:7-8  (uses: ROW_GROUP_SIZE)
+statement ok
+ATTACH '{TEST_DIR}/boolean_wrapper_pushdown.duckdb' AS db (ROW_GROUP_SIZE 2048);
+
+// ---- test/sql/optimizer/case_zonemap_pruning.test:5-6  (uses: ROW_GROUP_SIZE)
+statement ok
+ATTACH '{TEST_DIR}/case_zonemap_pruning.duckdb' AS db (ROW_GROUP_SIZE 2048);
+
+// ---- test/sql/optimizer/coalesce_zonemap_pruning.test:5-6  (uses: ROW_GROUP_SIZE)
+statement ok
+ATTACH '{TEST_DIR}/coalesce_zonemap_pruning.duckdb' AS db (ROW_GROUP_SIZE 2048);
+
+// ---- test/sql/optimizer/constant_function_zonemap_pruning.test:5-6  (uses: ROW_GROUP_SIZE)
+statement ok
+ATTACH '{TEST_DIR}/constant_function_pruning.duckdb' AS const_db (ROW_GROUP_SIZE 2048);
+
+// ---- test/sql/optimizer/contains_row_group_pruning.test:5-6  (uses: ROW_GROUP_SIZE)
+statement ok
+ATTACH '{TEST_DIR}/contains_prune.duckdb' AS db (ROW_GROUP_SIZE 2048);
+
+// ---- test/sql/optimizer/cross_column_expression_stats_pruning.test:5-6  (uses: ROW_GROUP_SIZE)
+statement ok
+ATTACH '{TEST_DIR}/cross_column_or_stats_pruning.duckdb' AS rg (ROW_GROUP_SIZE 2048);
+
+# Task
+Write 20 test programs for this pull request. Return JSON with a "tests" array; each item has "name" (short snake_case), "intent" (one sentence: what behavior it probes) and "code" (the complete C++ program).

@@ -1,0 +1,810 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28887: Reject unknown extension ABI types without invalidating the database
+
+## Description
+Fixes #28439.
+
+Loading or installing an extension with an unknown ABI type raised an internal error and invalidated the database, causing subsequent queries on all connections to fail.
+
+Return a metadata validation message instead, allowing LOAD and INSTALL to report their existing Invalid Input and IO errors while keeping the database usable. Escape the ABI value consistently with other metadata diagnostics.
+
+Validation:
+- Reldebug shell and shared library build succeeded.
+- Six reproduction cases passed against the rebuilt local library: LOAD and INSTALL with CPP, BOGUS, and an ABI containing a quote.
+- Verified both connections remain usable after each error and stored data remains accessible after reopening.
+
+## Commit message
+Fixes #28439.
+
+Loading or installing an extension with an unknown ABI type raised an
+internal error and invalidated the database, causing subsequent queries
+on all connections to fail.
+
+Return a metadata validation message instead, allowing LOAD and INSTALL
+to report their existing Invalid Input and IO errors while keeping the
+database usable. Escape the ABI value consistently with other metadata
+diagnostics.
+
+Validation:
+- Reldebug shell and shared library build succeeded.
+- Six reproduction cases passed against the rebuilt local library: LOAD
+and INSTALL with CPP, BOGUS, and an ABI containing a quote.
+- Verified both connections remain usable after each error and stored
+data remains accessible after reopening.
+
+## Linked issue #28439: LOAD / INSTALL of a file whose extension footer has an unknown ABI type raises an INTERNAL error and invalidates database
+### What happens?
+
+ An extension file ends with a footer of metadata. If the ABI type field holds an unknown type like `BOGUS`, `LOAD` and  `INSTALL` raise `INTERNAL Error: Unknown ABI type for extension: 'BOGUS'.` After that, every query, on every connection, fails with `FATAL Error: Failed: database has been invalidated because of a previous fatal error` until every connection is closed and the database id opened again.
+Every other footer problem gives an `Invalid Input` (`LOAD`) or `IO` (`INSTALL`) error, and the database stays usable.
+
+
+
+### To Reproduce
+
+
+
+```python
+# Footer layout: https://github.com/duckdb/duckdb/blob/c3dc01af116ce439464d582448b9c4d8dc412aec/src/main/extension/extension_load.cpp#L365-L424
+import os
+import tempfile
+
+import duckdb
+
+
+def footer(abi_type):
+    fields = ["4", "", "", "", abi_type, "", "", ""]
+    return b"".join(f.encode().ljust(32, b"\0") for f in reversed(fields)) + b"\0" * 256
+
+
+def check(label, con, sql):
+    try:
+        con.execute(sql).fetchall()
+        print(f"  {label:<29} ok")
+    except duckdb.Error as e:
+        print(f"  {label:<29} {type(e).__name__}: {str(e).splitlines()[0].split('. ')[0][:110]}")
+
+
+def run(abi_type, statement):
+    os.chdir(tempfile.mkdtemp())
+    with open("test.duckdb_extension", "wb") as f:
+        f.write(footer(abi_type))
+    con = duckdb.connect("test.duckdb")
+    con.execute("CREATE TABLE t AS SELECT 42 AS x")
+    other = con.cursor()
+    print(f"ABI type {abi_type!r}:")
+    check(statement, con, f"{statement} 'test.duckdb_extension'")
+    check("SELECT 42", con, "SELECT 42")
+    check("SELECT 42 (other connection)", other, "SELECT 42")
+    con.close()  # also closes the cursor
+    con = duckdb.connect("test.duckdb")
+    check("SELECT x FROM t (reopened)", con, "SELECT x FROM t")
+    con.close()
+
+
+print(duckdb.__version__)
+for statement in ("LOAD", "INSTALL"):
+    run("CPP", statement)  # control: a version mismatch
+    run("BOGUS", statement)
+```
+
+It needs only the `duckdb` package. I ran 
+[... truncated, 3831 more characters]
+
+## Discussion before merge
+- Mytherin: Thanks!
+
+## Changed functions (from changes.py)
+- duckdb::ParsedExtensionMetaData::GetInvalidMetadataError() (public)
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/main/extension.cpp b/src/main/extension.cpp
+index 0594ab3882e..fedae9d9a74 100644
+--- a/src/main/extension.cpp
++++ b/src/main/extension.cpp
+@@ -92,7 +92,7 @@ string ParsedExtensionMetaData::GetInvalidMetadataError() {
+ 			                       duckdb_capi_version, major, max_minor, max_patch);
+ 		}
+ 	} else {
+-		throw InternalException("Unknown ABI type for extension: '%s'", extension_abi_metadata);
++		return StringUtil::Format("Unknown ABI type for extension: '%s'", PrettyPrintString(extension_abi_metadata));
+ 	}
+ 
+ 	if (engine_platform != platform) {
+```
+
+## Existing upstream tests that call the changed code (for style and API usage)
+// Upstream tests at the PR's parent commit 0df17a77c that use the changed code.
+// Names searched (test lines using each): GetInvalidMetadataError (5)
+
+// ---- test/api/capi/v2/test_capi_v2_extension_footer.cpp:26-45  (uses: GetInvalidMetadataError)
+TEST_CASE("V2: an extension loads only when pinned to this DuckDB version", "[capi_v2]") {
+	auto pinned = FooterFor(ExtensionABIType::C_STRUCT_UNSTABLE, ExtensionHelper::GetVersionDirectoryName());
+	REQUIRE(pinned.GetInvalidMetadataError() == "");
+
+	auto other_build = FooterFor(ExtensionABIType::C_STRUCT_UNSTABLE, "v0.0.0-not-this-build");
+	REQUIRE(StringUtil::Contains(other_build.GetInvalidMetadataError(), "built specifically for DuckDB version"));
+
+	for (auto version : {"v2.0.0", "v2.0.1", "v2.9.0"}) {
+		auto versioned = FooterFor(ExtensionABIType::C_STRUCT, version);
+		auto error = versioned.GetInvalidMetadataError();
+		REQUIRE(StringUtil::Contains(error, "the V2 C API has no stable surface yet"));
+		REQUIRE(!StringUtil::Contains(error, "and lower"));
+	}
+
+	auto v1 = FooterFor(ExtensionABIType::C_STRUCT, "v1.2.0");
+	REQUIRE(v1.GetInvalidMetadataError() == "");
+
+	auto v3 = FooterFor(ExtensionABIType::C_STRUCT, "v3.0.0");
+	REQUIRE(StringUtil::Contains(v3.GetInvalidMetadataError(), "we can only load extensions built for DuckDB C API"));
+}
+
+# Programs to repair
+
+## gen_01.cpp (compile)
+Intent: Probes LOAD statement behavior with an unknown ABI type in the extension metadata footer.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_01.cpp:43:69: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+#include <fstream>
+#include <vector>
+#include <string>
+
+static std::vector<char> MakeFooter(const std::string &abi_type) {
+	std::vector<std::string> fields = {"4", "", "", "", abi_type, "", "", ""};
+	std::vector<char> footer;
+	footer.reserve(512);
+	for (auto it = fields.rbegin(); it != fields.rend(); ++it) {
+		std::string padded = *it;
+		padded.resize(32, '\0');
+		footer.insert(footer.end(), padded.begin(), padded.end());
+	}
+	std::vector<char> padding(256, '\0');
+	footer.insert(footer.end(), padding.begin(), padding.end());
+	return footer;
+}
+
+int main() {
+	std::string filename = "bogus_abi.duckdb_extension";
+	{
+		std::ofstream f(filename, std::ios::binary);
+		auto footer = MakeFooter("BOGUS_ABI_TYPE");
+		f.write(footer.data(), footer.size());
+	}
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto res = con.Query("LOAD '" + filename + "'");
+		if (res->HasError()) {
+			std::cout << "LOAD_ERROR: " << res->GetError() << std::endl;
+		} else {
+			std::cout << "LOAD_SUCCESS" << std::endl;
+		}
+		auto res2 = con.Query("SELECT 42");
+		if (res2->HasError()) {
+			std::cout << "SUB_QUERY_ERROR: " << res2->GetError() << std::endl;
+		} else {
+			std::cout << "SUB_QUERY_SUCCESS: " << res2->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "EXCEPTION: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_02.cpp (compile)
+Intent: Probes INSTALL statement behavior with an unknown ABI type in the extension metadata footer.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_02.cpp:43:69: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+#include <fstream>
+#include <vector>
+#include <string>
+
+static std::vector<char> MakeFooter(const std::string &abi_type) {
+	std::vector<std::string> fields = {"4", "", "", "", abi_type, "", "", ""};
+	std::vector<char> footer;
+	footer.reserve(512);
+	for (auto it = fields.rbegin(); it != fields.rend(); ++it) {
+		std::string padded = *it;
+		padded.resize(32, '\0');
+		footer.insert(footer.end(), padded.begin(), padded.end());
+	}
+	std::vector<char> padding(256, '\0');
+	footer.insert(footer.end(), padding.begin(), padding.end());
+	return footer;
+}
+
+int main() {
+	std::string filename = "bogus_abi_install.duckdb_extension";
+	{
+		std::ofstream f(filename, std::ios::binary);
+		auto footer = MakeFooter("TOTALLY_UNKNOWN");
+		f.write(footer.data(), footer.size());
+	}
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto res = con.Query("INSTALL '" + filename + "'");
+		if (res->HasError()) {
+			std::cout << "INSTALL_ERROR: " << res->GetError() << std::endl;
+		} else {
+			std::cout << "INSTALL_SUCCESS" << std::endl;
+		}
+		auto res2 = con.Query("SELECT 100");
+		if (res2->HasError()) {
+			std::cout << "SUB_QUERY_ERROR: " << res2->GetError() << std::endl;
+		} else {
+			std::cout << "SUB_QUERY_SUCCESS: " << res2->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "EXCEPTION: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_03.cpp (compile)
+Intent: Ensures secondary connections remain fully functional after an unknown ABI error on the primary connection.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_03.cpp:44:66: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+#include <fstream>
+#include <vector>
+#include <string>
+
+static std::vector<char> MakeFooter(const std::string &abi_type) {
+	std::vector<std::string> fields = {"4", "", "", "", abi_type, "", "", ""};
+	std::vector<char> footer;
+	footer.reserve(512);
+	for (auto it = fields.rbegin(); it != fields.rend(); ++it) {
+		std::string padded = *it;
+		padded.resize(32, '\0');
+		footer.insert(footer.end(), padded.begin(), padded.end());
+	}
+	std::vector<char> padding(256, '\0');
+	footer.insert(footer.end(), padding.begin(), padding.end());
+	return footer;
+}
+
+int main() {
+	std::string filename = "multi_conn.duckdb_extension";
+	{
+		std::ofstream f(filename, std::ios::binary);
+		auto footer = MakeFooter("ANOTHER_BOGUS");
+		f.write(footer.data(), footer.size());
+	}
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con1(db);
+		duckdb::Connection con2(db);
+		
+		con1.Query("CREATE TABLE items AS SELECT 99 AS val");
+		
+		auto res1 = con1.Query("LOAD '" + filename + "'");
+		std::cout << "CON1_LOAD_ERR: " << (res1->HasError() ? res1->GetError() : "NONE") << std::endl;
+		
+		auto res2 = con2.Query("SELECT val FROM items ORDER BY val");
+		if (res2->HasError()) {
+			std::cout << "CON2_QUERY_ERR: " << res2->GetError() << std::endl;
+		} else {
+			std::cout << "CON2_QUERY_VAL: " << res2->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "EXCEPTION: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_07.cpp (compile)
+Intent: Probes sequence of loading multiple files with mixed unknown ABI types on the same connection.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_07.cpp:39:58: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+#include <fstream>
+#include <vector>
+#include <string>
+
+static std::vector<char> MakeFooter(const std::string &abi_type) {
+	std::vector<std::string> fields = {"4", "", "", "", abi_type, "", "", ""};
+	std::vector<char> footer;
+	footer.reserve(512);
+	for (auto it = fields.rbegin(); it != fields.rend(); ++it) {
+		std::string padded = *it;
+		padded.resize(32, '\0');
+		footer.insert(footer.end(), padded.begin(), padded.end());
+	}
+	std::vector<char> padding(256, '\0');
+	footer.insert(footer.end(), padding.begin(), padding.end());
+	return footer;
+}
+
+int main() {
+	std::vector<std::string> abis = {"ALPHA_BOGUS", "BETA_BOGUS", "GAMMA_BOGUS"};
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		for (size_t i = 0; i < abis.size(); ++i) {
+			std::string fname = "ext_" + std::to_string(i) + ".duckdb_extension";
+			{
+				std::ofstream f(fname, std::ios::binary);
+				auto footer = MakeFooter(abis[i]);
+				f.write(footer.data(), footer.size());
+			}
+			auto res = con.Query("LOAD '" + fname + "'");
+			std::cout << abis[i] << "_ERR: " << (res->HasError() ? res->GetError() : "NONE") << std::endl;
+		}
+		auto final_res = con.Query("SELECT 123");
+		std::cout << "FINAL_VAL: " << final_res->GetValue(0, 0).ToString() << std::endl;
+	} catch (const std::exception &e) {
+		std::cout << "EXCEPTION: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_10.cpp (compile)
+Intent: Probes alternating LOAD and INSTALL statements on files with unknown ABI types.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_10.cpp:38:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+#include <fstream>
+#include <vector>
+#include <string>
+
+static std::vector<char> MakeFooter(const std::string &abi_type) {
+	std::vector<std::string> fields = {"4", "", "", "", abi_type, "", "", ""};
+	std::vector<char> footer;
+	footer.reserve(512);
+	for (auto it = fields.rbegin(); it != fields.rend(); ++it) {
+		std::string padded = *it;
+		padded.resize(32, '\0');
+		footer.insert(footer.end(), padded.begin(), padded.end());
+	}
+	std::vector<char> padding(256, '\0');
+	footer.insert(footer.end(), padding.begin(), padding.end());
+	return footer;
+}
+
+int main() {
+	std::string filename = "combo_abi.duckdb_extension";
+	{
+		std::ofstream f(filename, std::ios::binary);
+		auto footer = MakeFooter("MIXED_ABI");
+		f.write(footer.data(), footer.size());
+	}
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto r1 = con.Query("LOAD '" + filename + "'");
+		std::cout << "LOAD_ERR: " << (r1->HasError() ? r1->GetError() : "NONE") << std::endl;
+		auto r2 = con.Query("INSTALL '" + filename + "'");
+		std::cout << "INSTALL_ERR: " << (r2->HasError() ? r2->GetError() : "NONE") << std::endl;
+		auto r3 = con.Query("SELECT 777");
+		std::cout << "QUERY_VAL: " << r3->GetValue(0, 0).ToString() << std::endl;
+	} catch (const std::exception &e) {
+		std::cout << "EXCEPTION: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_11.cpp (compile)
+Intent: Probes transaction rollback and commit behavior following an unknown ABI loading error.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_11.cpp:42:55: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+#include <fstream>
+#include <vector>
+#include <string>
+
+static std::vector<char> MakeFooter(const std::string &abi_type) {
+	std::vector<std::string> fields = {"4", "", "", "", abi_type, "", "", ""};
+	std::vector<char> footer;
+	footer.reserve(512);
+	for (auto it = fields.rbegin(); it != fields.rend(); ++it) {
+		std::string padded = *it;
+		padded.resize(32, '\0');
+		footer.insert(footer.end(), padded.begin(), padded.end());
+	}
+	std::vector<char> padding(256, '\0');
+	footer.insert(footer.end(), padding.begin(), padding.end());
+	return footer;
+}
+
+int main() {
+	std::string filename = "tx_abi.duckdb_extension";
+	{
+		std::ofstream f(filename, std::ios::binary);
+		auto footer = MakeFooter("TX_BOGUS");
+		f.write(footer.data(), footer.size());
+	}
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("BEGIN TRANSACTION");
+		con.Query("CREATE TABLE ttx (a INTEGER)");
+		
+		auto res = con.Query("LOAD '" + filename + "'");
+		std::cout << "LOAD_ERR: " << (res->HasError() ? res->GetError() : "NONE") << std::endl;
+		
+		con.Query("ROLLBACK");
+		
+		auto res2 = con.Query("SELECT COUNT(*) FROM sqlite_master WHERE name='ttx'");
+		std::cout << "TABLE_COUNT: " << res2->GetValue(0, 0).ToString() << std::endl;
+	} catch (const std::exception &e) {
+		std::cout << "EXCEPTION: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_12.cpp (compile)
+Intent: Probes prepared statement compilation and execution after encountering an unknown ABI error.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_12.cpp:40:45: error: ‘class duckdb::Connection’ has no member named ‘Execute’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+#include <fstream>
+#include <vector>
+#include <string>
+
+static std::vector<char> MakeFooter(const std::string &abi_type) {
+	std::vector<std::string> fields = {"4", "", "", "", abi_type, "", "", ""};
+	std::vector<char> footer;
+	footer.reserve(512);
+	for (auto it = fields.rbegin(); it != fields.rend(); ++it) {
+		std::string padded = *it;
+		padded.resize(32, '\0');
+		footer.insert(footer.end(), padded.begin(), padded.end());
+	}
+	std::vector<char> padding(256, '\0');
+	footer.insert(footer.end(), padding.begin(), padding.end());
+	return footer;
+}
+
+int main() {
+	std::string filename = "prep_abi.duckdb_extension";
+	{
+		std::ofstream f(filename, std::ios::binary);
+		auto footer = MakeFooter("PREP_BOGUS");
+		f.write(footer.data(), footer.size());
+	}
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto res = con.Query("LOAD '" + filename + "'");
+		std::cout << "LOAD_ERR: " << (res->HasError() ? res->GetError() : "NONE") << std::endl;
+		
+		auto stmt = con.Prepare("SELECT ?::INTEGER + 1");
+		if (stmt->HasError()) {
+			std::cout << "PREPARE_ERR: " << stmt->GetError() << std::endl;
+		} else {
+			auto exec_res = con.Execute(*stmt, {duckdb::Value(41)});
+			std::cout << "EXEC_VAL: " << exec_res->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "EXCEPTION: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_14.cpp (compile)
+Intent: Probes invoking LOAD on multiple unknown ABI extensions repeatedly within the same connection.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_14.cpp:38:50: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+#include <fstream>
+#include <vector>
+#include <string>
+
+static std::vector<char> MakeFooter(const std::string &abi_type) {
+	std::vector<std::string> fields = {"4", "", "", "", abi_type, "", "", ""};
+	std::vector<char> footer;
+	footer.reserve(512);
+	for (auto it = fields.rbegin(); it != fields.rend(); ++it) {
+		std::string padded = *it;
+		padded.resize(32, '\0');
+		footer.insert(footer.end(), padded.begin(), padded.end());
+	}
+	std::vector<char> padding(256, '\0');
+	footer.insert(footer.end(), padding.begin(), padding.end());
+	return footer;
+}
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		for (int i = 0; i < 3; ++i) {
+			std::string fname = "repeat_" + std::to_string(i) + ".duckdb_extension";
+			{
+				std::ofstream f(fname, std::ios::binary);
+				auto footer = MakeFooter("BOGUS_REPEAT_" + std::to_string(i));
+				f.write(footer.data(), footer.size());
+			}
+			auto res = con.Query("LOAD '" + fname + "'");
+			std::cout << "ERR_" << i << ": " << (res->HasError() ? "YES" : "NO") << std::endl;
+		}
+		auto check = con.Query("SELECT 55");
+		std::cout << "FINAL: " << check->GetValue(0, 0).ToString() << std::endl;
+	} catch (const std::exception &e) {
+		std::cout << "EXCEPTION: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_15.cpp (compile)
+Intent: Probes interaction between truncated/invalid extension files and unknown ABI type error handling.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_15.cpp:23:50: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+#include <fstream>
+
+int main() {
+	std::string filename = "tiny.duckdb_extension";
+	{
+		std::ofstream f(filename, std::ios::binary);
+		f << "short";
+	}
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto res = con.Query("LOAD '" + filename + "'");
+		if (res->HasError()) {
+			std::cout << "TINY_LOAD_ERROR: " << res->GetError() << std::endl;
+		} else {
+			std::cout << "TINY_LOAD_SUCCESS" << std::endl;
+		}
+		auto check = con.Query("SELECT 1");
+		std::cout << "CHECK: " << check->GetValue(0, 0).ToString() << std::endl;
+	} catch (const std::exception &e) {
+		std::cout << "EXCEPTION: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_16.cpp (compile)
+Intent: Probes error handling when attempting to load a completely non-existent extension file.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_16.cpp:17:50: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto res = con.Query("LOAD 'nonexistent_file_xyz.duckdb_extension'");
+		if (res->HasError()) {
+			std::cout << "NOFILE_LOAD_ERROR_PRESENT" << std::endl;
+		} else {
+			std::cout << "NOFILE_LOAD_SUCCESS" << std::endl;
+		}
+		auto check = con.Query("SELECT 2");
+		std::cout << "CHECK: " << check->GetValue(0, 0).ToString() << std::endl;
+	} catch (const std::exception &e) {
+		std::cout << "EXCEPTION: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_17.cpp (compile)
+Intent: Ensures user table data remains intact and queryable after triggering an unknown ABI load error.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_17.cpp:38:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+#include <fstream>
+#include <vector>
+#include <string>
+
+static std::vector<char> MakeFooter(const std::string &abi_type) {
+	std::vector<std::string> fields = {"4", "", "", "", abi_type, "", "", ""};
+	std::vector<char> footer;
+	footer.reserve(512);
+	for (auto it = fields.rbegin(); it != fields.rend(); ++it) {
+		std::string padded = *it;
+		padded.resize(32, '\0');
+		footer.insert(footer.end(), padded.begin(), padded.end());
+	}
+	std::vector<char> padding(256, '\0');
+	footer.insert(footer.end(), padding.begin(), padding.end());
+	return footer;
+}
+
+int main() {
+	std::string filename = "persist_abi.duckdb_extension";
+	{
+		std::ofstream f(filename, std::ios::binary);
+		auto footer = MakeFooter("PERSIST_BOGUS");
+		f.write(footer.data(), footer.size());
+	}
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE my_data AS SELECT 400 + 25 AS x");
+		
+		con.Query("LOAD '" + filename + "'");
+		
+		auto res = con.Query("SELECT x FROM my_data");
+		std::cout << "DATA_VAL: " << res->GetValue(0, 0).ToString() << std::endl;
+	} catch (const std::exception &e) {
+		std::cout << "EXCEPTION: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_18.cpp (compile)
+Intent: Probes multiple concurrent connections attempting to load extensions with unknown ABI types simultaneously.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_18.cpp:43:44: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_18.cpp:44:44: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+#include <fstream>
+#include <vector>
+#include <string>
+
+static std::vector<char> MakeFooter(const std::string &abi_type) {
+	std::vector<std::string> fields = {"4", "", "", "", abi_type, "", "", ""};
+	std::vector<char> footer;
+	footer.reserve(512);
+	for (auto it = fields.rbegin(); it != fields.rend(); ++it) {
+		std::string padded = *it;
+		padded.resize(32, '\0');
+		footer.insert(footer.end(), padded.begin(), padded.end());
+	}
+	std::vector<char> padding(256, '\0');
+	footer.insert(footer.end(), padding.begin(), padding.end());
+	return footer;
+}
+
+int main() {
+	std::string filename = "conc_abi.duckdb_extension";
+	{
+		std::ofstream f(filename, std::ios::binary);
+		auto footer = MakeFooter("CONC_BOGUS");
+		f.write(footer.data(), footer.size());
+	}
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con1(db);
+		duckdb::Connection con2(db);
+		
+		auto r1 = con1.Query("LOAD '" + filename + "'");
+		auto r2 = con2.Query("LOAD '" + filename + "'");
+		
+		std::cout << "CON1_ERR: " << (r1->HasError() ? "YES" : "NO") << std::endl;
+		std::cout << "CON2_ERR: " << (r2->HasError() ? "YES" : "NO") << std::endl;
+		
+		auto q1 = con1.Query("SELECT 10");
+		auto q2 = con2.Query("SELECT 20");
+		std::cout << "Q1: " << q1->GetValue(0, 0).ToString() << std::endl;
+		std::cout << "Q2: " << q2->GetValue(0, 0).ToString() << std::endl;
+	} catch (const std::exception &e) {
+		std::cout << "EXCEPTION: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.
