@@ -2,12 +2,13 @@
 """Hand labels (pipeline stage "Labels"): two people label differences independently, reconcile, and score the classifier.
 
 Workflow (each step is a subcommand):
-  export <target> [--labelers dennis parvi] [--intended-sample 20] [--seed 1] [--out-dir DIR]
+  export <target> [--prs N ...] [--labelers dennis parvi] [--intended-sample 20] [--seed 1] [--out-dir DIR]
       Picks the clusters to label from data/<t>/tests/*/classification.json: ALL clusters the classifier called unintended or
       unclear, plus a seeded random sample of the intended ones (--intended-sample, spread over all of them). Writes
       data/<t>/labels/items.json (machine copy, with the sampling fractions), items.md (the evidence, WITHOUT the classifier's
       verdict or reason, in a shuffled order) and one blank labels_<name>.csv per labeler. Refuses to overwrite a CSV that
-      already holds labels.
+      already holds labels. With --prs only those PRs are considered; with a large --intended-sample every cluster of
+      them is exported, which is what the PR-level numbers of `eval` need (a PR counts only when all its clusters are labeled).
   check <target>
       Progress per labeler and invalid entries.
   reconcile <target>
@@ -152,8 +153,10 @@ def cmd_export(t, a, data_dir=None):
     data_dir = Path(data_dir or t.data)
     out = Path(a.out_dir or data_dir / "labels")
     clusters = all_clusters(data_dir)
+    if getattr(a, "prs", None):
+        clusters = [c for c in clusters if c["pr"] in set(a.prs)]
     if not clusters:
-        die("no classification.json with clusters yet; run batch.py (or classify.py) first")
+        die("no classification.json with clusters yet (for the chosen PRs); run batch.py (or classify.py) first")
     existing = [out / f"labels_{n}.csv" for n in a.labelers if (out / f"labels_{n}.csv").is_file()]
     if any(norm(r["label"]) for p in existing for r in read_csv(p)) and not a.force:
         die("a labeler CSV already holds labels; refusing to overwrite (use --force only if you mean it)")
@@ -297,6 +300,7 @@ def main():
     ap.add_argument("command", choices=["export", "check", "reconcile", "eval"])
     ap.add_argument("target")
     ap.add_argument("--labelers", nargs="+", default=["dennis", "parvi"])
+    ap.add_argument("--prs", nargs="+", type=int, help="label only the clusters of these PRs")
     ap.add_argument("--intended-sample", type=int, default=20)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--out-dir")

@@ -83,6 +83,17 @@ class Workflow(unittest.TestCase):
         self.assertNotIn("verdict", (self.out / "labels_dennis.csv").read_text())
         self.assertEqual(len(labels.read_csv(self.out / "labels_parvi.csv")), 4)
 
+    def test_export_can_be_limited_to_chosen_prs(self):
+        a = args()
+        a.intended_sample = 100
+        a.prs = [1, 3]
+        labels.cmd_export(self.t, a, self.root)
+        keys = {i["key"] for i in json.loads((self.out / "items.json").read_text())["items"]}
+        self.assertEqual(keys, {"1-C1", "1-C2", "3-C1"})
+        a.prs = [99]
+        with self.assertRaises(SystemExit):
+            labels.cmd_export(self.t, a, self.root)
+
     def test_export_refuses_to_overwrite_labels(self):
         self.export()
         self.fill("dennis", {"1-C1": "intended"})

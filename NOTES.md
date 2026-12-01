@@ -520,3 +520,13 @@ Date: 2026-11-23. `git clone https://github.com/lballabio/QuantLib.git repos/qua
   PR has something public to call; 0 parse errors; 49/60 PRs get test context (11 have no upstream test using
   the names). #3051 -> Calendar::isBusinessDay, Serbia::Serbia(Market); #3080 -> theta/vanna, context from
   test-suite/bacheliercalculator.cpp.
+
+## Hand-label subset (2026-12-01)
+Midterm feedback: 5 to 10 PRs per repo is enough. Labeling is limited to 5 PRs per target (every cluster of each PR is labeled, so PR-level numbers are valid):
+seeds + every PR the classifier flagged + a seeded random fill (random.Random(1) over PRs with differences).
+- nlohmann-json: 4958, 5459 (seeds), 5890, 6005 (flagged), 5795 (fill): 23 clusters
+- duckdb: 27903, 27289 (seeds), 28645, 28672, 28692 (fill): 37 clusters (no PR flagged)
+- QuantLib: 3051, 3080 (seeds), 3033 (flagged), 3001, 3050 (fill): 31 clusters
+Exported once with `labels.py export <target> --prs <list> --intended-sample 1000` into data/<t>/labels/ (items.md, items.json, labels_dennis.csv, labels_parvi.csv). Do not export again after labeling starts (it refuses to overwrite filled CSVs).
+Added data/duckdb/seeded.json and data/QuantLib/seeded.json. DuckDB seeded recall 0/1 (#27903 not flagged; coverage not measured, so every DuckDB PR is INCONCLUSIVE). QuantLib's two seeds are both intended changes (false-positive check only).
+Also: the QuantLib data folder is `data/QuantLib` while the target folder is `targets/quantlib`; this works on macOS/Windows (case-insensitive) but not on case-sensitive Linux.
