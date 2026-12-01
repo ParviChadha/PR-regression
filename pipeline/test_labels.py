@@ -63,6 +63,9 @@ class Workflow(unittest.TestCase):
         self.p = mock.patch.object(labels, "evidence", lambda t, c: f"## {c['key']}\n")
         self.p.start()
         self.addCleanup(self.p.stop)
+        self.p2 = mock.patch.object(labels, "pr_header", lambda t, pr: f"# PR #{pr} header\n")
+        self.p2.start()
+        self.addCleanup(self.p2.stop)
         self.out = self.root / "labels"
 
     def export(self, **kw):
@@ -82,6 +85,7 @@ class Workflow(unittest.TestCase):
         self.assertNotIn("SECRET", text)
         self.assertNotIn("verdict", (self.out / "labels_dennis.csv").read_text())
         self.assertEqual(len(labels.read_csv(self.out / "labels_parvi.csv")), 4)
+        self.assertLess(text.index("PR #1 header"), text.index("PR #2 header"))  # grouped by PR, in order
 
     def test_export_can_be_limited_to_chosen_prs(self):
         a = args()

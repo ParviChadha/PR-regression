@@ -6,7 +6,7 @@ Workflow (each step is a subcommand):
       Picks the clusters to label from data/<t>/tests/*/classification.json: ALL clusters the classifier called unintended or
       unclear, plus a seeded random sample of the intended ones (--intended-sample, spread over all of them). Writes
       data/<t>/labels/items.json (machine copy, with the sampling fractions), items.md (the evidence, WITHOUT the classifier's
-      verdict or reason, in a shuffled order) and one blank labels_<name>.csv per labeler. Refuses to overwrite a CSV that
+      verdict or reason, grouped by PR) and one blank labels_<name>.csv per labeler. Refuses to overwrite a CSV that
       already holds labels. With --prs only those PRs are considered; with a large --intended-sample every cluster of
       them is exported, which is what the PR-level numbers of `eval` need (a PR counts only when all its clusters are labeled).
   check <target>
@@ -107,9 +107,7 @@ def evidence(t, c):
     kind = c["status"] + (f" (fails to compile on {c['failed_on']})" if c["failed_on"] else "")
     prog = c["programs"][0]
     r0 = results[prog]
-    lines = [f"## {c['key']}: PR #{pr}, {title}", ""]
-    if repo:
-        lines += [f"- PR: https://github.com/{repo}/pull/{pr}"]
+    lines = [f"### {c['key']}: PR #{pr}, {title}", ""]
     lines += [f"- Changed library files: {', '.join(rec.get('main_files', []))}",
               f"- Cluster: {kind}, {len(c['programs'])} program(s): {', '.join(c['programs'][:6])}"]
     if c["status"] == "output_diff":
@@ -119,6 +117,28 @@ def evidence(t, c):
               f"Representative program `{prog}`:", "", "```cpp",
               generate.clip(fix.strip_header((d / prog).read_text(encoding="utf-8")), 2500), "```", ""]
     return "\n".join(lines)
+
+
+def pr_header(t, pr):
+    """What a labeler needs to judge every cluster of one PR: the PR text, merge-time discussion, changed functions and
+    the library diff (the information the classifier gets, minus the upstream-test context), under one `## PR` heading."""
+    rec, gh = generate.load_pr(t, pr)
+    orig = generate.source_diff
+    if not (t.repo / ".git").exists():  # no upstream clone here: keep the sheet useful, say what is missing
+        generate.source_diff = lambda *_: "(library diff unavailable: no clone in repos/; see the PR link above)"
+    try:
+        section, _ = generate.pr_section(t, rec, gh)
+    finally:
+        generate.source_diff = orig
+    section = section.split("\n## Existing upstream tests", 1)[0]
+    out, fenced = [], False
+    for line in section.splitlines():
+        if line.startswith("```"):
+            fenced = not fenced
+        out.append("##" + line if not fenced and line.startswith("#") and line.lstrip("#").startswith(" ") else line)
+    repo = t.get("github_repo")
+    head = [f"- PR: https://github.com/{repo}/pull/{pr}", ""] if repo else []
+    return "\n".join(["---", ""] + head + out + [""])
 
 
 # ---------------------------------------------------------------- csv helpers
@@ -161,6 +181,7 @@ def cmd_export(t, a, data_dir=None):
     if any(norm(r["label"]) for p in existing for r in read_csv(p)) and not a.force:
         die("a labeler CSV already holds labels; refusing to overwrite (use --force only if you mean it)")
     chosen, strata = pick(clusters, a.intended_sample, a.seed)
+    chosen.sort(key=lambda c: (c["pr"], int(c["id"][1:])))  # grouped by PR; the order says nothing about the classifier
     out.mkdir(parents=True, exist_ok=True)
     items = [{"key": c["key"], "pr": c["pr"], "cluster": c["id"], "fingerprint": c["fingerprint"]} for c in chosen]
     write_text(out / "items.json", json.dumps({"target": t.name, "seed": a.seed, "intended_sample": a.intended_sample,
@@ -168,7 +189,9 @@ def cmd_export(t, a, data_dir=None):
     md = [f"# Labeling sheet: {t.name}", "", f"{len(chosen)} clusters to label. Label each as intended, unintended or unclear "
           f"in your own `labels_<name>.csv` (columns key, label, note). See the top of pipeline/labels.py for the rules. "
           f"Use only what the PR said at merge time. Do not look at the other labeler's file or at classification.json.", ""]
-    md += [evidence(t, c) for c in chosen]
+    for pr in sorted({c["pr"] for c in chosen}):
+        md += [pr_header(t, pr), f"## Clusters of PR #{pr} to label", ""]
+        md += [evidence(t, c) for c in chosen if c["pr"] == pr]
     write_text(out / "items.md", "\n".join(md) + "\n")
     for n in a.labelers:
         write_csv(out / f"labels_{n}.csv", FIELDS, [{**i, "label": "", "note": ""} for i in items])

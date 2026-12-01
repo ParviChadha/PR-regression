@@ -522,11 +522,12 @@ Date: 2026-11-23. `git clone https://github.com/lballabio/QuantLib.git repos/qua
   test-suite/bacheliercalculator.cpp.
 
 ## Hand-label subset (2026-12-01)
-Midterm feedback: 5 to 10 PRs per repo is enough. Labeling is limited to 5 PRs per target (every cluster of each PR is labeled, so PR-level numbers are valid):
-seeds + every PR the classifier flagged + a seeded random fill (random.Random(1) over PRs with differences).
-- nlohmann-json: 4958, 5459 (seeds), 5890, 6005 (flagged), 5795 (fill): 23 clusters
-- duckdb: 27903, 27289 (seeds), 28645, 28672, 28692 (fill): 37 clusters (no PR flagged)
-- QuantLib: 3051, 3080 (seeds), 3033 (flagged), 3001, 3050 (fill): 31 clusters
-Exported once with `labels.py export <target> --prs <list> --intended-sample 1000` into data/<t>/labels/ (items.md, items.json, labels_dennis.csv, labels_parvi.csv). Do not export again after labeling starts (it refuses to overwrite filled CSVs).
+Midterm feedback: 5 to 10 PRs per repo is enough. Labeling is limited to 5 PRs per target (every cluster of each PR is labeled, so PR-level numbers are valid).
+Time was short, so the PRs were hand-picked as the most informative to look at, not sampled at random: the seeded PRs or the PR the classifier flagged (anchors), plus PRs with many "unclear" clusters (where labels settle the most) and small PRs. Caveat for the write-up: precision/recall on this set is not a random-sample estimate.
+- nlohmann-json: 4958 (seed, flagged), 5459 (seed), 5890, 6005 (flagged, build breaks), 5758: 27 clusters
+- duckdb: 27903 (seed), 28672, 28563, 28698, 28645: 24 clusters (no PR flagged)
+- QuantLib: 3033 (flagged), 3080 (seed), 2986, 3023, 3028: 20 clusters
+Exported once with `labels.py export <target> --prs <list> --intended-sample 1000` into data/<t>/labels/ (items.md, items.json, labels_dennis.csv, labels_parvi.csv). items.md is grouped by PR: PR text, merge-time discussion, library diff, then the clusters (classifier verdicts hidden). Do not export again after labeling starts (it refuses to overwrite filled CSVs).
+QuantLib has no clone in repos/ on this machine, so its sheets show "library diff unavailable" (use the PR link). labels.py pr_header degrades this way instead of failing.
 Added data/duckdb/seeded.json and data/QuantLib/seeded.json. DuckDB seeded recall 0/1 (#27903 not flagged; coverage not measured, so every DuckDB PR is INCONCLUSIVE). QuantLib's two seeds are both intended changes (false-positive check only).
 Also: the QuantLib data folder is `data/QuantLib` while the target folder is `targets/quantlib`; this works on macOS/Windows (case-insensitive) but not on case-sensitive Linux.
