@@ -1,0 +1,137 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28803: Stop rendering expressions as SQL to name relation statistics columns
+
+## Description
+Closes https://github.com/duckdblabs/duckdb-internal/issues/11281
+
+PR from https://github.com/duckdb-bot/duckdb/pull/107
+
+Updating a `VARIANT` column with a nested JSON constant took time quadratic in the nesting depth, and deeper values failed with `VARIANT exceeds maximum recursion depth of 128`. Inserting the same value was not affected.
+
+The optimizer folds the cast into a `VARIANT` constant. `RelationStatisticsHelper` then named each projection, group and aggregate column with `GetName()`, and for an unaliased constant that renders the value through `Value::ToSQLString`. Nothing reads these names except `RelationManager::PrintRelationStats`, and nothing calls that. This PR passes an empty `Identifier()` at the three call sites instead.
+
+At 64 levels, the `UPDATE` drops from ~11 s to 0.03 s on a release build. The segfault in the JSON → VARIANT cast reported in the issue does not reproduce on `main` anymore.
+
+Tests:
+- `test/optimizer/relation_statistics.cpp`: calls the projection and aggregate statistics helpers directly with a 1,000-level constant, and runs `UPDATE`, `first()`, `GROUP BY` and `INSERT ... SELECT` with it. The SQL test is skipped in debug builds, because `LogicalOperator::Verify` renders every plan expression there and fails at this depth.
+- `test/issues/general/test_25967.test`: the `UPDATE` from the issue, kept shallow enough for debug builds.
+
+Not in this PR: `EXPLAIN` and profiling still render the constant, so they are still slow on these values and fail on very deep ones.
+
+## Commit message
+Closes https://github.com/duckdblabs/duckdb-internal/issues/11281
+
+PR from https://github.com/duckdb-bot/duckdb/pull/107
+
+Updating a `VARIANT` column with a nested JSON constant took time
+quadratic in the nesting depth, and deeper values failed with `VARIANT
+exceeds maximum recursion depth of 128`. Inserting the same value was
+not affected.
+
+The optimizer folds the cast into a `VARIANT` constant.
+`RelationStatisticsHelper` then named each projection, group and
+aggregate column with `GetName()`, and for an unaliased constant that
+renders the value through `Value::ToSQLString`. Nothing reads these
+names except `RelationManager::PrintRelationStats`, and nothing calls
+that. This PR passes an empty `Identifier()` at the three call sites
+instead.
+
+At 64 levels, the `UPDATE` drops from ~11 s to 0.03 s on a release
+build. The segfault in the JSON → VARIANT cast reported in the issue
+does not reproduce on `main` anymore.
+
+Tests:
+- `test/optimizer/relation_statistics.cpp`: calls the projection and
+aggregate statistics helpers directly with a 1,000-level constant, and
+runs `UPDATE`, `first()`, `GROUP BY` and `INSERT ... SELECT` with it.
+The SQL test is skipped in debug builds, because
+`LogicalOperator::Verify` renders every plan expression there and fails
+at this depth.
+- `test/issues/general/test_25967.test`: the `UPDATE` from the issue,
+kept shallow enough for debug builds.
+
+Not in this PR: `EXPLAIN` and profiling still render the constant, so
+they are still slow on these values and fail on very deep ones.
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/optimizer/relation_statistics/relation_statistics_helper.cpp b/src/optimizer/relation_statistics/relation_statistics_helper.cpp
+index c9ca1493cfc..99c3862b89c 100644
+--- a/src/optimizer/relation_statistics/relation_statistics_helper.cpp
++++ b/src/optimizer/relation_statistics/relation_statistics_helper.cpp
+@@ -210,8 +210,9 @@ optional<RelationStats> RelationStatisticsHelper::ExtractProjectionStats(Logical
+ 				semi_anti_join_domain_evidence = child_column->semi_anti_join_domain_evidence;
+ 			}
+ 		}
+-		result.columns.emplace_back(bindings[expression_idx], distinct_count, current_domain,
+-		                            Identifier(expression.GetName()), semi_anti_join_domain_evidence);
++		// a name would render the expression as SQL, which can cost more than running the query
++		result.columns.emplace_back(bindings[expression_idx], distinct_count, current_domain, Identifier(),
++		                            semi_anti_join_domain_evidence);
+ 	}
+ 	result.Verify(bindings);
+ 	return result;
+@@ -531,13 +532,13 @@ static optional<RelationStats> ExtractAggregationStatsInternal(LogicalAggregate
+ 		if (aggregate.groups.size() == 1 && preserves_group_evidence) {
+ 			semi_anti_join_domain_evidence.MarkUnique();
+ 		}
+-		result.columns.emplace_back(bindings[result.columns.size()], distinct_count, current_domain,
+-		                            Identifier(group.GetName()), semi_anti_join_domain_evidence);
++		// a name would render the group as SQL, which can cost more than running the query
++		result.columns.emplace_back(bindings[result.columns.size()], distinct_count, current_domain, Identifier(),
++		                            semi_anti_join_domain_evidence);
+ 	}
+-	for (auto &expression : aggregate.expressions) {
++	for (idx_t aggregate_idx = 0; aggregate_idx < aggregate.expressions.size(); aggregate_idx++) {
+ 		result.columns.emplace_back(bindings[result.columns.size()],
+-		                            DistinctCount(result.cardinality, DistinctCountSource::CARDINALITY),
+-		                            Identifier(expression->GetName()));
++		                            DistinctCount(result.cardinality, DistinctCountSource::CARDINALITY), Identifier());
+ 	}
+ 	for (idx_t grouping_idx = 0; grouping_idx < aggregate.grouping_functions.size(); grouping_idx++) {
+ 		auto grouping_count = MinValue<idx_t>(result.cardinality, MaxValue<idx_t>(aggregate.grouping_sets.size(), 1));
+```
+
+# Task
+Write 20 test programs for this pull request. Return JSON with a "tests" array; each item has "name" (short snake_case), "intent" (one sentence: what behavior it probes) and "code" (the complete C++ program).

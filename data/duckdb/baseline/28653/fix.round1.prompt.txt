@@ -1,0 +1,528 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28653: Keep the fields struct_update writes in plans serialized before v2.0.0
+
+## Description
+A plan serialized by v1.x that calls `struct_update` runs incorrectly on 2.0. When it only updates existing fields, such as `struct_update(col, i := 10)`, it returns `col` unchanged without an error. When it also adds a field, such as `struct_update(col, i := 10, j := 'x')`, it fails with "INTERNAL Error: Attempted to access index 2 within vector of size 2".
+
+v1.x resolved the field that every argument of `struct_update` writes when the function ran, by matching the aliases of the arguments against the field names of the struct, and only stored the result type. Since #26844 the fields are resolved at bind time and kept in `field_indexes` (property 101) of the bind data, which is all that execution reads. Plans written by v1.x don't have that property, so `field_indexes` deserialized as empty.
+
+This PR rebuilds `field_indexes` from the argument aliases and the result type when it is missing, the way v1.x resolved the fields.
+
+The added plan cases we're serialized with 1.5
+Could this still be backported?
+
+## Commit message
+A plan serialized by v1.x that calls `struct_update` runs incorrectly on
+2.0. When it only updates existing fields, such as `struct_update(col, i
+:= 10)`, it returns `col` unchanged without an error. When it also adds
+a field, such as `struct_update(col, i := 10, j := 'x')`, it fails with
+"INTERNAL Error: Attempted to access index 2 within vector of size 2".
+
+v1.x resolved the field that every argument of `struct_update` writes
+when the function ran, by matching the aliases of the arguments against
+the field names of the struct, and only stored the result type. Since
+#26844 the fields are resolved at bind time and kept in `field_indexes`
+(property 101) of the bind data, which is all that execution reads.
+Plans written by v1.x don't have that property, so `field_indexes`
+deserialized as empty.
+
+This PR rebuilds `field_indexes` from the argument aliases and the
+result type when it is missing, the way v1.x resolved the fields.
+
+The added plan cases we're serialized with 1.5
+Could this still be backported?
+
+## Discussion before merge
+- Mytherin: Thanks!
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/extension/core_functions/scalar/struct/struct_update.cpp b/extension/core_functions/scalar/struct/struct_update.cpp
+index e8642bb69f3..c8b8ec467ea 100644
+--- a/extension/core_functions/scalar/struct/struct_update.cpp
++++ b/extension/core_functions/scalar/struct/struct_update.cpp
+@@ -8,6 +8,7 @@
+ #include "duckdb/common/case_insensitive_map.hpp"
+ #include "duckdb/storage/statistics/struct_stats.hpp"
+ #include "duckdb/planner/expression_binder.hpp"
++#include "duckdb/common/serializer/deserializer.hpp"
+ 
+ namespace duckdb {
+ 
+@@ -39,8 +40,33 @@ struct StructUpdateBindData : public FunctionData {
+ 	static unique_ptr<FunctionData> Deserialize(Deserializer &deserializer, BoundScalarFunction &bound_function) {
+ 		auto stype = deserializer.ReadProperty<LogicalType>(100, "variable_return_type");
+ 		auto field_indexes = deserializer.ReadPropertyWithDefault<vector<idx_t>>(101, "field_indexes");
++		if (field_indexes.empty()) {
++			// Binding always records a field for every updated argument, so the mapping is only missing from plans
++			// that were serialized before it existed
++			field_indexes = FieldIndexesFromAliases(stype, deserializer.Get<const const_expression_list_t &>());
++		}
+ 		return make_uniq<StructUpdateBindData>(std::move(stype), std::move(field_indexes));
+ 	}
++
++	//! Plans serialized before v2.0 only name the field every argument updates through the alias of that argument
++	static vector<idx_t> FieldIndexesFromAliases(const LogicalType &stype, const const_expression_list_t &children) {
++		identifier_tree_t<idx_t> result_fields;
++		auto &result_children = StructType::GetChildTypes(stype);
++		for (idx_t field_idx = 0; field_idx < result_children.size(); field_idx++) {
++			result_fields.emplace(result_children[field_idx].first, field_idx);
++		}
++		vector<idx_t> field_indexes;
++		for (idx_t arg_idx = 1; arg_idx < children.size(); arg_idx++) {
++			auto &alias = children[arg_idx].get().GetAlias();
++			auto entry = result_fields.find(alias);
++			if (entry == result_fields.end()) {
++				throw SerializationException("struct_update argument \"%s\" does not name a field of the result",
++				                             alias.GetIdentifierName());
++			}
++			field_indexes.push_back(entry->second);
++		}
++		return field_indexes;
++	}
+ };
+ 
+ //! For every result field, the argument that provides it - fields without one keep the value of the source struct
+```
+
+# Programs to repair
+
+## gen_01.cpp (compile)
+Intent: Probes struct_update modifying an existing field value in a simple struct.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_01.cpp:13:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT struct_update({'a': 1, 'b': 2}, a := 42).a AS res ORDER BY res;");
+  if (result->HasError()) {
+    std::cout << "Error: " << result->GetError() << std::endl;
+  } else {
+    for (idx_t i = 0; i < result->RowCount(); i++) {
+      std::cout << result->GetValue(0, i).ToString() << std::endl;
+    }
+  }
+  return 0;
+}
+```
+
+## gen_02.cpp (compile)
+Intent: Probes struct_update adding a brand new field to an existing struct.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_02.cpp:17:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT struct_pack(a := 1).id IS NULL AS check_val;");
+  if (result->HasError()) {
+    std::cout << "Error: " << result->GetError() << std::endl;
+  } else {
+    auto res2 = con.Query("SELECT struct_extract(struct_update({'a': 1}, a := 10, b := 'hello'), 'b') AS res;");
+    if (res2->HasError()) {
+      std::cout << "Error: " << res2->GetError() << std::endl;
+    } else {
+      for (idx_t i = 0; i < res2->RowCount(); i++) {
+        std::cout << res2->GetValue(0, i).ToString() << std::endl;
+      }
+    }
+  }
+  return 0;
+}
+```
+
+## gen_03.cpp (compile)
+Intent: Probes updating multiple fields simultaneously using struct_update.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_03.cpp:13:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT struct_extract(struct_update({'a': 1, 'b': 2, 'c': 3}, a := 10, c := 30), 'c') AS res;");
+  if (result->HasError()) {
+    std::cout << "Error: " << result->GetError() << std::endl;
+  } else {
+    for (idx_t i = 0; i < result->RowCount(); i++) {
+      std::cout << result->GetValue(0, i).ToString() << std::endl;
+    }
+  }
+  return 0;
+}
+```
+
+## gen_06.cpp (compile)
+Intent: Probes struct_update applied on a nested struct field.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_06.cpp:13:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT struct_extract(struct_update({'nested': {'x': 1}}, nested := {'x': 5}), 'nested').x AS res;");
+  if (result->HasError()) {
+    std::cout << "Error: " << result->GetError() << std::endl;
+  } else {
+    for (idx_t i = 0; i < result->RowCount(); i++) {
+      std::cout << result->GetValue(0, i).ToString() << std::endl;
+    }
+  }
+  return 0;
+}
+```
+
+## gen_07.cpp (compile)
+Intent: Probes struct_update on an empty struct base adding a field.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_07.cpp:13:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT struct_extract(struct_update(CAST(NULL AS STRUCT(a INT)), a := 5), 'a') AS res;");
+  if (result->HasError()) {
+    std::cout << "Error: " << result->GetError() << std::endl;
+  } else {
+    for (idx_t i = 0; i < result->RowCount(); i++) {
+      std::cout << result->GetValue(0, i).ToString() << std::endl;
+    }
+  }
+  return 0;
+}
+```
+
+## gen_08.cpp (compile)
+Intent: Probes struct_update behavior when the base struct input is NULL.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_08.cpp:13:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT struct_update(CAST(NULL AS STRUCT(a INT)), a := 10).a IS NULL AS res;");
+  if (result->HasError()) {
+    std::cout << "Error: " << result->GetError() << std::endl;
+  } else {
+    for (idx_t i = 0; i < result->RowCount(); i++) {
+      std::cout << result->GetValue(0, i).ToString() << std::endl;
+    }
+  }
+  return 0;
+}
+```
+
+## gen_09.cpp (compile)
+Intent: Probes struct_update changing the data type of an existing field.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_09.cpp:13:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT struct_extract(struct_update({'a': 1}, a := 'string_val'), 'a') AS res;");
+  if (result->HasError()) {
+    std::cout << "Error: " << result->GetError() << std::endl;
+  } else {
+    for (idx_t i = 0; i < result->RowCount(); i++) {
+      std::cout << result->GetValue(0, i).ToString() << std::endl;
+    }
+  }
+  return 0;
+}
+```
+
+## gen_10.cpp (compile)
+Intent: Probes struct_update where the update value is derived from an expression.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_10.cpp:13:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT struct_extract(struct_update({'a': 5}, a := a + 10), 'a') AS res;");
+  if (result->HasError()) {
+    std::cout << "Error: " << result->GetError() << std::endl;
+  } else {
+    for (idx_t i = 0; i < result->RowCount(); i++) {
+      std::cout << result->GetValue(0, i).ToString() << std::endl;
+    }
+  }
+  return 0;
+}
+```
+
+## gen_11.cpp (compile)
+Intent: Probes case sensitivity handling in struct field update aliases.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_11.cpp:13:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT struct_extract(struct_update({'A': 1}, A := 99), 'A') AS res;");
+  if (result->HasError()) {
+    std::cout << "Error: " << result->GetError() << std::endl;
+  } else {
+    for (idx_t i = 0; i < result->RowCount(); i++) {
+      std::cout << result->GetValue(0, i).ToString() << std::endl;
+    }
+  }
+  return 0;
+}
+```
+
+## gen_12.cpp (compile)
+Intent: Probes struct_update scaling with many fields updated simultaneously.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_12.cpp:13:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT struct_extract(struct_update({'a': 1, 'b': 2, 'c': 3, 'd': 4}, a := 10, b := 20, c := 30, d := 40), 'd') AS res;");
+  if (result->HasError()) {
+    std::cout << "Error: " << result->GetError() << std::endl;
+  } else {
+    for (idx_t i = 0; i < result->RowCount(); i++) {
+      std::cout << result->GetValue(0, i).ToString() << std::endl;
+    }
+  }
+  return 0;
+}
+```
+
+## gen_13.cpp (compile)
+Intent: Probes struct_update operating on struct columns within a table query.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_13.cpp:14:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  con.Query("CREATE TABLE t AS SELECT {'x': 1, 'y': 2} AS s;");
+  auto result = con.Query("SELECT struct_extract(struct_update(s, x := 100), 'x') AS res FROM t;");
+  if (result->HasError()) {
+    std::cout << "Error: " << result->GetError() << std::endl;
+  } else {
+    for (idx_t i = 0; i < result->RowCount(); i++) {
+      std::cout << result->GetValue(0, i).ToString() << std::endl;
+    }
+  }
+  return 0;
+}
+```
+
+## gen_14.cpp (compile)
+Intent: Probes struct_update where updating value comes from a scalar subquery.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_14.cpp:13:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT struct_extract(struct_update({'a': 1}, a := (SELECT 42)), 'a') AS res;");
+  if (result->HasError()) {
+    std::cout << "Error: " << result->GetError() << std::endl;
+  } else {
+    for (idx_t i = 0; i < result->RowCount(); i++) {
+      std::cout << result->GetValue(0, i).ToString() << std::endl;
+    }
+  }
+  return 0;
+}
+```
+
+## gen_15.cpp (compile)
+Intent: Probes whether fields not mentioned in struct_update remain completely unchanged.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_15.cpp:13:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT struct_extract(struct_update({'a': 1, 'b': 2}, a := 99), 'b') AS res;");
+  if (result->HasError()) {
+    std::cout << "Error: " << result->GetError() << std::endl;
+  } else {
+    for (idx_t i = 0; i < result->RowCount(); i++) {
+      std::cout << result->GetValue(0, i).ToString() << std::endl;
+    }
+  }
+  return 0;
+}
+```
+
+## gen_16.cpp (compile)
+Intent: Probes struct_update behavior when duplicate aliases are provided for updates.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_16.cpp:13:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT struct_extract(struct_update({'a': 1}, a := 10, a := 20), 'a') AS res;");
+  if (result->HasError()) {
+    std::cout << "Error: " << result->GetError() << std::endl;
+  } else {
+    for (idx_t i = 0; i < result->RowCount(); i++) {
+      std::cout << result->GetValue(0, i).ToString() << std::endl;
+    }
+  }
+  return 0;
+}
+```
+
+## gen_17.cpp (compile)
+Intent: Probes struct_update updating an existing field value to NULL explicitly.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_17.cpp:13:28: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto result = con.Query("SELECT struct_update({'a': 1}, a := NULL).a IS NULL AS res;");
+  if (result->HasError()) {
+    std::cout << "Error: " << result->GetError() << std::endl;
+  } else {
+    for (idx_t i = 0; i < result->RowCount(); i++) {
+      std::cout << result->GetValue(0, i).ToString() << std::endl;
+    }
+  }
+  return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

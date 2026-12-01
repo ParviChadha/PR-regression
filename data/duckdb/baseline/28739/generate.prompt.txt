@@ -1,0 +1,105 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28739: Resolve SET col = DEFAULT of MERGE plans from before v2.0
+
+## Description
+A plan serialized by v1.x with a `MERGE INTO ... WHEN MATCHED THEN UPDATE SET col = DEFAULT` on a table of a catalog other than DuckDB's own, such as Iceberg or DuckLake, fails on 2.0 with "INTERNAL Error: Attempting to initialize state of expression of unknown type!".
+
+v1.x bound DEFAULT as a placeholder (BoundDefaultExpression), which the update operator replaced by the default of the column when it ran. Since #23033 the binder resolves defaults, but plans that still contain the placeholder are supported: PhysicalUpdate resolves it. Since #25228 the actions of other catalogs are planned through their regular INSERT/UPDATE/DELETE planning. The SET expressions of an update action are now evaluated in a projection before the catalog's update operator, so the placeholder ends up in the projection, where it can't be evaluated.
+
+This PR replaces the placeholder with the bound default of its column before the projection. It mirrors the deprecated branch that #25228 kept for the insert action, which fills in the defaults of omitted columns of v1.x plans. 
+
+Could this still be backported to v2.0?
+
+## Commit message
+A plan serialized by v1.x with a `MERGE INTO ... WHEN MATCHED THEN
+UPDATE SET col = DEFAULT` on a table of a catalog other than DuckDB's
+own, such as Iceberg or DuckLake, fails on 2.0 with "INTERNAL Error:
+Attempting to initialize state of expression of unknown type!".
+
+v1.x bound DEFAULT as a placeholder (BoundDefaultExpression), which the
+update operator replaced by the default of the column when it ran. Since
+#23033 the binder resolves defaults, but plans that still contain the
+placeholder are supported: PhysicalUpdate resolves it. Since #25228 the
+actions of other catalogs are planned through their regular
+INSERT/UPDATE/DELETE planning. The SET expressions of an update action
+are now evaluated in a projection before the catalog's update operator,
+so the placeholder ends up in the projection, where it can't be
+evaluated.
+
+This PR replaces the placeholder with the bound default of its column
+before the projection. It mirrors the deprecated branch that #25228 kept
+for the insert action, which fills in the defaults of omitted columns of
+v1.x plans.
+
+Could this still be backported to v2.0?
+
+## Discussion before merge
+- Mytherin: Thanks!
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/execution/physical_plan/plan_merge_into.cpp b/src/execution/physical_plan/plan_merge_into.cpp
+index c64ac988d64..7c8db6ef5af 100644
+--- a/src/execution/physical_plan/plan_merge_into.cpp
++++ b/src/execution/physical_plan/plan_merge_into.cpp
+@@ -219,6 +219,15 @@ static unique_ptr<MergeIntoOperator> PlanGenericMergeIntoAction(ClientContext &c
+ 		// that layout so that we can plan the update exactly like a regular update
+ 		vector<unique_ptr<Expression>> select_list;
+ 		vector<unique_ptr<Expression>> update_expressions;
++		//! Deprecated: plans serialized before v2.0 keep SET col = DEFAULT as a placeholder that the update operator
++		//! resolved, now the binder resolves it - resolve it here, as it cannot be evaluated in the projection
++		for (idx_t i = 0; i < action.expressions.size(); i++) {
++			if (action.expressions[i]->GetExpressionType() != ExpressionType::VALUE_DEFAULT) {
++				continue;
++			}
++			auto storage_idx = op.table.GetColumns().GetColumn(action.columns[i]).StorageOid();
++			action.expressions[i] = op.bound_defaults[storage_idx]->Copy();
++		}
+ 		CastActionExpressionsToColumnTypes(context, op.table, action.expressions, action.columns);
+ 		for (auto &expr : action.expressions) {
+ 			update_expressions.push_back(
+```
+
+# Task
+Write 20 test programs for this pull request. Return JSON with a "tests" array; each item has "name" (short snake_case), "intent" (one sentence: what behavior it probes) and "code" (the complete C++ program).

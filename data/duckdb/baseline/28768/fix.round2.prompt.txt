@@ -1,0 +1,288 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28768: Order small runtime filter builds before filtered and nested scans
+
+## Description
+IMDB 05c can report much higher intermediate cardinalities with an unchanged physical plan. Filtered scans and scans feeding nested join builds currently do not wait for ordinary runtime filter producers, so they can snapshot their filters before a small dimension build publishes its filter. In 05c, missing the `company_type_id = 2` filter makes the `movie_companies` scan emit 295,628 rows instead of 798.
+
+Allow these scans to wait when the producer's estimated build fits in one vector. Keep the existing build/probe size guard, cycle checks, and CTE disjunction scheduling behavior. The regression test checks the filtered nested build scan's cardinality with one and four threads, plus prepared executions after changing and emptying the dimension.
+
+Reproduced the exact costs from [the failing CI job for #28750](https://github.com/duckdb/duckdb/actions/runs/43249792499/job/131303617671?pr=28750):
+
+| 05c measured cost | Before | After |
+| --- | ---: | ---: |
+| Total join output | 107,606 | 2,872 |
+| Build input | 296,506 | 1,676 |
+| Probe input | 190,121 | 2,843 |
+
+Both results were stable over 30 tries against the same database. The physical plan and static filters were identical.
+
+note: the IMDB cost plan regression is flaky so it sometimes blocked an unrelated PR from merging.
+
+## Commit message
+IMDB 05c can report much higher intermediate cardinalities with an
+unchanged physical plan. Filtered scans and scans feeding nested join
+builds currently do not wait for ordinary runtime filter producers, so
+they can snapshot their filters before a small dimension build publishes
+its filter. In 05c, missing the `company_type_id = 2` filter makes the
+`movie_companies` scan emit 295,628 rows instead of 798.
+
+Allow these scans to wait when the producer's estimated build fits in
+one vector. Keep the existing build/probe size guard, cycle checks, and
+CTE disjunction scheduling behavior. The regression test checks the
+filtered nested build scan's cardinality with one and four threads, plus
+prepared executions after changing and emptying the dimension.
+
+Reproduced the exact costs from [the failing CI job for
+#28750](https://github.com/duckdb/duckdb/actions/runs/43249792499/job/131303617671?pr=28750):
+
+| 05c measured cost | Before | After |
+| --- | ---: | ---: |
+| Total join output | 107,606 | 2,872 |
+| Build input | 296,506 | 1,676 |
+| Probe input | 190,121 | 2,843 |
+
+Both results were stable over 30 tries against the same database. The
+physical plan and static filters were identical.
+
+note: the IMDB cost plan regression is flaky so it sometimes blocked an
+unrelated PR from merging.
+
+## Discussion before merge
+- lnkuiper: Thanks! Codex found a small issue, which I was able to fix. LGTM now
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/parallel/runtime_filter_schedule.cpp b/src/parallel/runtime_filter_schedule.cpp
+index e1369299079..1caa71e1f83 100644
+--- a/src/parallel/runtime_filter_schedule.cpp
++++ b/src/parallel/runtime_filter_schedule.cpp
+@@ -23,6 +23,18 @@ static optional_ptr<PhysicalComparisonJoin> RuntimeFilterProducer(Pipeline &pipe
+ 	}
+ }
+ 
++static bool IsSmallBuild(const PhysicalOperator &op) {
++	if (op.estimated_cardinality > DEFAULT_STANDARD_VECTOR_SIZE || op.IsSink()) {
++		return false;
++	}
++	for (auto &child : op.children) {
++		if (!IsSmallBuild(child.get())) {
++			return false;
++		}
++	}
++	return true;
++}
++
+ static bool HasJoinSink(Pipeline &pipeline) {
+ 	auto sink = pipeline.GetSink();
+ 	if (!sink) {
+@@ -128,7 +140,11 @@ static void ScheduleRuntimeFiltersInternal(PipelineSchedule &schedule, bool clea
+ 		dependency_check = RuntimeFilterDependencyCheck(schedule);
+ 		join_build_stages = CollectJoinBuildStages(schedule);
+ 	}
+-	reference_map_t<DynamicTableFilterSet, vector<idx_t>> sources;
++	struct FilterSource {
++		idx_t stage_idx;
++		bool small_build_only;
++	};
++	reference_map_t<DynamicTableFilterSet, vector<FilterSource>> sources;
+ 	for (idx_t stage_idx = 0; add_edges && stage_idx < schedule.stages.size(); stage_idx++) {
+ 		auto &stage = schedule.stages[stage_idx];
+ 		auto &pipeline = *stage.pipeline;
+@@ -143,12 +159,12 @@ static void ScheduleRuntimeFiltersInternal(PipelineSchedule &schedule, bool clea
+ 		    scan.function.global_initialization == TableFunctionInitialization::INITIALIZE_ON_SCHEDULE) {
+ 			continue;
+ 		}
+-		if (!join_build_stages[stage_idx] && (!scan.table_filters || (!scan.table_filters->HasFilters() &&
+-		                                                              !scan.table_filters->HasMultiColumnFilters()))) {
+-			sources[*scan.dynamic_filters].push_back(stage_idx);
+-		}
++		const auto small_build_only =
++		    join_build_stages[stage_idx] ||
++		    (scan.table_filters && (scan.table_filters->HasFilters() || scan.table_filters->HasMultiColumnFilters()));
++		sources[*scan.dynamic_filters].push_back({stage_idx, small_build_only});
+ 		for (auto &filters : scan.dynamic_filters->GetDisjunctionFilters()) {
+-			sources[filters.get()].push_back(stage_idx);
++			sources[filters.get()].push_back({stage_idx, false});
+ 		}
+ 	}
+ 
+@@ -157,6 +173,7 @@ static void ScheduleRuntimeFiltersInternal(PipelineSchedule &schedule, bool clea
+ 		auto &publication = publications[producer];
+ 		auto build_estimate = producer.children[1].get().estimated_cardinality;
+ 		auto probe_estimate = producer.children[0].get().estimated_cardinality;
++		const auto small_build = add_edges && IsSmallBuild(producer.children[1].get());
+ 		for (auto &target : producer.filter_pushdown->probe_info) {
+ 			if (clear_filters) {
+ 				// Clear previous executions before any scan can take its filter snapshot.
+@@ -170,7 +187,12 @@ static void ScheduleRuntimeFiltersInternal(PipelineSchedule &schedule, bool clea
+ 			    build_estimate >= MaxValue(probe_estimate, target.estimated_scan_cardinality)) {
+ 				continue;
+ 			}
+-			for (auto execution : source->second) {
++			for (auto &filter_source : source->second) {
++				// A small aggregate or join result can still require expensive inputs.
++				if (filter_source.small_build_only && !small_build) {
++					continue;
++				}
++				auto execution = filter_source.stage_idx;
+ 				if (dependency_check.TryAddDependency(execution, publication[0])) {
+ 					schedule.TryAddDependency(execution, publication[0]);
+ 				}
+```
+
+# Programs to repair
+
+## gen_18.cpp (compile)
+Intent: Probe runtime filter behavior with limit and offset operators in the pipeline.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_18.cpp:20:35: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE a(id INTEGER);");
+        con.Query("CREATE TABLE b(id INTEGER);");
+        con.Query("INSERT INTO a SELECT range FROM range(100);");
+        con.Query("INSERT INTO b SELECT range FROM range(10);");
+        auto res = con.Query(
+            "SELECT a.id FROM a JOIN b ON a.id = b.id ORDER BY a.id LIMIT 5;"
+        );
+        if (res->HasError()) {
+            std::cout << res->GetError() << "\n";
+        } else {
+            for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+                std::cout << res->GetValue(0, i).ToString() << "\n";
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_19.cpp (compile)
+Intent: Probe runtime filter behavior in queries featuring scalar subqueries in projection or filter lists.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_19.cpp:18:35: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_19.cpp:18:77: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE t1(id INTEGER, val INTEGER);");
+        con.Query("INSERT INTO t1 VALUES (1, 10), (2, 20);;");
+        auto res = con.Query(
+            "SELECT id, (SELECT max(val) FROM t1) as m FROM t1 ORDER BY id;"
+        );
+        if (res->HasError()) {
+            std::cout << res->GetError() << "\n";
+        } else {
+            for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+                std::cout << res->GetValue(0, i).ToString() << ", " << res->GetValue(1, i).ToString() << "\n";
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+## gen_20.cpp (compile)
+Intent: Probe runtime filter interactions with window functions in the same query tree.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_20.cpp:20:35: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_20.cpp:21:35: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_20.cpp:22:35: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE sales(dept VARCHAR, amount INTEGER);");
+        con.Query("CREATE TABLE depts(name VARCHAR, region VARCHAR);");
+        con.Query("INSERT INTO sales VALUES ('HR', 100), ('HR', 200), ('IT', 300);;");
+        con.Query("INSERT INTO depts VALUES ('HR', 'East'), ('IT', 'West');;");
+        auto res = con.Query(
+            "SELECT s.dept, s.amount, row_number() OVER (PARTITION BY s.dept ORDER BY s.amount) as rn FROM sales s JOIN depts d ON s.dept = d.name ORDER BY s.dept, s.amount;"
+        );
+        if (res->HasError()) {
+            std::cout << res->GetError() << "\n";
+        } else {
+            for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+                std::cout << res->GetValue(0, i).ToString() << ", " 
+                          << res->GetValue(1, i).ToString() << ", " 
+                          << res->GetValue(2, i).ToString() << "\n";
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << "\n";
+    }
+    return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

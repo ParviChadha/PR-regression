@@ -1,0 +1,294 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28802: Always show stored view definitions
+
+## Description
+Views created through the Relation API can have a stored query AST but no cached SQL string. `duckdb_views()` currently shows an empty definition for these views.
+
+This PR remove the empty-string check and render the stored AST.
+
+Fixes https://github.com/duckdblabs/duckdb-internal/issues/11903
+
+## Commit message
+Views created through the Relation API can have a stored query AST but
+no cached SQL string. `duckdb_views()` currently shows an empty
+definition for these views.
+
+This PR remove the empty-string check and render the stored AST.
+
+Fixes https://github.com/duckdblabs/duckdb-internal/issues/11903
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/catalog/catalog_entry/view_catalog_entry.cpp b/src/catalog/catalog_entry/view_catalog_entry.cpp
+index a3c1d870fd3..3acaff02973 100644
+--- a/src/catalog/catalog_entry/view_catalog_entry.cpp
++++ b/src/catalog/catalog_entry/view_catalog_entry.cpp
+@@ -205,10 +205,6 @@ void ViewCatalogEntry::UpdateBinding(const vector<LogicalType> &types_p, const v
+ }
+ 
+ string ViewCatalogEntry::ToSQL() const {
+-	if (sql.empty()) {
+-		//! Return empty sql with view name so pragma view_tables don't complain
+-		return sql;
+-	}
+ 	auto info = GetInfo();
+ 	info->StripCatalogQualification();
+ 	auto result = info->ToString();
+```
+
+# Programs to repair
+
+## gen_21.cpp (compile)
+Intent: Probes duckdb_views() sql column for a view constructed via the C++ Relation API where sql string might be empty.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_21.cpp:10:15: error: ‘class duckdb::Relation’ has no member named ‘HasError’
+10 |   if (status->HasError()) { std::cout << status->GetError() << "n"; return 0; }
+gen_21.cpp:10:50: error: ‘class duckdb::Relation’ has no member named ‘GetError’
+10 |   if (status->HasError()) { std::cout << status->GetError() << "n"; return 0; }
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto rel = con.Table("range(10)")->Project("id + 1 AS val");
+  auto status = rel->CreateView("v_rel");
+  if (status->HasError()) { std::cout << status->GetError() << "\n"; return 0; }
+  auto r2 = con.Query("SELECT view_name, sql FROM duckdb_views() WHERE view_name = 'v_rel' ORDER BY view_name;");
+  if (r2->HasError()) { std::cout << r2->GetError() << "\n"; } else { std::cout << r2->ToString() << "\n"; }
+  return 0;
+}
+```
+
+## gen_22.cpp (compile)
+Intent: Probes pragma view_tables behavior when querying views created via the Relation API.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_22.cpp:10:15: error: ‘class duckdb::Relation’ has no member named ‘HasError’
+10 |   if (status->HasError()) { std::cout << status->GetError() << "n"; return 0; }
+gen_22.cpp:10:50: error: ‘class duckdb::Relation’ has no member named ‘GetError’
+10 |   if (status->HasError()) { std::cout << status->GetError() << "n"; return 0; }
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto rel = con.Table("range(5)");
+  auto status = rel->CreateView("v_range");
+  if (status->HasError()) { std::cout << status->GetError() << "\n"; return 0; }
+  auto r = con.Query("PRAGMA view_tables;");
+  if (r->HasError()) { std::cout << r->GetError() << "\n"; } else { std::cout << r->ToString() << "\n"; }
+  return 0;
+}
+```
+
+## gen_23.cpp (compile)
+Intent: Probes multiple views created via Relation API to ensure all render non-empty sql definitions correctly.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_23.cpp:10:11: error: ‘class duckdb::Relation’ has no member named ‘HasError’
+10 |   if (r1->HasError() || r2->HasError()) { std::cout << "Error creating n"; return 0; }
+gen_23.cpp:10:29: error: ‘class duckdb::Relation’ has no member named ‘HasError’
+10 |   if (r1->HasError() || r2->HasError()) { std::cout << "Error creating n"; return 0; }
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto r1 = con.Table("range(3)")->CreateView("va");
+  auto r2 = con.Table("range(5)")->Aggregate("sum(id)")->CreateView("vb");
+  if (r1->HasError() || r2->HasError()) { std::cout << "Error creating views\n"; return 0; }
+  auto res = con.Query("SELECT view_name, sql FROM duckdb_views() ORDER BY view_name;");
+  if (res->HasError()) { std::cout << res->GetError() << "\n"; } else { std::cout << res->ToString() << "\n"; }
+  return 0;
+}
+```
+
+## gen_24.cpp (compile)
+Intent: Probes the internal ToSQL behavior via executing queries on information_schema.views.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_24.cpp:9:11: error: ‘class duckdb::Relation’ has no member named ‘HasError’
+9 |   if (st->HasError()) { std::cout << st->GetError() << "n"; return 0; }
+gen_24.cpp:9:42: error: ‘class duckdb::Relation’ has no member named ‘GetError’
+9 |   if (st->HasError()) { std::cout << st->GetError() << "n"; return 0; }
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto st = con.Table("range(2)")->CreateView("v_info");
+  if (st->HasError()) { std::cout << st->GetError() << "\n"; return 0; }
+  auto res = con.Query("SELECT table_name, view_definition FROM information_schema.views WHERE table_name = 'v_info' ORDER BY table_name;");
+  if (res->HasError()) { std::cout << res->GetError() << "\n"; } else { std::cout << res->ToString() << "\n"; }
+  return 0;
+}
+```
+
+## gen_25.cpp (compile)
+Intent: Probes duckdb_views() sql generation for a relation view containing a filter expression.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_25.cpp:10:11: error: ‘class duckdb::Relation’ has no member named ‘HasError’
+10 |   if (st->HasError()) { std::cout << st->GetError() << "n"; return 0; }
+gen_25.cpp:10:42: error: ‘class duckdb::Relation’ has no member named ‘GetError’
+10 |   if (st->HasError()) { std::cout << st->GetError() << "n"; return 0; }
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto rel = con.Table("range(10)")->Filter("id > 5");
+  auto st = rel->CreateView("v_filter");
+  if (st->HasError()) { std::cout << st->GetError() << "\n"; return 0; }
+  auto res = con.Query("SELECT view_name, sql FROM duckdb_views() WHERE view_name = 'v_filter' ORDER BY view_name;");
+  if (res->HasError()) { std::cout << res->GetError() << "\n"; } else { std::cout << res->ToString() << "\n"; }
+  return 0;
+}
+```
+
+## gen_26.cpp (compile)
+Intent: Probes duckdb_views() sql generation for a relation view involving a join operation.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_26.cpp:14:11: error: ‘class duckdb::Relation’ has no member named ‘HasError’
+14 |   if (st->HasError()) { std::cout << st->GetError() << "n"; return 0; }
+gen_26.cpp:14:42: error: ‘class duckdb::Relation’ has no member named ‘GetError’
+14 |   if (st->HasError()) { std::cout << st->GetError() << "n"; return 0; }
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  con.Query("CREATE TABLE t1 AS SELECT 1 AS id, 'a' AS val;");
+  con.Query("CREATE TABLE t2 AS SELECT 1 AS id, 'b' AS extra;");
+  auto r1 = con.Table("t1");
+  auto r2 = con.Table("t2");
+  auto join_rel = r1->Join(r2, "t1.id = t2.id");
+  auto st = join_rel->CreateView("v_join");
+  if (st->HasError()) { std::cout << st->GetError() << "\n"; return 0; }
+  auto res = con.Query("SELECT view_name, sql FROM duckdb_views() WHERE view_name = 'v_join' ORDER BY view_name;");
+  if (res->HasError()) { std::cout << res->GetError() << "\n"; } else { std::cout << res->ToString() << "\n"; }
+  return 0;
+}
+```
+
+## gen_27.cpp (compile)
+Intent: Probes duckdb_views() output for a view created from a relation with limit and offset applied.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_27.cpp:10:11: error: ‘class duckdb::Relation’ has no member named ‘HasError’
+10 |   if (st->HasError()) { std::cout << st->GetError() << "n"; return 0; }
+gen_27.cpp:10:42: error: ‘class duckdb::Relation’ has no member named ‘GetError’
+10 |   if (st->HasError()) { std::cout << st->GetError() << "n"; return 0; }
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto rel = con.Table("range(100)")->Limit(5, 2);
+  auto st = rel->CreateView("v_limit");
+  if (st->HasError()) { std::cout << st->GetError() << "\n"; return 0; }
+  auto res = con.Query("SELECT view_name, sql FROM duckdb_views() WHERE view_name = 'v_limit' ORDER BY view_name;");
+  if (res->HasError()) { std::cout << res->GetError() << "\n"; } else { std::cout << res->ToString() << "\n"; }
+  return 0;
+}
+```
+
+## gen_28.cpp (compile)
+Intent: Probes duckdb_views() output for a view created from an ordered relation.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_28.cpp:10:11: error: ‘class duckdb::Relation’ has no member named ‘HasError’
+10 |   if (st->HasError()) { std::cout << st->GetError() << "n"; return 0; }
+gen_28.cpp:10:42: error: ‘class duckdb::Relation’ has no member named ‘GetError’
+10 |   if (st->HasError()) { std::cout << st->GetError() << "n"; return 0; }
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto rel = con.Table("range(10)")->Order("id DESC");
+  auto st = rel->CreateView("v_order");
+  if (st->HasError()) { std::cout << st->GetError() << "\n"; return 0; }
+  auto res = con.Query("SELECT view_name, sql FROM duckdb_views() WHERE view_name = 'v_order' ORDER BY view_name;");
+  if (res->HasError()) { std::cout << res->GetError() << "\n"; } else { std::cout << res->ToString() << "\n"; }
+  return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

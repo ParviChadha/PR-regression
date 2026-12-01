@@ -1,0 +1,689 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28890: Buffer managed indexes 6a builder prefix handle
+
+## Description
+https://github.com/duckdblabs/duckdb-internal/issues/12030
+
+Ports prefix creation in ARTBuilder (CREATE INDEX) from the legacy Prefix::New to PrefixHandle::New. The last prefix node now stays pinned while the builder makes its child NodePtr point to the new leaf or inner node.
+
+PrefixHandle::New always allocates at least one prefix node, so the builder only calls it if the keys share bytes before the next node. Otherwise, the NodePtr above (the ART root, or a child of the parent inner node) points directly to the leaf or inner node, as before. Prefix::New loses its last caller and is removed.
+
+The builder's stack still holds unpinned NodePtr references into parent inner nodes; that is the next chunk.
+
+## Commit message
+https://github.com/duckdblabs/duckdb-internal/issues/12030
+
+Ports prefix creation in ARTBuilder (CREATE INDEX) from the legacy
+Prefix::New to PrefixHandle::New. The last prefix node now stays pinned
+while the builder makes its child NodePtr point to the new leaf or inner
+node.
+
+PrefixHandle::New always allocates at least one prefix node, so the
+builder only calls it if the keys share bytes before the next node.
+Otherwise, the NodePtr above (the ART root, or a child of the parent
+inner node) points directly to the leaf or inner node, as before.
+Prefix::New loses its last caller and is removed.
+
+The builder's stack still holds unpinned NodePtr references into parent
+inner nodes; that is the next chunk.
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/execution/index/art/art_builder.cpp b/src/execution/index/art/art_builder.cpp
+index 8eb83cd19f4..060f7a4891a 100644
+--- a/src/execution/index/art/art_builder.cpp
++++ b/src/execution/index/art/art_builder.cpp
+@@ -1,7 +1,8 @@
+ #include "duckdb/execution/index/art/art_builder.hpp"
+ 
++#include "duckdb/common/optional.hpp"
+ #include "duckdb/execution/index/art/art_key.hpp"
+-#include "duckdb/execution/index/art/prefix.hpp"
++#include "duckdb/execution/index/art/prefix_handle.hpp"
+ #include "duckdb/execution/index/art/leaf.hpp"
+ #include "duckdb/execution/index/art/art_operator.hpp"
+ 
+@@ -35,9 +36,16 @@ ARTConflictType ARTBuilder::Build() {
+ 				return ARTConflictType::CONSTRAINT;
+ 			}
+ 
++			// Create the prefix, if any. The tail stays pinned while we fill its child.
+ 			reference<NodePtr> node_ptr_ref(entry.node_ptr);
++			optional<PrefixHandle> tail;
+ 			auto count = UnsafeNumericCast<idx_t>(start.len - prefix_depth);
+-			Prefix::New(art, node_ptr_ref, start, prefix_depth, count);
++			if (count != 0) {
++				auto chain = PrefixHandle::New(art, start, prefix_depth, count);
++				entry.node_ptr = chain.root_ptr;
++				tail = std::move(chain.tail);
++				node_ptr_ref = tail->Child(art);
++			}
+ 
+ 			// Inline the row ID.
+ 			if (row_id_count == 1) {
+@@ -56,10 +64,16 @@ ARTConflictType ARTBuilder::Build() {
+ 			continue;
+ 		}
+ 
+-		// Create the prefix. Returns early, if the prefix_length is zero.
++		// Create the prefix, if any. The tail stays pinned while we fill its child.
+ 		reference<NodePtr> node_ptr_ref(entry.node_ptr);
++		optional<PrefixHandle> tail;
+ 		auto prefix_length = entry.depth - prefix_depth;
+-		Prefix::New(art, node_ptr_ref, start, prefix_depth, prefix_length);
++		if (prefix_length != 0) {
++			auto chain = PrefixHandle::New(art, start, prefix_depth, prefix_length);
++			entry.node_ptr = chain.root_ptr;
++			tail = std::move(chain.tail);
++			node_ptr_ref = tail->Child(art);
++		}
+ 
+ 		vector<idx_t> child_offsets;
+ 		child_offsets.emplace_back(entry.start);
+diff --git a/src/execution/index/art/prefix.cpp b/src/execution/index/art/prefix.cpp
+index 4feaeab203f..44e51f417d3 100644
+--- a/src/execution/index/art/prefix.cpp
++++ b/src/execution/index/art/prefix.cpp
+@@ -2,7 +2,6 @@
+ 
+ #include "duckdb/common/swap.hpp"
+ #include "duckdb/execution/index/art/art.hpp"
+-#include "duckdb/execution/index/art/art_key.hpp"
+ #include "duckdb/execution/index/art/base_leaf.hpp"
+ #include "duckdb/execution/index/art/base_node.hpp"
+ #include "duckdb/execution/index/art/const_prefix_handle.hpp"
+@@ -54,20 +53,6 @@ Prefix Prefix::NewInternal(ART &art, NodePtr &node_ptr, const data_ptr_t data, c
+ 	return prefix;
+ }
+ 
+-void Prefix::New(ART &art, reference<NodePtr> &node_ptr_ref, const ARTKey &key, const idx_t depth, idx_t count) {
+-	idx_t offset = 0;
+-
+-	while (count) {
+-		auto min = MinValue(UnsafeNumericCast<idx_t>(art.PrefixCount()), count);
+-		auto this_count = UnsafeNumericCast<uint8_t>(min);
+-		auto prefix = NewInternal(art, node_ptr_ref, key.data, this_count, offset + depth);
+-
+-		node_ptr_ref = *prefix.child_slot;
+-		offset += this_count;
+-		count -= this_count;
+-	}
+-}
+-
+ void Prefix::Reduce(ART &art, NodePtr &node_ptr, const idx_t pos) {
+ 	D_ASSERT(node_ptr.HasMetadata());
+ 	D_ASSERT(pos < art.PrefixCount());
+diff --git a/src/include/duckdb/execution/index/art/prefix.hpp b/src/include/duckdb/execution/index/art/prefix.hpp
+index ed65a1279ef..97eef79763e 100644
+--- a/src/include/duckdb/execution/index/art/prefix.hpp
++++ b/src/include/duckdb/execution/index/art/prefix.hpp
+@@ -13,8 +13,6 @@
+ 
+ namespace duckdb {
+ 
+-class ARTKey;
+-
+ //! Prefix is a wrapper class to access a prefix.
+ //! The prefix contains up to the ART's prefix size bytes and an additional byte for the count.
+ //! It also contains a child NodePtr.
+@@ -41,9 +39,6 @@ public:
+ 	static uint8_t GetByte(const ART &art, const NodePtr &node_ptr, const uint8_t pos);
+ 
+ public:
+-	//! Get a new list of prefix nodes. The node reference holds the child of the last prefix node.
+-	static void New(ART &art, reference<NodePtr> &node_ptr_ref, const ARTKey &key, const idx_t depth, idx_t count);
+-
+ 	//! Removes up to pos bytes from the prefix.
+ 	//! Shifts all subsequent bytes by pos. Frees empty nodes.
+ 	static void Reduce(ART &art, NodePtr &node_ptr, const idx_t pos);
+```
+
+# Programs to repair
+
+## gen_01.cpp (compile)
+Intent: Probes basic ART index creation and prefix building on a simple string column.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_01.cpp:21:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto res = con.Query("CREATE TABLE test (a VARCHAR);");
+		if (res->HasError()) std::cout << res->GetError() << "\n";
+		res = con.Query("INSERT INTO test VALUES ('hello'), ('world');");
+		if (res->HasError()) std::cout << res->GetError() << "\n";
+		res = con.Query("CREATE INDEX idx ON test (a);");
+		if (res->HasError()) std::cout << res->GetError() << "\n";
+		res = con.Query("SELECT a FROM test ORDER BY a;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << "\n";
+		} else {
+			for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+				std::cout << res->GetValue(0, i).ToString() << "\n";
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_02.cpp (compile)
+Intent: Probes ART prefix construction when multiple strings share a long common prefix exceeding standard limits.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_02.cpp:18:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE test (a VARCHAR);");
+		con.Query("INSERT INTO test VALUES ('abcdefghijklmnopqrstuvwxyz1'), ('abcdefghijklmnopqrstuvwxyz2'), ('abcdefghijklmnopqrstuvwxyz3');");
+		con.Query("CREATE INDEX idx ON test (a);");
+		auto res = con.Query("SELECT a FROM test ORDER BY a;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << "\n";
+		} else {
+			for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+				std::cout << res->GetValue(0, i).ToString() << "\n";
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_04.cpp (compile)
+Intent: Probes index creation on an empty table to verify edge case handling of ARTBuilder with zero rows.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_04.cpp:16:43: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE test (a VARCHAR);");
+		con.Query("CREATE INDEX idx ON test (a);");
+		auto res = con.Query("SELECT COUNT(*) FROM test;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << "\n";
+		} else {
+			std::cout << res->GetValue(0, 0).ToString() << "\n";
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_05.cpp (compile)
+Intent: Probes index creation on a single-row table to check prefix handling when no child split occurs.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_05.cpp:17:43: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE test (a VARCHAR);");
+		con.Query("INSERT INTO test VALUES ('only_one');");
+		con.Query("CREATE INDEX idx ON test (a);");
+		auto res = con.Query("SELECT a FROM test;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << "\n";
+		} else {
+			std::cout << res->GetValue(0, 0).ToString() << "\n";
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_06.cpp (compile)
+Intent: Probes ART index creation and prefix handling over binary BLOB data types.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_06.cpp:18:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE test (a BLOB);");
+		con.Query("INSERT INTO test VALUES ('\x00\x01\x02'::BLOB), ('\x00\x01\x03'::BLOB);;");
+		con.Query("CREATE INDEX idx ON test (a);");
+		auto res = con.Query("SELECT length(a) FROM test ORDER BY a;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << "\n";
+		} else {
+			for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+				std::cout << res->GetValue(0, i).ToString() << "\n";
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_07.cpp (compile)
+Intent: Probes ART builder with many duplicate keys, testing leaf node inlining and duplicate row ID management.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_07.cpp:17:43: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE test (a VARCHAR);");
+		con.Query("INSERT INTO test SELECT 'dup' FROM range(50);");
+		con.Query("CREATE INDEX idx ON test (a);");
+		auto res = con.Query("SELECT COUNT(*) FROM test;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << "\n";
+		} else {
+			std::cout << res->GetValue(0, 0).ToString() << "\n";
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_08.cpp (compile)
+Intent: Probes ART index building on integer columns which undergo endian-aware serialization.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_08.cpp:18:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE test (a INTEGER);");
+		con.Query("INSERT INTO test VALUES (10), (20), (5), (100);;");
+		con.Query("CREATE INDEX idx ON test (a);");
+		auto res = con.Query("SELECT a FROM test ORDER BY a;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << "\n";
+		} else {
+			for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+				std::cout << res->GetValue(0, i).ToString() << "\n";
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_09.cpp (compile)
+Intent: Probes ART builder behavior with multi-column (composite) indices.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_09.cpp:18:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_09.cpp:18:93: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE test (a VARCHAR, b INTEGER);");
+		con.Query("INSERT INTO test VALUES ('x', 1), ('x', 2), ('y', 1);");
+		con.Query("CREATE INDEX idx ON test (a, b);");
+		auto res = con.Query("SELECT a, b FROM test ORDER BY a, b;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << "\n";
+		} else {
+			for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+				std::cout << res->GetValue(0, i).ToString() << ", " << res->GetValue(1, i).ToString() << "\n";
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_10.cpp (compile)
+Intent: Probes ART index building on columns containing NULL values.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_10.cpp:18:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE test (a VARCHAR);");
+		con.Query("INSERT INTO test VALUES ('hello'), (NULL), ('world');");
+		con.Query("CREATE INDEX idx ON test (a);");
+		auto res = con.Query("SELECT a FROM test ORDER BY a NULLS FIRST;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << "\n";
+		} else {
+			for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+				std::cout << res->GetValue(0, i).ToString() << "\n";
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_11.cpp (compile)
+Intent: Probes dropping and recreating an index to verify clean deallocation of prefix nodes and inner structures.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_11.cpp:20:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE test (a VARCHAR);");
+		con.Query("INSERT INTO test VALUES ('foo'), ('bar');");
+		con.Query("CREATE INDEX idx ON test (a);");
+		con.Query("DROP INDEX idx;");
+		con.Query("CREATE INDEX idx ON test (a);");
+		auto res = con.Query("SELECT a FROM test ORDER BY a;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << "\n";
+		} else {
+			for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+				std::cout << res->GetValue(0, i).ToString() << "\n";
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_12.cpp (compile)
+Intent: Probes ART builder with a diverse range of string prefixes of various lengths.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_12.cpp:17:43: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE test (a VARCHAR);");
+		con.Query("INSERT INTO test SELECT 'val_' || range FROM range(100);");
+		con.Query("CREATE INDEX idx ON test (a);");
+		auto res = con.Query("SELECT COUNT(*) FROM test;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << "\n";
+		} else {
+			std::cout << res->GetValue(0, 0).ToString() << "\n";
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_13.cpp (compile)
+Intent: Probes ART prefix construction containing multibyte UTF-8 characters.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_13.cpp:18:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE test (a VARCHAR);");
+		con.Query("INSERT INTO test VALUES ('café'), ('cafeteria'), ('coffee');");
+		con.Query("CREATE INDEX idx ON test (a);");
+		auto res = con.Query("SELECT a FROM test ORDER BY a;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << "\n";
+		} else {
+			for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+				std::cout << res->GetValue(0, i).ToString() << "\n";
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_14.cpp (compile)
+Intent: Probes PRIMARY KEY table definition which implicitly builds an ART index under the hood.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_14.cpp:17:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE test (a VARCHAR PRIMARY KEY);");
+		con.Query("INSERT INTO test VALUES ('one'), ('two'), ('three');");
+		auto res = con.Query("SELECT a FROM test ORDER BY a;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << "\n";
+		} else {
+			for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+				std::cout << res->GetValue(0, i).ToString() << "\n";
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_15.cpp (compile)
+Intent: Probes ART builder stability and node allocation with a larger dataset.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_15.cpp:17:43: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE test (a INTEGER, b VARCHAR);");
+		con.Query("INSERT INTO test SELECT range, 'str_' || range FROM range(1000);");
+		con.Query("CREATE INDEX idx ON test (b);");
+		auto res = con.Query("SELECT COUNT(*) FROM test;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << "\n";
+		} else {
+			std::cout << res->GetValue(0, 0).ToString() << "\n";
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+## gen_16.cpp (compile)
+Intent: Probes ART prefix construction when keys include empty strings as edge cases.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_16.cpp:18:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE test (a VARCHAR);");
+		con.Query("INSERT INTO test VALUES (''), ('a'), ('ab');");
+		con.Query("CREATE INDEX idx ON test (a);");
+		auto res = con.Query("SELECT length(a) FROM test ORDER BY a;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << "\n";
+		} else {
+			for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+				std::cout << res->GetValue(0, i).ToString() << "\n";
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << "\n";
+	}
+	return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

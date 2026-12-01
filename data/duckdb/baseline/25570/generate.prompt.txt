@@ -1,0 +1,149 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #25570: Allow Pinning/Unpinning of ColumnReader::block
+
+## Description
+`ColumnReader::block`, the buffer holding each page's decompressed data, was previously allocated with an `Allocator` and was always kept pinned.
+
+This moves `block` onto the buffer manager (`BlockHandle`/`BufferHandle`), pinning it only around each vector's read and unpinning it in between. `ByteBuffer` was changed to use an offset-based cursor instead of an absolute pointer. Further, every decoder that caches a pointer into `block` (dictionary, RLE, delta-binary-packed, byte-stream-split) now rebases itself against the new address after each re-pin.
+
+One buffer was deliberately left on `Allocator`: the bloom filter built while writing a dictionary page. It's short-lived and never re-pinned, so buffer-manager tracking would only add overhead there with no eviction benefit.
+
+I ran a small benchmark locally, no speed regression, and it now keeps working once memory gets tight enough that main just runs out of memory.
+
+Also includes a small unrelated build fix in `expression_binder.cpp` I hit along the way.
+
+This looks like a lot of changes, but a lot of the changes are because many of the functions were renamed for formatting reasons (ie. `inc()` -> `Inc()`).
+
+## Commit message
+`ColumnReader::block`, the buffer holding each page's decompressed data,
+was previously allocated with an `Allocator` and was always kept pinned.
+
+This moves `block` onto the buffer manager
+(`BlockHandle`/`BufferHandle`), pinning it only around each vector's
+read and unpinning it in between. `ByteBuffer` was changed to use an
+offset-based cursor instead of an absolute pointer. Further, every
+decoder that caches a pointer into `block` (dictionary, RLE,
+delta-binary-packed, byte-stream-split) now rebases itself against the
+new address after each re-pin.
+
+One buffer was deliberately left on `Allocator`: the bloom filter built
+while writing a dictionary page. It's short-lived and never re-pinned,
+so buffer-manager tracking would only add overhead there with no
+eviction benefit.
+
+I ran a small benchmark locally, no speed regression, and it now keeps
+working once memory gets tight enough that main just runs out of memory.
+
+Also includes a small unrelated build fix in `expression_binder.cpp` I
+hit along the way.
+
+This looks like a lot of changes, but a lot of the changes are because
+many of the functions were renamed for formatting reasons (ie. `inc()`
+-> `Inc()`).
+
+## Discussion before merge
+- lnkuiper: I had Codex look into performance regressions and it found 2-4% regressions and it came up with this patch:
+```diff
+index 7475d49a3f3..acd8de51194 100644
+--- a/extension/parquet/column_reader.cpp
++++ b/extension/parquet/column_reader.cpp
+@@ -489,7 +489,7 @@ void ColumnReader::PreparePageV2(PageHeader &page_hdr) {
+ 
+ 	if (compressed_bytes > 0) {
+ 		ResizeableBuffer compressed_buffer;
+-		compressed_buffer.Resize(GetBufferManager(), compressed_bytes);
++		compressed_buffer.Resize(GetAllocator(), compressed_bytes);
+ 
+ 		ReadData(compressed_buffer.GetCurrentLoc(), compressed_bytes, page_hdr.type);
+ 
+@@ -537,7 +537,7 @@ void ColumnReader::PreparePage(PageHeader &page_hdr) {
+ 	}
+ 
+ 	ResizeableBuffer compressed_buffer;
+-	compressed_buffer.Resize(GetBufferManager(), compressed_page_size + 1);
++	compressed_buffer.Resize(GetAllocator(), compressed_page_size + 1);
+ 	ReadData(compressed_buffer.GetCurrentLoc(), compressed_page_size, page_hdr.type);
+ 
+ 	DecompressInternal(chunk->meta_data.codec, compressed_buffer.GetCurrentLoc(), compressed_page_size,
+@@ -912,11 +912,9 @@ void ColumnReader::DirectSelect(ColumnReaderInput &input, Vector &result, const
+ 	BeginRead(define_out, repeat_out);
+ 	auto rea
+[... truncated, 6313 more characters]
+- duckdblabs-bot: This pull request is stale because it has been open 21 days with no activity. Remove stale label or comment or this will be closed in 7 days.
+- maiadegraaf: Hi @lnkuiper, thanks for the pointers on the regressions. I implemented your proposed changes but a benchmark after revealed that most of the slowdown was actually somewhere else, and I actually went through several iterations to try and narrow it down:
+
+| | before patch suggestion | with patch + scratch-buffer extensions ([`1844327`](https://github.com/duckdb/duckdb/commit/1844327b8bc)) | + pow2 alloc fix ([`6ed74be`](https://github.com/duckdb/duckdb/commit/6ed74be19a5)) | final, + eviction-queue skip ([`0b6f445`](https://github.com/duckdb/duckdb/commit/0b6f445880b)) |
+|---|---|---|---|---|
+| geomean | 2–4% (your Codex run) | +2.1% | +2.4% | **+0.3–1.2%** (4 runs) |
+| q13 (worst) | — | +9.6% | +1.3% | within ±3% |
+| q13 page faults/run | — | ~23k | ~3.5k | ~3.5k |
+
+The leftover slowdown is the per-vector pin/unpin itself, so there's no real workaround without holding pins longer.
+- lnkuiper: Thanks, LGTM now! :)
+- Mytherin: This seems a bit error-prone - if we forget to call this rebase we run into issues. Would it be possible for the decoders to instead refer to the block and get the pointer from there instead of storing one?
+- maiadegraaf: Doing it via block directly would mean every `Read()`/`Skip()` in these decode loops resolves the pointer through an extra indirection instead of a direct dereference. I could add an extra `D_ASSERT` instead to catch a missing `Rebase()`?
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/storage/buffer/buffer_pool.cpp b/src/storage/buffer/buffer_pool.cpp
+index d11a9ba3818..1c717703e6f 100644
+--- a/src/storage/buffer/buffer_pool.cpp
++++ b/src/storage/buffer/buffer_pool.cpp
+@@ -323,9 +323,10 @@ bool BufferPool::AddToEvictionQueue(BlockLock &lock, shared_ptr<BlockHandle> &ha
+ 	// (uncontended) lock of the freshly created block before calling.
+ 	memory.VerifyMutex(lock);
+ 	D_ASSERT(memory.GetReaders() == 0);
+-	// Repeated hash-table appends can reuse an entry while leaving the block evictable.
++	// Reusing the entry keeps a stale queue position, so a block in active use can be evicted earlier under pressure.
++	const auto tag = memory.GetMemoryTag();
+ 	if (!track_eviction_timestamps && memory.GetBufferType() == FileBufferType::MANAGED_BUFFER &&
+-	    memory.GetMemoryTag() == MemoryTag::HASH_TABLE && memory.HasLiveQueueEntry(lock)) {
++	    (tag == MemoryTag::HASH_TABLE || tag == MemoryTag::PARQUET_READER) && memory.HasLiveQueueEntry(lock)) {
+ 		return false;
+ 	}
+ 	auto &queue = GetEvictionQueueForBlockMemory(memory);
+```
+
+# Task
+Write 20 test programs for this pull request. Return JSON with a "tests" array; each item has "name" (short snake_case), "intent" (one sentence: what behavior it probes) and "code" (the complete C++ program).

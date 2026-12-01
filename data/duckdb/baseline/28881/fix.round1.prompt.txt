@@ -1,0 +1,654 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28881: C++ API: StartupOptions::Set, runtime DECIMAL access, windows.h compatibility
+
+## Description
+Small fixes and additions to the stable C++ API (`tools/cpp`), found while porting [duckdb-odbc](https://github.com/Robinho-MR/duckdb-odbc/pull/1) from DuckDB's internal C++ classes to `duckdb::cxx`. None of them changes the C API or the engine.
+
+### `StartupOptions::Set(name, value)`
+
+`StartupOptions` only had five dedicated setters, while `duckdb_v2_instance_create_with_options` accepts any option by name. So the C++ API couldn't set any startup-only option that lacks a setter, for example:
+- `duckdb_api`, which every client sets to identify itself (the ODBC driver sets `odbc`);
+- `access_mode`;
+- `extension_repository_directory`;
+- any startup-only option a user puts in a connection string.
+
+`Set` forwards a (name, value) pair to the C API, in the textual form SQL `SET` accepts. Pairs are applied in the order given, after the dedicated setters, so a later value wins. Options that need a running instance (`allowed_directories`, ...) still go through `Instance::GetConfig()`, as the C API documents.
+
+### `Value::GetDecimal()` and a public `Value::CreateDecimal()`
+
+`Value::Get<WIDTH, SCALE>()` and `Value::Create(decimal_t<WIDTH, SCALE>)` need the width and scale at compile time. A driver learns them at runtime, from a result column (`SQL_C_NUMERIC`) or a bound parameter (`SQL_NUMERIC` with a precision and scale). Until now it couldn't read the unscaled integer of a DECIMAL, nor create one, without going through text.
+
+- `Value::GetDecimal()` returns a `RuntimeDecimal {int128_t value; uint8_t width; uint8_t scale;}`, through `duckdb_v2_value_get_decimal`.
+- `Value::CreateDecimal(factory, int128_t value, width, scale)` was already the private runtime forwarder of the typed constructor; it is now public and documented.
+- C API change: `duckdb_v2_value_create_decimal` now returns `ERROR_INPUT_INVALID` for a value with more digits than the declared width. Before, it only checked the storage tier, so e.g. 10000 at `DECIMAL(4,0)` (or anything past 10^38 at width 38) built a value that failed on bind or asserted in `ToText()`. INT16 and INT32 tier overflows used to surface as an INTERNAL cast error; they are now `ERROR_INPUT_INVALID` too.
+
+### Compile when `<windows.h>` was included first
+
+`<windows.h>` defines `DELETE` and `IGNORE` as macros. That turns the `StatementType::DELETE` and `FunctionCollationHandling::IGNORE` enumerators into syntax errors for any Windows consumer that includes it before `duckdb_cpp.hpp`, which an ODBC driver must. The header now sets both macros aside with `push_macro`/`pop_macro` while it is parsed. These two are the only Windows macros among the header's enumerators. Separately, `AddString` and `AddBlob` now call `(std::numeric_limits<uint32_t>::max)()`, so the `max` macro (without `NOMINMAX`) does not break them.
+
+### Tests
+
+New cases in `tools/cpp/tests` cover:
+- startup-only options and aliases, override order, bad values and unknown names;
+- options that need a running instance;
+- runtime DECIMALs across every storage tier, the typed constructor, a query result, and out-of-range width, scale and value, plus non-DECIMAL and NULL values.
+
+`unittest "[cpp_api]"`: all 218 test cases pass (4248 assertions).
+
+## Commit message
+Small fixes and additions to the stable C++ API (`tools/cpp`), found
+while porting
+[duckdb-odbc](https://github.com/Robinho-MR/duckdb-odbc/pull/1) from
+DuckDB's internal C++ classes to `duckdb::cxx`. None of them changes the
+C API or the engine.
+
+### `StartupOptions::Set(name, value)`
+
+`StartupOptions` only had five dedicated setters, while
+`duckdb_v2_instance_create_with_options` accepts any option by name. So
+the C++ API couldn't set any startup-only option that lacks a setter,
+for example:
+- `duckdb_api`, which every client sets to identify itself (the ODBC
+driver sets `odbc`);
+- `access_mode`;
+- `extension_repository_directory`;
+- any startup-only option a user puts in a connection string.
+
+`Set` forwards a (name, value) pair to the C API, in the textual form
+SQL `SET` accepts. Pairs are applied in the order given, after the
+dedicated setters, so a later value wins. Options that need a running
+instance (`allowed_directories`, ...) still go through
+`Instance::GetConfig()`, as the C API documents.
+
+### `Value::GetDecimal()` and a public `Value::CreateDecimal()`
+
+`Value::Get<WIDTH, SCALE>()` and `Value::Create(decimal_t<WIDTH,
+SCALE>)` need the width and scale at compile time. A driver learns them
+at runtime, from a result column (`SQL_C_NUMERIC`) or a bound parameter
+(`SQL_NUMERIC` with a precision and scale). Until now it couldn't read
+the unscaled integer of a DECIMAL, nor create one, without going through
+text.
+
+- `Value::GetDecimal()` returns a `RuntimeDecimal {int128_t value;
+uint8_t width; uint8_t scale;}`, through `duckdb_v2_value_get_decimal`.
+- `Value::CreateDecimal(factory, int128_t value, width, scale)` was
+already the private runtime forwarder of the typed constructor; it is
+now public and documented.
+- C API change: `duckdb_v2_value_create_decimal` now returns
+`ERROR_INPUT_INVALID` for a value with more digits than the declared
+width. Before, it only checked the storage tier, so e.g. 10000 at
+`DECIMAL(4,0)` (or anything past 10^38 at width 38) built a
+[... truncated, 1186 more characters]
+
+## Discussion before merge
+- Robinho-MR: Merged main in e08a632a0f7 to resolve the conflict with #26955 (DECIMAL widths up to 255). The width check from 1f8d0a3c2ad now applies only to widths below 39: a 128-bit value always fits a wider decimal, which is stored as BIGNUM. The `value_create_decimal` docs combine the 1..255 range with the digit check. I also dropped the C++ API test expecting width 39 to be rejected, since main now accepts it. `[cpp_api]` and `[capi_v2]` pass on reldebug.
+- duckdb-bot: The width guarantee at `tools/cpp/duckdb_cpp.hpp:2115` is not enforced: `BuildDecimal` limits storage tiers, leaving INT128 unchecked. The typed API already behaved this way; this PR adds the promise. `Value::CreateDecimal(factory, int128_t {10000, 0}, 4, 0)` prints `10000`; binding fails with `Serialization Error: Failed to deserialize value: value is not valid for type DECIMAL(4,0)`. `Value::CreateDecimal(factory, int128_t {0, INT64_MIN}, 38, 0)` asserts in `ToText()` (`cast_helpers.cpp:213`, `value > NumericLimits<hugeint_t>::Minimum()`). I would replace tier limits after width/scale validation with this width check and update `src/include/duckdb_v2.h:16678` (“is not range-checked against the width”), or remove the promise.
+
+```cpp
+	auto value = Convert(in_value);
+	if (value >= Hugeint::POWERS_OF_TEN[width] || value <= -Hugeint::POWERS_OF_TEN[width]) {
+		throw InvalidInputException("value does not fit the declared DECIMAL width");
+	}
+	if (width > Decimal::MAX_WIDTH_INT64) {
+		return Value::DECIMAL(value, width, scale);
+	}
+	return Value::DECIMAL(Hugeint::Cast<int64_t>(value), width, scale);
+```
+- duckdb-bot: `<windows.h>` compatibility remains incomplete at `tools/cpp/duckdb_cpp.hpp:51`. Without `NOMINMAX`, its `max(a, b)` macro breaks `AddString` and `AddBlob` at `tools/cpp/duckdb_cpp.hpp:2453` and `tools/cpp/duckdb_cpp.hpp:2468`: `macro "max" requires 2 arguments, but only 1 given`. This is pre-existing and outside the enumerators, so the description's enumerator claim holds. libstdc++ hides it by undefining macros present before standard headers; gcc and clang fail when macros follow those headers, as with MSVC's STL. Parenthesizing both calls fixes those builds; MSVC was unavailable:
+
+```cpp
+		if (data.size() > (std::numeric_limits<uint32_t>::max)()) {
+```
+- duckdb-bot: The assertion at `tools/cpp/tests/test_cpp_api_types_values.cpp:504` also passes before this PR. `Exception` catches both the old `INTERNAL Error: Information loss on integer cast` and the new invalid input error for INT16/INT32 overflow (`40000` at width 4, `3000000000` at width 9). Consequently, it does not pin the improvement. I would check `HasErrorCode(DUCKDB_V2_ERROR_INPUT_INVALID)` here, add the INT32 case below, and note the v2 C API behavior change in the description, which currently says there is none. These test and description changes need not block.
+
+```cpp
+	REQUIRE_THROWS_MATCHES(Value::CreateDecimal(factory, int128_t {3000000000ULL, 0}, 9, 0), Exception,
+	                       HasErrorCode(DUCKDB_V2_ERROR_INPUT_INVALID));
+```
+- Robinho-MR: Fixed in 1f8d0a3c2ad. `BuildDecimal` now checks `|value| < 10^width` after validating width and scale, then picks the hugeint or int64 form, using the check you suggested. `TRY`-less creation of `10000` at `DECIMAL(4,0)` or `{0, INT64_MIN}` at width 38 now returns `ERROR_INPUT_INVALID`. The `duckdb_v2.h` / `value.yaml` docs now say so instead of "not range-checked against the width".
+- Robinho-MR: Fixed in 1f8d0a3c2ad: both calls in `AddString` and `AddBlob` are now `(std::numeric_limits<uint32_t>::max)()`. I have not built with MSVC either.
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/include/duckdb_v2.h b/src/include/duckdb_v2.h
+index b39a8bb3fb1..8ea0c37abcc 100644
+--- a/src/include/duckdb_v2.h
++++ b/src/include/duckdb_v2.h
+@@ -16682,10 +16682,9 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_value_create_interval(duckdb_v2_factory_h
+  *
+  * The value is scaled by 10^scale, so (18500, 18, 3) is 18.500. width is the total digit count and must be 1..255, the
+  * range of the uint8_t parameter; scale is the number of digits after the point and must not exceed width. Violating
+- * either returns ERROR_INPUT_INVALID, as does a value too wide for the storage tier the width selects. Widths above 38
+- * build a wide decimal stored as BIGNUM, for which the 128-bit backing integer always fits. The value itself is not
+- * range-checked against the width; value_cast is the validating path, and the one that reaches decimals wider than 255
+- * digits.
++ * either returns ERROR_INPUT_INVALID, as does a value that does not fit in width digits. Widths above 38 build a wide
++ * decimal stored as BIGNUM, for which the 128-bit backing integer always fits. value_cast reaches decimals wider than
++ * 255 digits.
+  *
+  * history:
+  * - unstable: v2.0.0
+diff --git a/src/main/capi/v2/capi_v2_value.cpp b/src/main/capi/v2/capi_v2_value.cpp
+index a0cec44f9d7..6d5e1baacb4 100644
+--- a/src/main/capi/v2/capi_v2_value.cpp
++++ b/src/main/capi/v2/capi_v2_value.cpp
+@@ -105,8 +105,8 @@ LogicalType RequireValueType(duckdb_v2_logical_type_handle type) {
+ 
+ // The DECIMAL storage tier follows from the width, and the engine's hugeint
+ // constructor covers only the widest one, so the narrower tiers go through the
+-// int64 form. Width and scale are gated here: an out-of-range pair would build
+-// a broken type rather than a bad value. The uint8_t parameters reach widths
++// int64 form. Width, scale and the value's digit count are gated here: either
++// would otherwise build a broken value. The uint8_t parameters reach widths
+ // up to 255; wider decimals are built through value_cast.
+ Value BuildDecimal(const duckdb_v2_hugeint_t *in_value, uint8_t width, uint8_t scale) {
+ 	if (width < 1) {
+@@ -116,16 +116,17 @@ Value BuildDecimal(const duckdb_v2_hugeint_t *in_value, uint8_t width, uint8_t s
+ 		throw InvalidInputException(": DECIMAL scale cannot exceed the width");
+ 	}
+ 	auto value = Convert(in_value);
++	// a 128-bit value has at most 39 digits, so only narrower widths can be exceeded
++	if (width < Hugeint::CACHED_POWERS_OF_TEN &&
++	    (value >= Hugeint::POWERS_OF_TEN[width] || value <= -Hugeint::POWERS_OF_TEN[width])) {
++		throw InvalidInputException("value does not fit the declared DECIMAL width");
++	}
+ 	auto type = LogicalType::DECIMAL(width, scale);
+ 	if (type.InternalType() == PhysicalType::INT128 || type.InternalType() == PhysicalType::VARCHAR) {
+ 		// the hugeint constructor also builds the BIGNUM storage of a wide decimal (width > 38)
+ 		return Value::DECIMAL(value, width, scale);
+ 	}
+-	int64_t narrow = 0;
+-	if (!Hugeint::TryCast<int64_t>(value, narrow)) {
+-		throw InvalidInputException("value does not fit the storage tier of the declared width");
+-	}
+-	return Value::DECIMAL(narrow, width, scale);
++	return Value::DECIMAL(Hugeint::Cast<int64_t>(value), width, scale);
+ }
+ 
+ // BIT carries a mandatory padding-header byte, BIGNUM a header plus at least
+```
+
+# Programs to repair
+
+## gen_01.cpp (compile)
+Intent: Verify that StartupOptions::Set can apply arbitrary configuration settings like duckdb_api.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_01.cpp:7:17: error: ‘StartupOptions’ is not a member of ‘duckdb’
+gen_01.cpp:8:9: error: ‘options’ was not declared in this scope
+gen_01.cpp:15:45: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::StartupOptions options;
+        options.Set("duckdb_api", "odbc");
+        duckdb::DuckDB db(options);
+        duckdb::Connection con(db);
+        auto res = con.Query("PRAGMA duckdb_api;");
+        if (res->HasError()) {
+            std::cout << "Error: " << res->GetError() << std::endl;
+        } else {
+            std::cout << "Result: " << res->GetValue(0, 0).ToString() << std::endl;
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_02.cpp (compile)
+Intent: Verify that multiple StartupOptions::Set calls apply in order and subsequent values override earlier ones.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_02.cpp:7:17: error: ‘StartupOptions’ is not a member of ‘duckdb’
+gen_02.cpp:8:9: error: ‘options’ was not declared in this scope
+gen_02.cpp:16:45: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::StartupOptions options;
+        options.Set("access_mode", "READ_ONLY");
+        options.Set("access_mode", "READ_WRITE");
+        duckdb::DuckDB db(options);
+        duckdb::Connection con(db);
+        auto res = con.Query("SELECT current_setting('access_mode');");
+        if (res->HasError()) {
+            std::cout << "Error: " << res->GetError() << std::endl;
+        } else {
+            std::cout << "Result: " << res->GetValue(0, 0).ToString() << std::endl;
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_03.cpp (compile)
+Intent: Verify that setting an unknown option name via StartupOptions::Set throws an error.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_03.cpp:7:17: error: ‘StartupOptions’ is not a member of ‘duckdb’
+gen_03.cpp:8:9: error: ‘options’ was not declared in this scope
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::StartupOptions options;
+        options.Set("non_existent_option_xyz", "123");
+        duckdb::DuckDB db(options);
+        std::cout << "Opened successfully without error" << std::endl;
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_04.cpp (compile)
+Intent: Verify that passing an invalid value type or string to a known option throws an error.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_04.cpp:7:17: error: ‘StartupOptions’ is not a member of ‘duckdb’
+gen_04.cpp:8:9: error: ‘options’ was not declared in this scope
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::StartupOptions options;
+        options.Set("threads", "not_a_number");
+        duckdb::DuckDB db(options);
+        std::cout << "Opened successfully" << std::endl;
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_05.cpp (compile)
+Intent: Verify that Value::CreateDecimal successfully creates valid decimals across storage tiers.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_05.cpp:9:9: error: ‘duckdb_v2_factory_handle’ was not declared in this scope
+gen_05.cpp:10:9: error: ‘duckdb_v2_hugeint_t’ was not declared in this scope; did you mean ‘duckdb_uhugeint’?
+gen_05.cpp:11:39: error: ‘CreateDecimal’ is not a member of ‘duckdb::Value’
+gen_05.cpp:11:53: error: ‘factory’ was not declared in this scope
+gen_05.cpp:11:62: error: ‘val’ was not declared in this scope
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        duckdb_v2_factory_handle factory = nullptr;
+        duckdb_v2_hugeint_t val = {12345, 0};
+        auto val_obj = duckdb::Value::CreateDecimal(factory, val, 9, 2);
+        std::cout << "Value created successfully: " << val_obj.ToString() << std::endl;
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_06.cpp (compile)
+Intent: Verify that Value::CreateDecimal rejects a value exceeding the declared decimal width.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_06.cpp:9:9: error: ‘duckdb_v2_factory_handle’ was not declared in this scope
+gen_06.cpp:10:9: error: ‘duckdb_v2_hugeint_t’ was not declared in this scope; did you mean ‘duckdb_uhugeint’?
+gen_06.cpp:11:39: error: ‘CreateDecimal’ is not a member of ‘duckdb::Value’
+gen_06.cpp:11:53: error: ‘factory’ was not declared in this scope
+gen_06.cpp:11:62: error: ‘val’ was not declared in this scope
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        duckdb_v2_factory_handle factory = nullptr;
+        duckdb_v2_hugeint_t val = {10000, 0};
+        auto val_obj = duckdb::Value::CreateDecimal(factory, val, 4, 0);
+        std::cout << "Value created: " << val_obj.ToString() << std::endl;
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_07.cpp (compile)
+Intent: Verify that Value::CreateDecimal rejects a scale larger than the width.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_07.cpp:9:9: error: ‘duckdb_v2_factory_handle’ was not declared in this scope
+gen_07.cpp:10:9: error: ‘duckdb_v2_hugeint_t’ was not declared in this scope; did you mean ‘duckdb_uhugeint’?
+gen_07.cpp:11:39: error: ‘CreateDecimal’ is not a member of ‘duckdb::Value’
+gen_07.cpp:11:53: error: ‘factory’ was not declared in this scope
+gen_07.cpp:11:62: error: ‘val’ was not declared in this scope
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        duckdb_v2_factory_handle factory = nullptr;
+        duckdb_v2_hugeint_t val = {100, 0};
+        auto val_obj = duckdb::Value::CreateDecimal(factory, val, 2, 5);
+        std::cout << "Value created: " << val_obj.ToString() << std::endl;
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_08.cpp (compile)
+Intent: Verify that Value::CreateDecimal rejects zero width.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_08.cpp:9:9: error: ‘duckdb_v2_factory_handle’ was not declared in this scope
+gen_08.cpp:10:9: error: ‘duckdb_v2_hugeint_t’ was not declared in this scope; did you mean ‘duckdb_uhugeint’?
+gen_08.cpp:11:39: error: ‘CreateDecimal’ is not a member of ‘duckdb::Value’
+gen_08.cpp:11:53: error: ‘factory’ was not declared in this scope
+gen_08.cpp:11:62: error: ‘val’ was not declared in this scope
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        duckdb_v2_factory_handle factory = nullptr;
+        duckdb_v2_hugeint_t val = {100, 0};
+        auto val_obj = duckdb::Value::CreateDecimal(factory, val, 0, 0);
+        std::cout << "Value created: " << val_obj.ToString() << std::endl;
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_09.cpp (compile)
+Intent: Verify that Value::GetDecimal extracts correct RuntimeDecimal details from query results.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_09.cpp:13:29: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto res = con.Query("SELECT CAST(123.45 AS DECIMAL(5, 2)) AS d;");
+        if (res->HasError()) {
+            std::cout << "Error: " << res->GetError() << std::endl;
+        } else {
+            auto val = res->GetValue(0, 0);
+            auto dec = val.GetDecimal();
+            std::cout << "Value: " << dec.value.lower << " Width: " << (int)dec.width << " Scale: " << (int)dec.scale << std::endl;
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_10.cpp (compile)
+Intent: Verify that Value::GetDecimal correctly handles wide decimals (> 18 digits).
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_10.cpp:13:29: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto res = con.Query("SELECT CAST(123456789012345.67 AS DECIMAL(25, 2)) AS d;");
+        if (res->HasError()) {
+            std::cout << "Error: " << res->GetError() << std::endl;
+        } else {
+            auto val = res->GetValue(0, 0);
+            auto dec = val.GetDecimal();
+            std::cout << "Width: " << (int)dec.width << " Scale: " << (int)dec.scale << std::endl;
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_11.cpp (compile)
+Intent: Verify behavior when calling GetDecimal on a non-decimal value type.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_11.cpp:10:22: error: ‘class duckdb::Value’ has no member named ‘GetDecimal’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        duckdb::Value v(42);
+        auto dec = v.GetDecimal();
+        std::cout << "Extracted from integer: " << dec.value.lower << " Width: " << (int)dec.width << std::endl;
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_12.cpp (compile)
+Intent: Verify behavior when calling GetDecimal on a NULL value.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_12.cpp:11:22: error: ‘class duckdb::Value’ has no member named ‘GetDecimal’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        duckdb::Value v = duckdb::Value::DECIMAL(0, 5, 2);
+        v.IsNull();
+        auto dec = v.GetDecimal();
+        std::cout << "Extracted null decimal width: " << (int)dec.width << std::endl;
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_13.cpp (compile)
+Intent: Verify combining dedicated setters and StartupOptions::Set works sequentially.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_13.cpp:7:17: error: ‘StartupOptions’ is not a member of ‘duckdb’
+gen_13.cpp:8:9: error: ‘options’ was not declared in this scope
+gen_13.cpp:16:42: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::StartupOptions options;
+        options.SetAccessMode(duckdb::AccessMode::READ_WRITE);
+        options.Set("duckdb_api", "odbc_test");
+        duckdb::DuckDB db(options);
+        duckdb::Connection con(db);
+        auto res = con.Query("PRAGMA duckdb_api;");
+        if (res->HasError()) {
+            std::cout << "Error: " << res->GetError() << std::endl;
+        } else {
+            std::cout << "API: " << res->GetValue(0, 0).ToString() << std::endl;
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_14.cpp (compile)
+Intent: Verify that Value::CreateDecimal correctly handles negative numbers within valid width bounds.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_14.cpp:9:9: error: ‘duckdb_v2_factory_handle’ was not declared in this scope
+gen_14.cpp:10:9: error: ‘duckdb_v2_hugeint_t’ was not declared in this scope; did you mean ‘duckdb_uhugeint’?
+gen_14.cpp:11:39: error: ‘CreateDecimal’ is not a member of ‘duckdb::Value’
+gen_14.cpp:11:53: error: ‘factory’ was not declared in this scope
+gen_14.cpp:11:62: error: ‘val’ was not declared in this scope
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        duckdb_v2_factory_handle factory = nullptr;
+        duckdb_v2_hugeint_t val = {-9999, -1};
+        auto val_obj = duckdb::Value::CreateDecimal(factory, val, 6, 2);
+        std::cout << "Negative decimal created: " << val_obj.ToString() << std::endl;
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_15.cpp (compile)
+Intent: Verify that Value::CreateDecimal rejects negative numbers whose absolute value exceeds the width.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_15.cpp:9:9: error: ‘duckdb_v2_factory_handle’ was not declared in this scope
+gen_15.cpp:10:9: error: ‘duckdb_v2_hugeint_t’ was not declared in this scope; did you mean ‘duckdb_uhugeint’?
+gen_15.cpp:11:39: error: ‘CreateDecimal’ is not a member of ‘duckdb::Value’
+gen_15.cpp:11:53: error: ‘factory’ was not declared in this scope
+gen_15.cpp:11:62: error: ‘val’ was not declared in this scope
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        duckdb_v2_factory_handle factory = nullptr;
+        duckdb_v2_hugeint_t val = {-10000, -1};
+        auto val_obj = duckdb::Value::CreateDecimal(factory, val, 4, 0);
+        std::cout << "Created: " << val_obj.ToString() << std::endl;
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

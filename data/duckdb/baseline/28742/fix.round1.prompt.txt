@@ -1,0 +1,140 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28742: Keep the input chunk intact when an append crosses a row group boundary
+
+## Description
+When an `UPDATE` rewrites rows by deleting and re-inserting them, the new rows are appended to the table. If one batch of rows didn't fit into the current row group, the batch is cut down to only the rows that spilled into the next row group, and the update then kept working with that shortened batch. As a result, `UPDATE … RETURNING` silently returned fewer rows than were updated. The fix slices the remaining rows into a local chunk that references the input and leaves the input untouched.
+
+## Commit message
+When an `UPDATE` rewrites rows by deleting and re-inserting them, the
+new rows are appended to the table. If one batch of rows didn't fit into
+the current row group, the batch is cut down to only the rows that
+spilled into the next row group, and the update then kept working with
+that shortened batch. As a result, `UPDATE … RETURNING` silently
+returned fewer rows than were updated. The fix slices the remaining rows
+into a local chunk that references the input and leaves the input
+untouched.
+
+## Discussion before merge
+- Mytherin: Thanks!
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/storage/table/row_group_collection.cpp b/src/storage/table/row_group_collection.cpp
+index 79836b5e412..51251c545ea 100644
+--- a/src/storage/table/row_group_collection.cpp
++++ b/src/storage/table/row_group_collection.cpp
+@@ -693,6 +693,8 @@ optional_idx RowGroupCollection::Append(DataChunk &chunk, TableAppendState &stat
+ 	idx_t total_append_count = chunk.size();
+ 	idx_t remaining = chunk.size();
+ 	state.total_append_count += total_append_count;
++	DataChunk remaining_chunk;
++	reference<DataChunk> append_chunk(chunk);
+ 	while (true) {
+ 		auto &current_row_group = state.row_group_append_state.row_group->GetNode();
+ 		// check how much we can fit into the current row_group
+@@ -700,7 +702,7 @@ optional_idx RowGroupCollection::Append(DataChunk &chunk, TableAppendState &stat
+ 		    MinValue<idx_t>(remaining, row_group_size - state.row_group_append_state.offset_in_row_group);
+ 		if (append_count > 0) {
+ 			auto previous_allocation_size = current_row_group.GetAllocationSize();
+-			current_row_group.Append(state.row_group_append_state, chunk, append_count);
++			current_row_group.Append(state.row_group_append_state, append_chunk, append_count);
+ 			allocation_size += current_row_group.GetAllocationSize() - previous_allocation_size;
+ 		}
+ 		remaining -= append_count;
+@@ -711,10 +713,15 @@ optional_idx RowGroupCollection::Append(DataChunk &chunk, TableAppendState &stat
+ 		current_row_group.FinalizeAppend(state.row_group_append_state);
+ 		// we expect max 1 iteration of this loop (i.e. a single chunk should never overflow more than one
+ 		// row_group)
+-		D_ASSERT(chunk.size() == remaining + append_count);
+-		// slice the input chunk
+-		if (remaining < chunk.size()) {
+-			chunk.Slice(append_count, remaining);
++		D_ASSERT(append_chunk.get().size() == remaining + append_count);
++		// slice the remaining rows into a separate chunk, so the input chunk is left untouched
++		if (remaining < append_chunk.get().size()) {
++			if (remaining_chunk.ColumnCount() == 0) {
++				remaining_chunk.InitializeEmpty(chunk.GetTypes());
++			}
++			remaining_chunk.Reference(chunk);
++			remaining_chunk.Slice(total_append_count - remaining, remaining);
++			append_chunk = remaining_chunk;
+ 		}
+ 		// append a new row_group
+ 		flushed_row_group_idx = state.row_group_append_state.row_group->GetIndex();
+```
+
+# Programs to repair
+
+## gen_04.cpp (compile)
+Intent: Verify that updating string columns with RETURNING behaves correctly across row group operations.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_04.cpp:15:39: error: ‘r3’ was not declared in this scope; did you mean ‘r2’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("CREATE TABLE t AS SELECT i AS id, repeat('a', 100) AS s FROM range(1500) t(i)");
+        if (r1->HasError()) std::cout << r1->GetError() << std::endl;
+        auto r2 = con.Query("UPDATE t SET s = repeat('b', 100) WHERE id % 2 = 0 RETURNING id, s ORDER BY id");
+        if (r2->HasError()) {
+            std::cout << r2->GetError() << std::endl;
+        } else {
+            std::cout << "Count: " << r3->RowCount() << std::endl;
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

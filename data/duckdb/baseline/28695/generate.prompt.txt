@@ -1,0 +1,260 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28695: Improve ALP size estimate and relax block size requirement
+
+## Description
+In the encoding analyze phase ALP calculates a multiplier, it does so for scaling the estimated bytes of the sample set to the total value count. This multiplier however is truncated, so for example x2.9 would become x2, leading to inaccurate size estimates. In addition, segment-scoped metadata was over counted and vector-scoped metadata was omitted.
+
+We've also relaxed the minimum block size from 256KiB to 32KiB when we don't support the uncompressed fallback, since we'll never write close to 32KiB for a single vector anyway (exact calculation is present in a comment above the constant).
+
+## Commit message
+In the encoding analyze phase ALP calculates a multiplier, it does so
+for scaling the estimated bytes of the sample set to the total value
+count. This multiplier however is truncated, so for example x2.9 would
+become x2, leading to inaccurate size estimates. In addition,
+segment-scoped metadata was over counted and vector-scoped metadata was
+omitted.
+
+We've also relaxed the minimum block size from 256KiB to 32KiB when we
+don't support the uncompressed fallback, since we'll never write close
+to 32KiB for a single vector anyway (exact calculation is present in a
+comment above the constant).
+
+## Discussion before merge
+- Mytherin: Thanks!
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/include/duckdb/storage/compression/alp/alp_analyze.hpp b/src/include/duckdb/storage/compression/alp/alp_analyze.hpp
+index a1f9ee0153a..e8dc3d8dc4c 100644
+--- a/src/include/duckdb/storage/compression/alp/alp_analyze.hpp
++++ b/src/include/duckdb/storage/compression/alp/alp_analyze.hpp
+@@ -23,61 +23,32 @@ struct AlpAnalyzeState : public AnalyzeState {
+ public:
+ 	using EXACT_TYPE = typename FloatingToExact<T>::TYPE;
+ 
+-	explicit AlpAnalyzeState(BlockManager &block_manager) : AnalyzeState(block_manager), compression_data() {
++	AlpAnalyzeState(BlockManager &block_manager, bool has_fallback)
++	    : AnalyzeState(block_manager), has_fallback(has_fallback) {
+ 	}
+ 
+-	idx_t total_bytes_used = 0;
+-	idx_t current_bytes_used_in_segment = 0;
++	//! Flag indicating support for uncompressed storage in case of many exceptions.
++	const bool has_fallback;
+ 	idx_t vectors_sampled_count = 0;
+ 	idx_t total_values_count = 0;
+ 	idx_t vectors_count = 0;
+ 	vector<vector<T>> rowgroup_sample;
+ 	vector<vector<T>> complete_vectors_sampled;
+ 	alp::AlpCompressionData<T, true> compression_data;
+-	StorageVersion storage_version = StorageVersion::INVALID;
+-
+-public:
+-	// Returns the required space to hyphotetically store the compressed segment
+-	void FlushSegment() {
+-		// We add the size of the segment header (the pointer to the metadata)
+-		total_bytes_used += current_bytes_used_in_segment + AlpConstants::METADATA_POINTER_SIZE;
+-		current_bytes_used_in_segment = 0;
+-	}
+-
+-	void FlushVector(idx_t vector_size) {
+-		current_bytes_used_in_segment += vector_size;
+-		compression_data.Reset();
+-	}
+-
+-	// Check if we have enough space in the segment to hyphotetically store the compressed vector
+-	bool HasEnoughSpace(idx_t vector_size) {
+-		idx_t bytes_to_be_used = AlignValue(current_bytes_used_in_segment + vector_size);
+-		// We have enough space if the already used space + the required space for a new vector
+-		// does not exceed the space of the block - the segment header (the pointer to the metadata)
+-		return bytes_to_be_used <= (info.GetBlockSize() - AlpConstants::METADATA_POINTER_SIZE);
+-	}
+-
+-	idx_t TotalUsedBytes() const {
+-		return AlignValue(total_bytes_used);
+-	}
+ };
+ 
+ template <class T>
+ unique_ptr<AnalyzeState> AlpInitAnalyze(ColumnData &col_data, PhysicalType type) {
+-	auto &storage_manager = col_data.GetStorageManager();
+ 	auto &block_manager = col_data.GetBlockManager();
+-	const auto storage_version = storage_manager.GetStorageVersion();
++	const auto storage_version = col_data.GetStorageManager().GetStorageVersion();
++	const bool has_fallback = !StorageManager::IsPriorToVersion(StorageVersion::V1_5_0, storage_version);
+ 
+-	if (block_manager.GetBlockSize() + block_manager.GetBlockHeaderSize() < DEFAULT_BLOCK_ALLOC_SIZE) {
+-		if (StorageManager::IsPriorToVersion(StorageVersion::V1_5_0, storage_version)) {
+-			// Before v1.5.0, blocks cannot use uncompressed-vector fallback
+-			return nullptr;
+-		}
++	if (!has_fallback &&
++	    block_manager.GetBlockSize() + block_manager.GetBlockHeaderSize() < AlpConstants::MIN_BLOCK_SIZE) {
++		return nullptr;
+ 	}
+ 
+-	auto state = make_uniq<AlpAnalyzeState<T>>(block_manager);
+-	state->storage_version = storage_version;
+-	return unique_ptr<AnalyzeState>(std::move(state));
++	return make_uniq<AlpAnalyzeState<T>>(block_manager, has_fallback);
+ }
+ 
+ /*
+@@ -152,42 +123,46 @@ bool AlpAnalyze(AnalyzeState &state, const Vector &input) {
+ template <class T>
+ idx_t AlpFinalAnalyze(AnalyzeState &state) {
+ 	auto &analyze_state = state.Cast<AlpAnalyzeState<T>>();
+-
+-	// Finding the Top K combinations of Exponent and Factor
+-	alp::AlpCompression<T, true>::FindTopKCombinations(analyze_state.rowgroup_sample, analyze_state.compression_data);
+-
+-	// Encode the entire sampled vectors to estimate a compression size
+-	idx_t compressed_values = 0;
+-	for (auto &vector_to_compress : analyze_state.complete_vectors_sampled) {
+-		alp::AlpCompression<T, true>::Compress(vector_to_compress.data(), vector_to_compress.size(),
+-		                                       analyze_state.compression_data);
+-		const idx_t uncompressed_size = AlpConstants::EXPONENT_SIZE + sizeof(T) * vector_to_compress.size();
+-		const idx_t compressed_size = analyze_state.compression_data.RequiredSpace();
+-		const bool should_compress =
+-		    compressed_size < uncompressed_size ||
+-		    StorageManager::IsPriorToVersion(StorageVersion::V1_5_0, analyze_state.storage_version);
+-
+-		const idx_t vector_size = should_compress ? compressed_size : uncompressed_size;
+-
+-		if (!analyze_state.HasEnoughSpace(vector_size)) {
+-			analyze_state.FlushSegment();
++	auto &compression_data = analyze_state.compression_data;
++
++	// Find the top combinations of exponent and factor.
++	alp::AlpCompression<T, true>::FindTopKCombinations(analyze_state.rowgroup_sample, compression_data);
++
++	// Encode the sampled vectors to estimate their storage size.
++	double sampled_values = 0;
++	double sampled_bytes = 0;
++	for (auto &sample : analyze_state.complete_vectors_sampled) {
++		alp::AlpCompression<T, true>::Compress(sample.data(), sample.size(), compression_data);
++		auto vector_size = compression_data.RequiredSpace();
++		if (analyze_state.has_fallback) {
++			const idx_t uncompressed_size = AlpConstants::EXPONENT_SIZE + sizeof(T) * sample.size();
++			vector_size = MinValue(vector_size, uncompressed_size);
+ 		}
+-		analyze_state.FlushVector(vector_size);
+ 
+-		compressed_values += vector_to_compress.size();
++		sampled_bytes += vector_size;
++		sampled_values += sample.size();
++		compression_data.Reset();
++	}
++
++	if (sampled_values == 0) {
++		return DConstants::INVALID_INDEX;
+ 	}
+ 
+-	// Flush last unfinished segment
+-	analyze_state.FlushSegment();
++	// Extrapolate sampled set to total count
++	const auto total_values = static_cast<double>(analyze_state.total_values_count);
++	const auto sampling_factor = total_values / sampled_values;
++	auto estimated_size = sampled_bytes * sampling_factor;
+ 
+-	if (compressed_values == 0) {
++	const auto vector_count = std::ceil(total_values / AlpConstants::ALP_VECTOR_SIZE);
++	estimated_size += vector_count * AlpConstants::METADATA_POINTER_SIZE;
++
++	const auto usable_segment_size = static_cast<double>(state.info.GetBlockSize() - AlpConstants::HEADER_SIZE);
++	const auto segment_count = std::ceil(estimated_size / usable_segment_size);
++	estimated_size = std::ceil(estimated_size + segment_count * AlpConstants::HEADER_SIZE);
++	if (estimated_size >= static_cast<double>(DConstants::INVALID_INDEX)) {
+ 		return DConstants::INVALID_INDEX;
+ 	}
+-
+-	// We estimate the size by taking into account the portion of the values we took
+-	const auto factor_of_sampling = analyze_state.total_values_count / compressed_values;
+-	const auto final_analyze_size = analyze_state.TotalUsedBytes() * factor_of_sampling;
+-	return final_analyze_size; // return size of data in bytes
++	return AlignValue(LossyNumericCast<idx_t>(estimated_size));
+ }
+ 
+ } // namespace duckdb
+diff --git a/src/include/duckdb/storage/compression/alp/alp_compress.hpp b/src/include/duckdb/storage/compression/alp/alp_compress.hpp
+index f06d9665f55..978637f1000 100644
+--- a/src/include/duckdb/storage/compression/alp/alp_compress.hpp
++++ b/src/include/duckdb/storage/compression/alp/alp_compress.hpp
+@@ -9,12 +9,9 @@
+ #pragma once
+ 
+ #include "duckdb/common/helper.hpp"
+-#include "duckdb/common/operator/subtract.hpp"
+-#include "duckdb/common/types/null_value.hpp"
+ #include "duckdb/function/compression_function.hpp"
+ #include "duckdb/storage/compression/standard_compression_state.hpp"
+ #include "duckdb/main/config.hpp"
+-#include "duckdb/storage/buffer_manager.hpp"
+ #include "duckdb/storage/compression/alp/algorithm/alp.hpp"
+ #include "duckdb/storage/compression/alp/alp_analyze.hpp"
+ #include "duckdb/storage/compression/patas/patas.hpp"
+diff --git a/src/include/duckdb/storage/compression/alp/alp_constants.hpp b/src/include/duckdb/storage/compression/alp/alp_constants.hpp
+index d43e8986292..ad65870fb64 100644
+--- a/src/include/duckdb/storage/compression/alp/alp_constants.hpp
++++ b/src/include/duckdb/storage/compression/alp/alp_constants.hpp
+@@ -25,6 +25,15 @@ public:
+ 	using BIT_WIDTH_TYPE = uint8_t;
+ 	using METADATA_POINTER_TYPE = uint32_t;
+ 
++	//! Conservative upper bounds on encoded vector size, combining maximum bitpacked data and exception sizes.
++	//! Formula: vector_size * max_bit_width / 8 + vector_size * (original_type_size + position_size) +
++	//! encoding_metadata
++	//!
++	//! DOUBLE: 1024 * 64 / 8 + 1024 * (8 + 2) + 13 = 18445 bytes < 32 KiB
++	//! FLOAT:  1024 * 64 / 8 + 1024 * (4 + 2) + 13 = 14349 bytes < 32 KiB
++	//! 32 KiB also accommodates block/segment headers, vector pointers and alignment.
++	static constexpr idx_t MIN_BLOCK_SIZE = static_cast<const idx_t>(1024 * 32);
++
+ 	static constexpr uint32_t ALP_VECTOR_SIZE = 1024;
+ 	static constexpr uint32_t RG_SAMPLES = 8;
+ 	static constexpr uint16_t SAMPLES_PER_VECTOR = 32;
+```
+
+# Task
+Write 20 test programs for this pull request. Return JSON with a "tests" array; each item has "name" (short snake_case), "intent" (one sentence: what behavior it probes) and "code" (the complete C++ program).

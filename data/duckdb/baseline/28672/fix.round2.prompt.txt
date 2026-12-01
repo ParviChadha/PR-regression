@@ -1,0 +1,247 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28672: Compare TIMESTAMPTZ_NS with TIMESTAMPTZ without an explicit cast
+
+## Description
+Since `AT TIME ZONE` on a `TIMESTAMP_NS` returns a `TIMESTAMPTZ_NS`, comparing the result with a `TIMESTAMPTZ` fails to bind, while `TIMESTAMP_NS` and `TIMESTAMP` compare fine:
+
+```sql
+SELECT (TIMESTAMP_NS '2026-10-12 12:34:56.123456789' AT TIME ZONE 'UTC') < now();
+-- Binder Error: Cannot compare values of type TIMESTAMPTZ_NS and type TIMESTAMP WITH TIME ZONE - an explicit cast is required
+```
+
+The same happens for `BETWEEN`, `COALESCE`, `IN` and list literals that mix the two. They combine the types through an implicit cast in one direction, and `CastRules::ImplicitCast` has no rule for a `TIMESTAMP_TZ` source, so neither direction is allowed.
+
+This allows `TIMESTAMP_TZ` to `TIMESTAMP_TZ_NS`, as `TIMESTAMP` already casts implicitly to `TIMESTAMP_NS`, so the microsecond side is cast up. On #28039 the different ranges of the two types came up as the reason against this cast. `TIMESTAMP` and `TIMESTAMP_NS` differ in the same way, and a `TIMESTAMPTZ` outside the nanosecond range now fails with the same "Could not convert Timestamp to higher precision" that a `TIMESTAMP` gets today. The cast also lets a `TIMESTAMPTZ` argument bind to an overload that only takes `TIMESTAMPTZ_NS`, such as a `date_diff` that mixes the two.
+
+If that is acceptable, as a v2.0 regression, could this get the `backport v2.0-cyanoptera` label?
+
+## Commit message
+Since `AT TIME ZONE` on a `TIMESTAMP_NS` returns a `TIMESTAMPTZ_NS`,
+comparing the result with a `TIMESTAMPTZ` fails to bind, while
+`TIMESTAMP_NS` and `TIMESTAMP` compare fine:
+
+```sql
+SELECT (TIMESTAMP_NS '2026-10-12 12:34:56.123456789' AT TIME ZONE 'UTC') < now();
+-- Binder Error: Cannot compare values of type TIMESTAMPTZ_NS and type TIMESTAMP WITH TIME ZONE - an explicit cast is required
+```
+
+The same happens for `BETWEEN`, `COALESCE`, `IN` and list literals that
+mix the two. They combine the types through an implicit cast in one
+direction, and `CastRules::ImplicitCast` has no rule for a
+`TIMESTAMP_TZ` source, so neither direction is allowed.
+
+This allows `TIMESTAMP_TZ` to `TIMESTAMP_TZ_NS`, as `TIMESTAMP` already
+casts implicitly to `TIMESTAMP_NS`, so the microsecond side is cast up.
+On #28039 the different ranges of the two types came up as the reason
+against this cast. `TIMESTAMP` and `TIMESTAMP_NS` differ in the same
+way, and a `TIMESTAMPTZ` outside the nanosecond range now fails with the
+same "Could not convert Timestamp to higher precision" that a
+`TIMESTAMP` gets today. The cast also lets a `TIMESTAMPTZ` argument bind
+to an overload that only takes `TIMESTAMPTZ_NS`, such as a `date_diff`
+that mixes the two.
+
+If that is acceptable, as a v2.0 regression, could this get the
+`backport v2.0-cyanoptera` label?
+
+## Discussion before merge
+- Mytherin: Thanks!
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/function/cast_rules.cpp b/src/function/cast_rules.cpp
+index f907d99f359..2c5dd2da703 100644
+--- a/src/function/cast_rules.cpp
++++ b/src/function/cast_rules.cpp
+@@ -300,6 +300,16 @@ static int64_t ImplicitCastTimestamp(const LogicalType &to) {
+ 	}
+ }
+ 
++static int64_t ImplicitCastTimestampTz(const LogicalType &to) {
++	switch (to.id()) {
++	case LogicalTypeId::TIMESTAMP_TZ_NS:
++		// like TIMESTAMP to TIMESTAMP_NS: a TIMESTAMPTZ combines with a TIMESTAMPTZ_NS at nanosecond precision
++		return TargetTypeCost(to);
++	default:
++		return -1;
++	}
++}
++
+ static int64_t ImplicitCastBignum(const LogicalType &to) {
+ 	switch (to.id()) {
+ 	case LogicalTypeId::DOUBLE:
+@@ -633,6 +643,8 @@ int64_t CastRules::ImplicitCast(const LogicalType &from, const LogicalType &to)
+ 		return ImplicitCastTimestampNS(to);
+ 	case LogicalTypeId::TIMESTAMP:
+ 		return ImplicitCastTimestamp(to);
++	case LogicalTypeId::TIMESTAMP_TZ:
++		return ImplicitCastTimestampTz(to);
+ 	case LogicalTypeId::BIGNUM:
+ 		return ImplicitCastBignum(to);
+ 	case LogicalTypeId::VARIANT:
+```
+
+# Programs to repair
+
+## gen_16.cpp (compile)
+Intent: Probes AT TIME ZONE on TIMESTAMP_NS compared with a TIMESTAMPTZ literal.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_16.cpp:12:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT (TIMESTAMP_NS '2026-10-12 12:34:56.123456789' AT TIME ZONE 'UTC') = TIMESTAMPTZ '2026-10-12 12:34:56.123456789+00';");
+    if (result->HasError()) {
+        std::cout << result->GetError() << std::endl;
+    } else {
+        std::cout << result->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_17.cpp (compile)
+Intent: Probes array or list constructor containing mixed TIMESTAMPTZ and TIMESTAMPTZ_NS.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_17.cpp:12:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT [TIMESTAMPTZ '2026-10-12 12:34:56+00', TIMESTAMPTZ_NS '2026-10-12 12:34:56.123456789+00'];");
+    if (result->HasError()) {
+        std::cout << result->GetError() << std::endl;
+    } else {
+        std::cout << result->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_18.cpp (compile)
+Intent: Probes COALESCE with multiple arguments containing both precision variants.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_18.cpp:12:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT COALESCE(NULL::TIMESTAMPTZ, TIMESTAMPTZ_NS '2026-10-12 12:34:56.123456789+00', TIMESTAMPTZ '2026-10-12 12:34:56+00');");
+    if (result->HasError()) {
+        std::cout << result->GetError() << std::endl;
+    } else {
+        std::cout << result->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_19.cpp (compile)
+Intent: Probes TIMESTAMPTZ outside nanosecond range attempting implicit promotion.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_19.cpp:12:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT TIMESTAMPTZ '1677-09-21 00:12:43+00' = TIMESTAMPTZ_NS '1677-09-21 00:12:43.000000000+00';");
+    if (result->HasError()) {
+        std::cout << result->GetError() << std::endl;
+    } else {
+        std::cout << result->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_20.cpp (compile)
+Intent: Probes subtracting TIMESTAMPTZ from TIMESTAMPTZ_NS or vice versa.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_20.cpp:12:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT TIMESTAMPTZ_NS '2026-10-12 12:34:59.123456789+00' - TIMESTAMPTZ '2026-10-12 12:34:56+00';");
+    if (result->HasError()) {
+        std::cout << result->GetError() << std::endl;
+    } else {
+        std::cout << result->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

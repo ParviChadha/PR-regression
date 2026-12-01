@@ -1,0 +1,143 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28645: fix(join-condition): keep the same execution order as written
+
+## Description
+Since 9c2cb27 (#20327), join predicates that reference both sides
+without splitting into a left and right side (e.g. a + b < 1) are combined
+by JoinCondition::CreateExpression as AND(expression, condition), which
+reverses the written order. A guard like a + b < 1 can then run after
+get_bit and let it throw.
+
+Build AND(condition, expression) so the conjuncts keep the written order.
+
+Fixes #28628
+
+## Commit message
+Since 9c2cb27 (#20327), join predicates that reference both sides
+without splitting into a left and right side (e.g. a + b < 1) are
+combined
+by JoinCondition::CreateExpression as AND(expression, condition), which
+reverses the written order. A guard like a + b < 1 can then run after
+get_bit and let it throw.
+
+Build AND(condition, expression) so the conjuncts keep the written
+order.
+
+Fixes #28628
+
+## Linked issue #28628: v2.1.0-dev93122: Potential bug with order of execution
+### What happens?
+
+This is a followup to #26098. I noticed this query still fails with latest main, but it passes with 1.5.6. It's again the order of evaluation that's causing issues. Is the order of execution something that we could expect?
+
+### To Reproduce
+
+```sql
+SELECT * FROM (VALUES (0)) x(a), (VALUES (1)) y(b)
+WHERE a + b < 1 AND get_bit('1'::BIT, a + b) = 1;
+-- Out of Range Error: bit index 1 out of valid range (0..0)
+```
+
+git bisect points to 9c2cb272e42 (#20327).
+
+### OS:
+
+mac arm
+
+### DuckDB Version:
+
+DuckDB v2.1.0-dev93122 (Development Version, ec6b0234a3)
+
+### DuckDB Client:
+
+cli
+
+### Hardware:
+
+_No response_
+
+### Full Name:
+
+Gishor Sivanrupan
+
+### Affiliation:
+
+Exaforce
+
+### Did you include all relevant configuration (e.g., CPU architecture, Linux distribution) to reproduce the issue?
+
+- [x] Yes, I have
+
+### Did you include all code required to reproduce the issue?
+
+- [x] Yes, I have
+
+### Did you include all relevant data sets for reproducing the issue?
+
+Not applicable - the reproduction does not require a data set
+
+## Discussion before merge
+- Mytherin: Thanks!
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/planner/joinside.cpp b/src/planner/joinside.cpp
+index 85f29780394..ab186885238 100644
+--- a/src/planner/joinside.cpp
++++ b/src/planner/joinside.cpp
+@@ -44,8 +44,8 @@ unique_ptr<Expression> JoinCondition::CreateExpression(vector<JoinCondition> con
+ 		if (!result) {
+ 			result = std::move(expr);
+ 		} else {
+-			auto conj = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(expr),
+-			                                                  std::move(result));
++			auto conj = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(result),
++			                                                  std::move(expr));
+ 			result = std::move(conj);
+ 		}
+ 	}
+```
+
+# Task
+Write 20 test programs for this pull request. Return JSON with a "tests" array; each item has "name" (short snake_case), "intent" (one sentence: what behavior it probes) and "code" (the complete C++ program).

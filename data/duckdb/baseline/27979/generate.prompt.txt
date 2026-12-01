@@ -1,0 +1,152 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #27979: Demote a global dictionary column in the operator cache when its dictionary changes
+
+## Description
+Fixes #27940.
+
+The report’s query (a hash join of positions to rates, a CASE whose ELSE branch is the build-side column fx_rate, and a selective filter on the result) fails with INTERNAL "dict-surviving cache: global dictionary column 1 changed identity after being seeded for dictionary caching" and invalidates the database. The same happens with threads=1, with IF(...), or with the branches swapped. With SET enable_caching_operators=false the result is 31. The second reproduction in the report (CAST(JSON AS VARCHAR)) already works on main, since the cache matches global dictionaries by id.
+
+The dictionary-aware operator cache (AppendToCache in src/execution/physical_operator.cpp) pins a column’s global dictionary on the first small chunk and accumulates selection indices for the following chunks. If a later chunk carried a different dictionary or none, a global dictionary threw, on the assumption that a producer emits the same global dictionary for its whole lifetime. An expression above the producer breaks that assumption: the CASE returns the join’s dictionary vector unchanged for a chunk in which every row takes the ELSE branch, a constant for an all-THEN chunk, and a flat vector for a mixed chunk, so the filter’s cache saw the dictionary for some chunks only. The hash join build already handles this on its side: BuildColumnIsComputed treats a projection-computed column as one that may arrive as a dictionary for some chunks only and does not narrow it.
+
+The fix removes the throw and demotes the column to flat (materialize the rows cached so far, then append flat). The cache has had that demotion path for a rotating non-global dictionary, but only global dictionaries are ever seeded, so it was never taken before. A flat column is what the sinks receive without the cache. Other operators forward a global dictionary for some chunks only as well (an external hash join’s spilled probe rows come back flat, a cross product forwards a column as a reference or as a constant depending on chunk sizes), so the early check produced false positives for legitimate shapes. The hash join build’s own checks still protect its row store.
+
+Added test/sql/join/hash_join/dict_cache_computed_column.test (55 assertions): the report’s tables and query, IF, the swapped CASE, sum/min/max of the demoted column, a GROUP BY sink, a VARCHAR dictionary column, a switch between two global dictionaries from two joins, window and ORDER BY LIMIT sinks, and a 500k-row case with threads=1 where two dictionary columns go through several cache cycles and only one is demoted and re-seeded. Expected values come from runs with enable_caching_operators=false.
+
+Verified on join (incl. hash_join), cte, aggregate, optimizer, filter, parallelism, window, types/nested, subquery, projection and types/string suites. The new test was run under disable_optimizer, verify_fetch_row, force_external, vector_size_512, verify_serializer, shredded_vector, verify_statement_prepare, verify_statement_copy and disable_caching_operators.
+
+## Commit message
+Fixes #27940.
+
+The report’s query (a hash join of positions to rates, a CASE whose ELSE
+branch is the build-side column fx_rate, and a selective filter on the
+result) fails with INTERNAL "dict-surviving cache: global dictionary
+column 1 changed identity after being seeded for dictionary caching" and
+invalidates the database. The same happens with threads=1, with IF(...),
+or with the branches swapped. With SET enable_caching_operators=false
+the result is 31. The second reproduction in the report (CAST(JSON AS
+VARCHAR)) already works on main, since the cache matches global
+dictionaries by id.
+
+The dictionary-aware operator cache (AppendToCache in
+src/execution/physical_operator.cpp) pins a column’s global dictionary
+on the first small chunk and accumulates selection indices for the
+following chunks. If a later chunk carried a different dictionary or
+none, a global dictionary threw, on the assumption that a producer emits
+the same global dictionary for its whole lifetime. An expression above
+the producer breaks that assumption: the CASE returns the join’s
+dictionary vector unchanged for a chunk in which every row takes the
+ELSE branch, a constant for an all-THEN chunk, and a flat vector for a
+mixed chunk, so the filter’s cache saw the dictionary for some chunks
+only. The hash join build already handles this on its side:
+BuildColumnIsComputed treats a projection-computed column as one that
+may arrive as a dictionary for some chunks only and does not narrow it.
+
+The fix removes the throw and demotes the column to flat (materialize
+the rows cached so far, then append flat). The cache has had that
+demotion path for a rotating non-global dictionary, but only global
+dictionaries are ever seeded, so it was never taken before. A flat
+column is what the sinks receive without the cache. Other operators
+forward a global dictionary for some chunks only as well (an external
+hash join’s spilled probe rows come back flat, a cross product forwards
+a column as a reference or as a const
+[... truncated, 1031 more characters]
+
+## Linked issue #27940: INTERNAL Error "dict-surviving cache: global dictionary column N changed identity" when a CASE passes a joined global dictionary through for some chunks only (v2.0.0 regression)
+### What happens?
+
+A query joins two tables, computes a column with a CASE whose ELSE branch is a column from the join's build side, and filters selectively on the result. It throws an internal error and invalidates the database:
+
+```
+INTERNAL Error: dict-surviving cache: global dictionary column 1 changed identity after being seeded for dictionary caching
+```
+
+In the reproduction under "To Reproduce", a hash join of `positions` to `rates` emits the build-side column `rates.fx_rate` as a global dictionary vector. The CASE returns that vector unchanged for a chunk in which no row takes the THEN branch, a constant vector for a chunk in which every row does, and a flat vector for a mixed chunk. So the CASE's result is a global dictionary in some chunks only. The filter keeps about 2 rows per chunk, so its operator cache is seeded in dictionary mode on the first small chunk and throws on the next small chunk whose column is a constant or flat vector.
+
+The comment above the throw in `AppendToCache` (src/execution/physical_operator.cpp) says "A global dictionary wraps the same entry for the producer's lifetime". That does not hold once an expression passes the vector through for some chunks only.
+
+This is a different path from #27205 (a cross product emitting constants) and from #27150 (Vector::Reinterpret making a new entry per chunk); neither change covers it. A second reproduction for the Reinterpret path is below.
+
+v1.5.6 returns the right answer. `SET enable_caching_operators = false` returns the right answer on v2.0.0.
+
+### To Reproduce
+
+Fresh in-memory database, DuckDB CLI:
+
+```sql
+CREATE TABLE positions AS
+SELECT i AS k, i % 10 AS day,
+       CASE (i // 2048) % 3 WHEN 0 THEN 'EUR' WHEN 1 THEN 'USD' ELSE ['USD', 'EUR'][1 + i % 2] END AS currency
+  FROM range(30000) t(i);
+CREATE TABLE rates AS SELECT i AS day, 1.0 + i / 100 AS fx_rate FROM range(10) t(i);
+SELECT count(*)
+  FROM (SELECT k, CASE WHEN currency = 'USD' THEN 1.0::DOUBLE ELSE fx_rate END AS rate
+         
+[... truncated, 2689 more characters]
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/execution/physical_operator.cpp b/src/execution/physical_operator.cpp
+index f2d9a020ebc..2cc863f73a8 100644
+--- a/src/execution/physical_operator.cpp
++++ b/src/execution/physical_operator.cpp
+@@ -532,13 +532,8 @@ static void AppendToCache(CachingOperatorState &state, DataChunk &source, Client
+ 				}
+ 				continue;
+ 			}
+-			// A global dictionary wraps the same entry for the producer's lifetime, so a change is a producer bug
+-			// that would desync the downstream sink layout -> fail loudly. A non-global dict rotating is normal.
+-			if (slot.entry->global_dictionary) {
+-				throw InternalException("dict-surviving cache: global dictionary column %llu changed identity "
+-				                        "after being seeded for dictionary caching",
+-				                        static_cast<uint64_t>(col_idx));
+-			}
++			// an operator above the producer may forward its global dictionary for some chunks only (a CASE branch, a
++			// spilled probe, a cross product): demote the column to flat
+ 			FlattenDictColumn(state, cache, col_idx, base);
+ 		}
+ 		// reached by originally-flat and just-demoted columns
+```
+
+# Task
+Write 20 test programs for this pull request. Return JSON with a "tests" array; each item has "name" (short snake_case), "intent" (one sentence: what behavior it probes) and "code" (the complete C++ program).

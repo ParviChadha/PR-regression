@@ -1,0 +1,643 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28798: Keep the struct column qualifier in index expressions when the table shares the column's name
+
+## Description
+When a table is named like one of its STRUCT columns, the SQL that DuckDB regenerates for an index on that column no longer binds. With `CREATE TABLE s (s STRUCT(n INT)); CREATE INDEX idx ON s ((s.n::VARCHAR));`, `SELECT sql FROM duckdb_indexes()` (and so `EXPORT DATABASE` and the `reparse_statement` verification) returns `CREATE INDEX idx ON s((CAST(n AS VARCHAR)));`, which fails with a binder error because the struct column reference lost its qualifier.
+
+The cause is `RemoveTableQualificationRecursive` in `CreateIndexInfo::ExpressionsToList`: it walks every column reference in the index expression and strips the leading component whenever it equals the table name, so the struct access `s.n` is treated as a table-qualified column `n`. The transformer only ever adds the table qualifier to a top-level, unqualified column reference (`CREATE INDEX idx ON tbl (col)` is stored as `tbl.col`), while references inside expressions are stored exactly as written.
+
+This PR inverts only that step: the qualifier is removed from a top-level two-component reference whose first component is the table name, and expressions are left untouched. Verified with a new sqllogictest that round-trips the regenerated statement, also under `test/configs/verify_statement_to_string.json`, plus `test/sql/index/*`, `test/sql/export/*` and `sqlite_master.test`.
+
+Note: this PR was generated by an AI coding agent and reviewed by the author.
+
+## Commit message
+When a table is named like one of its STRUCT columns, the SQL that
+DuckDB regenerates for an index on that column no longer binds. With
+`CREATE TABLE s (s STRUCT(n INT)); CREATE INDEX idx ON s
+((s.n::VARCHAR));`, `SELECT sql FROM duckdb_indexes()` (and so `EXPORT
+DATABASE` and the `reparse_statement` verification) returns `CREATE
+INDEX idx ON s((CAST(n AS VARCHAR)));`, which fails with a binder error
+because the struct column reference lost its qualifier.
+
+The cause is `RemoveTableQualificationRecursive` in
+`CreateIndexInfo::ExpressionsToList`: it walks every column reference in
+the index expression and strips the leading component whenever it equals
+the table name, so the struct access `s.n` is treated as a
+table-qualified column `n`. The transformer only ever adds the table
+qualifier to a top-level, unqualified column reference (`CREATE INDEX
+idx ON tbl (col)` is stored as `tbl.col`), while references inside
+expressions are stored exactly as written.
+
+This PR inverts only that step: the qualifier is removed from a
+top-level two-component reference whose first component is the table
+name, and expressions are left untouched. Verified with a new
+sqllogictest that round-trips the regenerated statement, also under
+`test/configs/verify_statement_to_string.json`, plus `test/sql/index/*`,
+`test/sql/export/*` and `sqlite_master.test`.
+
+Note: this PR was generated by an AI coding agent and reviewed by the
+author.
+
+## Discussion before merge
+- Mytherin: Thanks!
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/parser/parsed_data/create_index_info.cpp b/src/parser/parsed_data/create_index_info.cpp
+index 82cffa43fcb..f9d18f9df70 100644
+--- a/src/parser/parsed_data/create_index_info.cpp
++++ b/src/parser/parsed_data/create_index_info.cpp
+@@ -1,7 +1,6 @@
+ #include "duckdb/parser/parsed_data/create_index_info.hpp"
+ 
+ #include "duckdb/parser/expression/columnref_expression.hpp"
+-#include "duckdb/parser/parsed_expression_iterator.hpp"
+ 
+ namespace duckdb {
+ 
+@@ -15,15 +14,16 @@ CreateIndexInfo::CreateIndexInfo(const duckdb::CreateIndexInfo &info)
+ 	SetQualifiedName(info.GetQualifiedName());
+ }
+ 
+-static void RemoveTableQualificationRecursive(unique_ptr<ParsedExpression> &root_expr, const Identifier &table_name) {
+-	ParsedExpressionIterator::VisitExpressionMutable<ColumnRefExpression>(
+-	    *root_expr, [&](ColumnRefExpression &col_ref) {
+-		    auto &col_names = col_ref.ColumnNamesMutable();
+-		    // the table qualifier is the component directly before the column name
+-		    if (col_ref.IsQualified() && col_names[col_names.size() - 2] == table_name) {
+-			    col_names.erase(col_names.begin());
+-		    }
+-	    });
++// only a top-level column reference is qualified with the table name when the index is created, column references
++// inside expressions are stored as written (and may be struct fields of a column named like the table)
++static void RemoveTableQualification(ParsedExpression &expr, const Identifier &table_name) {
++	if (expr.GetExpressionType() != ExpressionType::COLUMN_REF) {
++		return;
++	}
++	auto &col_names = expr.Cast<ColumnRefExpression>().ColumnNamesMutable();
++	if (col_names.size() == 2 && col_names[0] == table_name) {
++		col_names.erase(col_names.begin());
++	}
+ }
+ 
+ vector<string> CreateIndexInfo::ExpressionsToList() const {
+@@ -33,9 +33,8 @@ vector<string> CreateIndexInfo::ExpressionsToList() const {
+ 		auto &expr = parsed_expressions[i];
+ 		auto copy = expr->Copy();
+ 
+-		// Column reference expressions are qualified with the table name.
+-		// We need to remove them to reproduce the original query.
+-		RemoveTableQualificationRecursive(copy, table);
++		// column references are qualified with the table name, remove it to reproduce the original query
++		RemoveTableQualification(*copy, table);
+ 		bool add_parenthesis = true;
+ 		if (copy->GetExpressionType() == ExpressionType::COLUMN_REF) {
+ 			auto &column_ref = copy->Cast<ColumnRefExpression>();
+```
+
+# Programs to repair
+
+## gen_01.cpp (compile)
+Intent: Verify that creating an index on a struct column whose subfield matches the table name keeps its qualifier when retrieving the generated index sql.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_01.cpp:19:52: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto res1 = con.Query("CREATE TABLE s (s STRUCT(n INT));");
+		if (res1->HasError()) std::cout << res1->GetError() << std::endl;
+		auto res2 = con.Query("CREATE INDEX idx ON s ((s.n::VARCHAR));");
+		if (res2->HasError()) std::cout << res2->GetError() << std::endl;
+		auto res3 = con.Query("SELECT sql FROM duckdb_indexes() ORDER BY index_name;");
+		if (res3->HasError()) {
+			std::cout << res3->GetError() << std::endl;
+		} else {
+			for (duckdb::idx_t i = 0; i < res3->RowCount(); i++) {
+				std::cout << res3->GetValue(0, i).ToString() << std::endl;
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_02.cpp (compile)
+Intent: Verify that a top-level simple column reference in an index loses the table qualification in duckdb_indexes().
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_02.cpp:17:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t (col INT);");
+		con.Query("CREATE INDEX idx_t ON t (col);");
+		auto res = con.Query("SELECT sql FROM duckdb_indexes() ORDER BY index_name;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+				std::cout << res->GetValue(0, i).ToString() << std::endl;
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_03.cpp (compile)
+Intent: Verify index on arithmetic expression involving a column matching table name.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_03.cpp:17:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t (t INT);");
+		con.Query("CREATE INDEX idx ON t ((t + 1));");
+		auto res = con.Query("SELECT sql FROM duckdb_indexes() ORDER BY index_name;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+				std::cout << res->GetValue(0, i).ToString() << std::endl;
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_04.cpp (compile)
+Intent: Verify index expression with multiple levels of struct nesting when table shares name.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_04.cpp:17:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t (t STRUCT(sub STRUCT(val INT)));");
+		con.Query("CREATE INDEX idx ON t ((t.sub.val));");
+		auto res = con.Query("SELECT sql FROM duckdb_indexes() ORDER BY index_name;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+				std::cout << res->GetValue(0, i).ToString() << std::endl;
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_05.cpp (compile)
+Intent: Verify index with multiple expressions where one is a top-level column and one is a function.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_05.cpp:17:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t (t INT, other INT);");
+		con.Query("CREATE INDEX idx ON t (t, (other + 1));");
+		auto res = con.Query("SELECT sql FROM duckdb_indexes() ORDER BY index_name;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+				std::cout << res->GetValue(0, i).ToString() << std::endl;
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_06.cpp (compile)
+Intent: Verify that the generated index SQL from duckdb_indexes() can be successfully re-executed/reparsed.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_06.cpp:14:58: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE s (s STRUCT(n INT));");
+		con.Query("CREATE INDEX idx ON s ((s.n::VARCHAR));");
+		auto res = con.Query("SELECT sql FROM duckdb_indexes() LIMIT 1;");
+		if (!res->HasError() && res->RowCount() > 0) {
+			std::string generated_sql = res->GetValue(0, 0).ToString();
+			std::cout << "Generated: " << generated_sql << std::endl;
+			con.Query("DROP INDEX idx;");
+			auto res_reparse = con.Query(generated_sql);
+			if (res_reparse->HasError()) {
+				std::cout << "Reparse Error: " << res_reparse->GetError() << std::endl;
+			} else {
+				std::cout << "Reparse Success" << std::endl;
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_07.cpp (compile)
+Intent: Verify index with explicit cast on a table-named column.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_07.cpp:17:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t (t INT);");
+		con.Query("CREATE INDEX idx ON t ((t::VARCHAR));");
+		auto res = con.Query("SELECT sql FROM duckdb_indexes() ORDER BY index_name;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+				std::cout << res->GetValue(0, i).ToString() << std::endl;
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_08.cpp (compile)
+Intent: Verify index using a built-in function call over a column named like the table.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_08.cpp:17:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t (t VARCHAR);");
+		con.Query("CREATE INDEX idx ON t ((abs(length(t))));");
+		auto res = con.Query("SELECT sql FROM duckdb_indexes() ORDER BY index_name;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+				std::cout << res->GetValue(0, i).ToString() << std::endl;
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_09.cpp (compile)
+Intent: Verify index on struct column when table name and column name differ.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_09.cpp:17:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE my_table (my_col STRUCT(n INT));");
+		con.Query("CREATE INDEX idx ON my_table ((my_col.n));");
+		auto res = con.Query("SELECT sql FROM duckdb_indexes() ORDER BY index_name;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+				std::cout << res->GetValue(0, i).ToString() << std::endl;
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_11.cpp (compile)
+Intent: Verify index expression combining a column and a string literal.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_11.cpp:17:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t (t VARCHAR);");
+		con.Query("CREATE INDEX idx ON t ((t || '_suffix'));");
+		auto res = con.Query("SELECT sql FROM duckdb_indexes() ORDER BY index_name;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+				std::cout << res->GetValue(0, i).ToString() << std::endl;
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_12.cpp (compile)
+Intent: Verify index using a CASE WHEN expression involving a table-named column.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_12.cpp:17:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t (t INT);");
+		con.Query("CREATE INDEX idx ON t ((CASE WHEN t > 0 THEN 1 ELSE 0 END));");
+		auto res = con.Query("SELECT sql FROM duckdb_indexes() ORDER BY index_name;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+				std::cout << res->GetValue(0, i).ToString() << std::endl;
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_13.cpp (compile)
+Intent: Verify index using COALESCE function on a struct field.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_13.cpp:17:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE s (s STRUCT(n INT));");
+		con.Query("CREATE INDEX idx ON s ((COALESCE(s.n, 0)));");
+		auto res = con.Query("SELECT sql FROM duckdb_indexes() ORDER BY index_name;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+				std::cout << res->GetValue(0, i).ToString() << std::endl;
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_14.cpp (compile)
+Intent: Verify index with a mix of top-level column and expression referencing struct fields.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_14.cpp:17:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE items (id INT, items STRUCT(val INT));");
+		con.Query("CREATE INDEX idx ON items (id, (items.val));");
+		auto res = con.Query("SELECT sql FROM duckdb_indexes() ORDER BY index_name;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+				std::cout << res->GetValue(0, i).ToString() << std::endl;
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_15.cpp (compile)
+Intent: Verify dropping and recreating index on a table with struct column matching table name.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_15.cpp:18:43: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE s (s STRUCT(n INT));");
+		con.Query("CREATE INDEX idx ON s ((s.n));");
+		con.Query("DROP INDEX idx;");
+		con.Query("CREATE INDEX idx ON s ((s.n));");
+		auto res = con.Query("SELECT count(*) FROM duckdb_indexes();");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			std::cout << res->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_16.cpp (compile)
+Intent: Verify index expression using list or array subscript on a column matching table name.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_16.cpp:17:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t (t INT[]);");
+		con.Query("CREATE INDEX idx ON t ((t[1]));");
+		auto res = con.Query("SELECT sql FROM duckdb_indexes() ORDER BY index_name;");
+		if (res->HasError()) {
+			std::cout << res->GetError() << std::endl;
+		} else {
+			for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+				std::cout << res->GetValue(0, i).ToString() << std::endl;
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

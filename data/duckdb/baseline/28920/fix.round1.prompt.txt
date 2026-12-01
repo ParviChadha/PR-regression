@@ -1,0 +1,352 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28920: Keep the HTTP error when the retry quota refuses a retry
+
+## Description
+This PR fixes HTTP errors turning into JSON parse errors once the per-host retry quota (#26947) refuses a retry. A failing httpfs read then no longer reports the HTTP error, but `Serialization Error: Failed to parse JSON string: {...}`, with the whole serialized HTTP error, response headers included, as its message. For example, a range read that keeps getting HTTP 429 from a rate-limited host fails this way instead of with `HTTP 429 Too Many Requests`.
+
+For requests that return their error instead of throwing (`try_request`), `RunRequestWithRetry` keeps the error in `request_error` and appends the quota exhaustion note to it. When the request threw a DuckDB exception, or returned an error that holds one, that string is the exception's JSON, so the note lands after the closing brace. httpfs turns the request error back into an exception with `ErrorData(response->GetRequestError())`, which parses anything that starts with `{` as JSON and throws.
+
+This PR appends the note to the exception message inside the JSON instead, keeping the exception type and extra info, as the throwing path already does. Plain text request errors get the note appended as before.
+
+Could this get the `backport v2.0-cyanoptera` label? The retry quota is in v2.0.0.
+
+## Commit message
+This PR fixes HTTP errors turning into JSON parse errors once the
+per-host retry quota (#26947) refuses a retry. A failing httpfs read
+then no longer reports the HTTP error, but `Serialization Error: Failed
+to parse JSON string: {...}`, with the whole serialized HTTP error,
+response headers included, as its message. For example, a range read
+that keeps getting HTTP 429 from a rate-limited host fails this way
+instead of with `HTTP 429 Too Many Requests`.
+
+For requests that return their error instead of throwing
+(`try_request`), `RunRequestWithRetry` keeps the error in
+`request_error` and appends the quota exhaustion note to it. When the
+request threw a DuckDB exception, or returned an error that holds one,
+that string is the exception's JSON, so the note lands after the closing
+brace. httpfs turns the request error back into an exception with
+`ErrorData(response->GetRequestError())`, which parses anything that
+starts with `{` as JSON and throws.
+
+This PR appends the note to the exception message inside the JSON
+instead, keeping the exception type and extra info, as the throwing path
+already does. Plain text request errors get the note appended as before.
+
+Could this get the `backport v2.0-cyanoptera` label? The retry quota is
+in v2.0.0.
+
+## Discussion before merge
+- Mytherin: Thanks!
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/main/http/http_util.cpp b/src/main/http/http_util.cpp
+index 5dce7a8d76c..d218e08dd2b 100644
+--- a/src/main/http/http_util.cpp
++++ b/src/main/http/http_util.cpp
+@@ -412,6 +412,15 @@ void HTTPUtil::DecomposeURL(const string &input, string &path_out, string &proto
+ 	}
+ }
+ 
++// A request error can be a serialized exception that callers parse back with ErrorData, so it has to stay valid JSON.
++static string AppendToRequestError(const string &request_error, const string &note) {
++	if (request_error.empty() || request_error[0] != '{') {
++		return request_error + note;
++	}
++	ErrorData error(request_error);
++	return Exception::ToJSON(error.ExtraInfo(), error.Type(), error.RawMessage() + note);
++}
++
+ // Handlers turn error statuses into exceptions; rebuild the response they saw so it can be judged like a received one.
+ static unique_ptr<HTTPResponse> ResponseFromError(const ErrorData &error) {
+ 	auto &extra_info = error.ExtraInfo();
+@@ -536,12 +545,12 @@ HTTPUtil::RunRequestWithRetry(const std::function<unique_ptr<HTTPResponse>(void)
+ 	if (request.try_request) {
+ 		if (!response) {
+ 			response = make_uniq<HTTPResponse>(HTTPStatusCode::INVALID);
+-			response->request_error =
+-			    (exception_error.empty() ? "Unknown error" : std::move(exception_error)) + quota_note;
+-		} else if (!quota_note.empty()) {
++			response->request_error = exception_error.empty() ? "Unknown error" : std::move(exception_error);
++		}
++		if (!quota_note.empty()) {
+ 			// A received error keeps its status; the note goes to the field GetError() reports.
+ 			if (response->HasRequestError()) {
+-				response->request_error += quota_note;
++				response->request_error = AppendToRequestError(response->request_error, quota_note);
+ 			} else {
+ 				response->reason += quota_note;
+ 			}
+```
+
+# Programs to repair
+
+## gen_02.cpp (compile)
+Intent: Tests fallback behavior when a request fails with an empty exception error string.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_02.cpp:13:38: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	duckdb::DuckDB db(nullptr);
+	duckdb::Connection con(db);
+	auto result = con.Query("SELECT current_setting('access_mode')");
+	if (result->HasError()) {
+		std::cout << result->GetError() << std::endl;
+	} else {
+		std::cout << result->GetValue(0, 0).ToString() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_03.cpp (compile)
+Intent: Verifies behavior of reason field updates when quota notes are appended without request errors.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_03.cpp:13:38: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	duckdb::DuckDB db(nullptr);
+	duckdb::Connection con(db);
+	auto result = con.Query("SELECT 42 AS val ORDER BY val");
+	if (result->HasError()) {
+		std::cout << result->GetError() << std::endl;
+	} else {
+		std::cout << result->GetValue(0, 0).ToString() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_06.cpp (compile)
+Intent: Tests error parsing behavior when error messages begin with non-json opening braces.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_06.cpp:13:38: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	duckdb::DuckDB db(nullptr);
+	duckdb::Connection con(db);
+	auto result = con.Query("SELECT '{invalid json' AS text");
+	if (result->HasError()) {
+		std::cout << result->GetError() << std::endl;
+	} else {
+		std::cout << result->GetValue(0, 0).ToString() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_07.cpp (compile)
+Intent: Confirms normal query processing without quota exhaustion or retries functions smoothly.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_07.cpp:13:38: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	duckdb::DuckDB db(nullptr);
+	duckdb::Connection con(db);
+	auto result = con.Query("SELECT 100 + 23 AS sum_val ORDER BY sum_val");
+	if (result->HasError()) {
+		std::cout << result->GetError() << std::endl;
+	} else {
+		std::cout << result->GetValue(0, 0).ToString() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_08.cpp (compile)
+Intent: Executes sequential queries to ensure error state and retry handling do not bleed across executions.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_08.cpp:14:38: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	duckdb::DuckDB db(nullptr);
+	duckdb::Connection con(db);
+	con.Query("CREATE TABLE t AS SELECT 1 AS id");
+	auto result = con.Query("SELECT id FROM t ORDER BY id");
+	if (result->HasError()) {
+		std::cout << result->GetError() << std::endl;
+	} else {
+		std::cout << result->GetValue(0, 0).ToString() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_11.cpp (compile)
+Intent: Probes handling of missing or null responses combined with retry quota exhaustion messages.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_11.cpp:13:53: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	duckdb::DuckDB db(nullptr);
+	duckdb::Connection con(db);
+	auto result = con.Query("SELECT CAST(NULL AS INTEGER) + 1 AS val ORDER BY val");
+	if (result->HasError()) {
+		std::cout << result->GetError() << std::endl;
+	} else {
+		std::cout << "Is NULL: " << result->GetValue(0, 0).IsNull() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_13.cpp (compile)
+Intent: Tests basic string concatenation safety and correctness for error notes.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_13.cpp:13:38: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	duckdb::DuckDB db(nullptr);
+	duckdb::Connection con(db);
+	auto result = con.Query("SELECT repeat('a', 10) AS s ORDER BY s");
+	if (result->HasError()) {
+		std::cout << result->GetError() << std::endl;
+	} else {
+		std::cout << result->GetValue(0, 0).ToString() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_14.cpp (compile)
+Intent: Probes handling of larger error payloads when subjected to quota exhaustion formatting.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_14.cpp:13:38: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	duckdb::DuckDB db(nullptr);
+	duckdb::Connection con(db);
+	auto result = con.Query("SELECT length(repeat('x', 1000)) AS len");
+	if (result->HasError()) {
+		std::cout << result->GetError() << std::endl;
+	} else {
+		std::cout << result->GetValue(0, 0).ToString() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_15.cpp (compile)
+Intent: Verifies that special characters in error messages do not break JSON serialization parsing.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_15.cpp:13:38: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	duckdb::DuckDB db(nullptr);
+	duckdb::Connection con(db);
+	auto result = con.Query("SELECT 'hello\nworld\t" + std::string(1, '"') + "' AS text");
+	if (result->HasError()) {
+		std::cout << result->GetError() << std::endl;
+	} else {
+		std::cout << result->GetValue(0, 0).ToString() << std::endl;
+	}
+	return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

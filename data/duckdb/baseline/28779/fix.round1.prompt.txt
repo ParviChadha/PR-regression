@@ -1,0 +1,249 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28779: Derive filter conjunct verification statistics from the input statistics
+
+## Description
+With `debug_verify_stats` enabled, a filter with several conjuncts can nondeterministically fail verification with `Statistics mismatch: value is smaller than min` or `vector labeled as not having NULL values, but vector contains null values`. `StatisticsPropagator::PropagateStatistics(LogicalFilter &)` handles the conjuncts one at a time, and each conjunct narrows the column statistics (`UpdateFilterStatistics`) before the next one is propagated, so the verification statistics attached to a later conjunct assume the rows the earlier conjuncts reject are gone. `PhysicalFilter` ANDs the conjuncts into one expression whose `AdaptiveFilter` reorders them after warm-up, so a later conjunct is regularly evaluated over rows the earlier ones would have rejected, and whether the check fires depends on the order the adaptive filter happens to pick. 0f5722dc586 (#28275) fixed the same thing for join conditions; this does the same for filter conjuncts.
+
+The fix propagates all conjuncts once from the input statistics, which attaches the verification statistics, and then runs the existing per-conjunct pass (simplification, pruning, narrowing) with attaching suspended through the `VerificationStatsGuard` the join code already uses; the guard moves from `propagate_join.cpp` to `statistics_propagator.hpp` so both can use it. The statistics derived for the filter output and for pruning later conjuncts are unchanged. `HandleFilter` gains an overload that takes the relation bindings captured before the first propagation, so `FilterBindingsChanged` still compares against the original expression.
+
+Verification (reldebug): on main (5d254ad8707) the existing `test/sql/optimizer/join_condition_verification_stats.test` fails 4 of 5 runs under `--test-config test/configs/verify_statement_explain_sql.json`, whose SQL round trip plans the join conditions as a filter; with this change it passes 10 of 10 runs plain and 10 of 10 under that config. The test gains the same conditions written as a filter over a cross product, which fails 7 of 10 runs on main as a standalone script and 0 of 10 with the fix. `build/reldebug/test/unittest "test/optimizer/*,test/sql/optimizer/*,test/sql/filter/*,test/sql/join/*"` passes.
+
+Note: this PR was generated by an AI coding agent and reviewed by the author.
+
+## Commit message
+With `debug_verify_stats` enabled, a filter with several conjuncts can
+nondeterministically fail verification with `Statistics mismatch: value
+is smaller than min` or `vector labeled as not having NULL values, but
+vector contains null values`.
+`StatisticsPropagator::PropagateStatistics(LogicalFilter &)` handles the
+conjuncts one at a time, and each conjunct narrows the column statistics
+(`UpdateFilterStatistics`) before the next one is propagated, so the
+verification statistics attached to a later conjunct assume the rows the
+earlier conjuncts reject are gone. `PhysicalFilter` ANDs the conjuncts
+into one expression whose `AdaptiveFilter` reorders them after warm-up,
+so a later conjunct is regularly evaluated over rows the earlier ones
+would have rejected, and whether the check fires depends on the order
+the adaptive filter happens to pick. 0f5722dc586 (#28275) fixed the same
+thing for join conditions; this does the same for filter conjuncts.
+
+The fix propagates all conjuncts once from the input statistics, which
+attaches the verification statistics, and then runs the existing
+per-conjunct pass (simplification, pruning, narrowing) with attaching
+suspended through the `VerificationStatsGuard` the join code already
+uses; the guard moves from `propagate_join.cpp` to
+`statistics_propagator.hpp` so both can use it. The statistics derived
+for the filter output and for pruning later conjuncts are unchanged.
+`HandleFilter` gains an overload that takes the relation bindings
+captured before the first propagation, so `FilterBindingsChanged` still
+compares against the original expression.
+
+Verification (reldebug): on main (5d254ad8707) the existing
+`test/sql/optimizer/join_condition_verification_stats.test` fails 4 of 5
+runs under `--test-config
+test/configs/verify_statement_explain_sql.json`, whose SQL round trip
+plans the join conditions as a filter; with this change it passes 10 of
+10 runs plain and 10 of 10 under that config. The test gains the same
+conditions written as a f
+[... truncated, 301 more characters]
+
+## Discussion before merge
+- duckdb-bot: The first pass can leave a redundant conjunct, though this is non-blocking. `PropagateExpression` rewrites against un-narrowed input statistics, turning a comparison earlier conjuncts would make always true into `constant_or_null(...)`, which the regular pass no longer folds. With these optimizers disabled, base drops the second conjunct; head keeps `(y > CAST(1 AS INTEGER)) OR constant_or_null(true, x, 0)`. I found no default-optimizer plan difference. Could we run the first pass only when `debug_verify_stats` is set, or propagate copies so the regular pass sees the original conjuncts?
+
+```sql
+SET disabled_optimizers = 'filter_pushdown,expression_rewriter,join_order';
+CREATE TABLE prune_left(x INTEGER);
+INSERT INTO prune_left VALUES (NULL), (0), (2);
+CREATE TABLE prune_right(y INTEGER);
+INSERT INTO prune_right VALUES (0), (2);
+EXPLAIN SELECT count(*) FROM prune_left, prune_right WHERE x > 1 AND (x >= 0 OR y > 1);
+```
+- h4nsmuller: The narrowing pass now runs first on the original conjuncts (verification statistics suspended), and only when `debug_verify_stats` is set does a second pass re-propagate the surviving conjuncts against a copy of the input statistics to attach the verification statistics, so the plan no longer depends on the setting and your repro drops the second conjunct again. Fixed in 8a7c69f9ca7, which also adds the repro as a plan test.
+- duckdb-bot: Confirmed on `8a7c69f9ca7`: the repro plan now matches main, with the redundant conjunct dropped; the extended verification test passes in 6 of 6 runs, and the optimizer, filter and join tests pass. The later `47f477aec4c` only skips bindings without statistics when copying them, so it does not change this. Nothing left on this point.
+
+<!-- duckdb-bot reply 4561228397-1 -->
+agent_version:e6f560374cb621aa174e791a8563ef5b663d40f0
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/include/duckdb/optimizer/statistics_propagator.hpp b/src/include/duckdb/optimizer/statistics_propagator.hpp
+index a3da9c4ef9a..c71e97e1562 100644
+--- a/src/include/duckdb/optimizer/statistics_propagator.hpp
++++ b/src/include/duckdb/optimizer/statistics_propagator.hpp
+@@ -30,6 +30,23 @@ struct FunctionStatisticsInput;
+ 
+ enum class StatisticsPropagationMode : uint8_t { FILTER_SIMPLIFICATION, FULL };
+ 
++//! Suspends attaching verification statistics to propagated expressions for the lifetime of the guard
++struct VerificationStatsGuard {
++	explicit VerificationStatsGuard(bool &attach_p) : attach(attach_p), previous(attach_p) {
++		attach = false;
++	}
++	~VerificationStatsGuard() {
++		Release();
++	}
++	//! Restores attaching before the guard goes out of scope
++	void Release() {
++		attach = previous;
++	}
++
++	bool &attach;
++	bool previous;
++};
++
+ class StatisticsPropagator {
+ public:
+ 	StatisticsPropagator(Optimizer &optimizer, unique_ptr<LogicalOperator> &root,
+diff --git a/src/optimizer/statistics/operator/propagate_filter.cpp b/src/optimizer/statistics/operator/propagate_filter.cpp
+index 0f152cef5ad..7cd786e97c2 100644
+--- a/src/optimizer/statistics/operator/propagate_filter.cpp
++++ b/src/optimizer/statistics/operator/propagate_filter.cpp
+@@ -1,5 +1,6 @@
+ #include "duckdb/execution/expression_executor.hpp"
+ #include "duckdb/function/scalar/generic_common.hpp"
++#include "duckdb/main/settings.hpp"
+ #include "duckdb/optimizer/statistics_propagator.hpp"
+ #include "duckdb/planner/expression/bound_between_expression.hpp"
+ #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+@@ -323,7 +324,21 @@ unique_ptr<NodeStatistics> StatisticsPropagator::PropagateStatistics(LogicalFilt
+ 		return make_uniq<NodeStatistics>(0U, 0U);
+ 	}
+ 
+-	// then propagate to each of the expressions
++	// the filter evaluates its conjuncts in an adaptive order over the input rows, so their verification statistics
++	// are derived from the input statistics before any conjunct narrows them
++	const bool verify_stats = Settings::Get<DebugVerifyStatsSetting>(context);
++	column_binding_map_t<unique_ptr<BaseStatistics>> input_statistics;
++	if (verify_stats) {
++		for (auto &entry : statistics_map) {
++			// compressed materialization registers bindings without statistics
++			if (entry.second) {
++				input_statistics[entry.first] = entry.second->ToUnique();
++			}
++		}
++	}
++	// the conjuncts are propagated against statistics narrowed by the earlier conjuncts: these hold for the filter
++	// output and the pruning of the later conjuncts, but not for the vectors they are evaluated on
++	VerificationStatsGuard narrowing_guard(attach_verification_stats);
+ 	for (idx_t i = 0; i < filter.expressions.size(); i++) {
+ 		auto &condition = filter.expressions[i];
+ 		auto prune_result = HandleFilter(condition);
+@@ -350,6 +365,15 @@ unique_ptr<NodeStatistics> StatisticsPropagator::PropagateStatistics(LogicalFilt
+ 		}
+ 	}
+ 	SimplifyConstantOrNull(filter.expressions);
++	if (verify_stats) {
++		// the remaining conjuncts are final: attach the verification statistics derived from the input statistics
++		narrowing_guard.Release();
++		std::swap(statistics_map, input_statistics);
++		for (auto &condition : filter.expressions) {
++			PropagateExpression(condition);
++		}
++		std::swap(statistics_map, input_statistics);
++	}
+ 	// the max cardinality of a filter is the cardinality of the input (i.e. no tuples get filtered)
+ 	return std::move(node_stats);
+ }
+diff --git a/src/optimizer/statistics/operator/propagate_join.cpp b/src/optimizer/statistics/operator/propagate_join.cpp
+index a66eac3bea5..d2867827716 100644
+--- a/src/optimizer/statistics/operator/propagate_join.cpp
++++ b/src/optimizer/statistics/operator/propagate_join.cpp
+@@ -109,19 +109,6 @@ bool StatisticsPropagator::HandleJoinAlwaysMatches(LogicalJoin &join, unique_ptr
+ 	}
+ }
+ 
+-//! Suspends attaching verification statistics to propagated expressions for the lifetime of the guard
+-struct VerificationStatsGuard {
+-	explicit VerificationStatsGuard(bool &attach_p) : attach(attach_p), previous(attach_p) {
+-		attach = false;
+-	}
+-	~VerificationStatsGuard() {
+-		attach = previous;
+-	}
+-
+-	bool &attach;
+-	bool previous;
+-};
+-
+ //! The column a join-derived filter can target: the side itself or the column under an invertible numeric cast
+ static optional_ptr<const Expression> GetFilterColumn(ClientContext &context, const Expression &expr) {
+ 	optional_ptr<const Expression> column = expr;
+```
+
+# Programs to repair
+
+## gen_02.cpp (compile)
+Intent: Verify that filters over cross products with multiple conjuncts handle verification statistics correctly.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_02.cpp:18:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("SET debug_verify_stats = true;");
+        con.Query("CREATE TABLE prune_left(x INTEGER);");
+        con.Query("INSERT INTO prune_left VALUES (NULL), (0), (2);");
+        con.Query("CREATE TABLE prune_right(y INTEGER);");
+        con.Query("INSERT INTO prune_right VALUES (0), (2);");
+        auto res = con.Query("SELECT count(*) FROM prune_left, prune_right WHERE x > 1 AND (x >= 0 OR y > 1);");
+        if (res->HasError()) {
+            std::cout << res->GetError() << std::endl;
+        } else {
+            std::cout << res->GetValue(0, 0).ToString() << std::endl;
+        }
+    } catch (const std::exception &e) {
+        std::cout << typeid(e).name() << ": " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

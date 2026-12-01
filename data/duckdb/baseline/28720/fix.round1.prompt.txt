@@ -1,0 +1,445 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28720: Add missing includes
+
+## Commit message
+
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/optimizer/statistics_propagator.cpp b/src/optimizer/statistics_propagator.cpp
+index ac54eaa5d29..e7ea8a27edd 100644
+--- a/src/optimizer/statistics_propagator.cpp
++++ b/src/optimizer/statistics_propagator.cpp
+@@ -19,6 +19,7 @@
+ #include "duckdb/planner/operator/logical_order.hpp"
+ #include "duckdb/planner/operator/logical_positional_join.hpp"
+ #include "duckdb/planner/operator/logical_projection.hpp"
++#include "duckdb/planner/operator/logical_unnest.hpp"
+ #include "duckdb/planner/operator/logical_secure_view.hpp"
+ #include "duckdb/planner/operator/logical_set_operation.hpp"
+ #include "duckdb/planner/operator/logical_window.hpp"
+```
+
+# Programs to repair
+
+## gen_01.cpp (compile)
+Intent: Probes the statistics propagation on queries involving UNNEST operations.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_01.cpp:9:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+9 |     duckdb::Printf("Error: %n", q->GetError().c_str());
+gen_01.cpp:11:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto q = con.Query("SELECT UNNEST([1, 2, 3]) ORDER BY 1");
+  if (q->HasError()) {
+    duckdb::Printf("Error: %s\n", q->GetError().c_str());
+  } else {
+    duckdb::Printf("%s\n", q->ToString().c_str());
+  }
+  return 0;
+}
+```
+
+## gen_02.cpp (compile)
+Intent: Probes statistics propagation and filtering on unnested list columns.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_02.cpp:10:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+10 |     duckdb::Printf("Error: %n", q->GetError().c_str());
+gen_02.cpp:12:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  con.Query("CREATE TABLE t AS SELECT [i, i+1] AS lst FROM range(5) tbl(i)");
+  auto q = con.Query("SELECT x FROM t, UNNEST(lst) tbl(x) WHERE x > 2 ORDER BY x");
+  if (q->HasError()) {
+    duckdb::Printf("Error: %s\n", q->GetError().c_str());
+  } else {
+    duckdb::Printf("%s\n", q->ToString().c_str());
+  }
+  return 0;
+}
+```
+
+## gen_03.cpp (compile)
+Intent: Probes statistics propagation when aggregating over unnested collections.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_03.cpp:9:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+9 |     duckdb::Printf("Error: %n", q->GetError().c_str());
+gen_03.cpp:11:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto q = con.Query("SELECT x, COUNT(*) FROM (SELECT UNNEST([1, 2, 2, 3, 3, 3]) AS x) GROUP BY x ORDER BY x");
+  if (q->HasError()) {
+    duckdb::Printf("Error: %s\n", q->GetError().c_str());
+  } else {
+    duckdb::Printf("%s\n", q->ToString().c_str());
+  }
+  return 0;
+}
+```
+
+## gen_04.cpp (compile)
+Intent: Probes optimizer behavior with nested unnest operations.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_04.cpp:9:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+9 |     duckdb::Printf("Error: %n", q->GetError().c_str());
+gen_04.cpp:11:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto q = con.Query("SELECT UNNEST(UNNEST([[1, 2], [3, 4]])) ORDER BY 1");
+  if (q->HasError()) {
+    duckdb::Printf("Error: %s\n", q->GetError().c_str());
+  } else {
+    duckdb::Printf("%s\n", q->ToString().c_str());
+  }
+  return 0;
+}
+```
+
+## gen_05.cpp (compile)
+Intent: Probes statistics propagation on a join involving an unnested relation.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_05.cpp:11:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+11 |     duckdb::Printf("Error: %n", q->GetError().c_str());
+gen_05.cpp:13:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  con.Query("CREATE TABLE items(id INT, vals INT[])");
+  con.Query("INSERT INTO items VALUES (1, [10, 20]), (2, [30])");
+  auto q = con.Query("SELECT id, v FROM items, UNNEST(vals) tbl(v) ORDER BY id, v");
+  if (q->HasError()) {
+    duckdb::Printf("Error: %s\n", q->GetError().c_str());
+  } else {
+    duckdb::Printf("%s\n", q->ToString().c_str());
+  }
+  return 0;
+}
+```
+
+## gen_06.cpp (compile)
+Intent: Probes optimization and propagation when unnesting empty lists.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_06.cpp:9:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+9 |     duckdb::Printf("Error: %n", q->GetError().c_str());
+gen_06.cpp:11:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto q = con.Query("SELECT x FROM (SELECT []::INT[] AS lst) tbl, UNNEST(lst) t(x)");
+  if (q->HasError()) {
+    duckdb::Printf("Error: %s\n", q->GetError().c_str());
+  } else {
+    duckdb::Printf("%s\n", q->ToString().c_str());
+  }
+  return 0;
+}
+```
+
+## gen_07.cpp (compile)
+Intent: Probes statistics propagation when unnesting null lists.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_07.cpp:9:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+9 |     duckdb::Printf("Error: %n", q->GetError().c_str());
+gen_07.cpp:11:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto q = con.Query("SELECT x FROM (SELECT NULL::INT[] AS lst) tbl, UNNEST(lst) t(x)");
+  if (q->HasError()) {
+    duckdb::Printf("Error: %s\n", q->GetError().c_str());
+  } else {
+    duckdb::Printf("%s\n", q->ToString().c_str());
+  }
+  return 0;
+}
+```
+
+## gen_08.cpp (compile)
+Intent: Probes unnest with ordinality or index generation if supported by syntax.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_08.cpp:9:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+9 |     duckdb::Printf("Error: %n", q->GetError().c_str());
+gen_08.cpp:11:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto q = con.Query("SELECT x FROM generate_series(1, 3) tbl(i), UNNEST([i, i*10]) t(x) ORDER BY x");
+  if (q->HasError()) {
+    duckdb::Printf("Error: %s\n", q->GetError().c_str());
+  } else {
+    duckdb::Printf("%s\n", q->ToString().c_str());
+  }
+  return 0;
+}
+```
+
+## gen_09.cpp (compile)
+Intent: Probes statistics propagation for unnesting the result of a subquery.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_09.cpp:9:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+9 |     duckdb::Printf("Error: %n", q->GetError().c_str());
+gen_09.cpp:11:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto q = con.Query("SELECT UNNEST(arr) FROM (SELECT [5, 6, 7] AS arr) ORDER BY 1");
+  if (q->HasError()) {
+    duckdb::Printf("Error: %s\n", q->GetError().c_str());
+  } else {
+    duckdb::Printf("%s\n", q->ToString().c_str());
+  }
+  return 0;
+}
+```
+
+## gen_10.cpp (compile)
+Intent: Probes unnesting of struct or composite types alongside statistics propagator.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_10.cpp:9:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+9 |     duckdb::Printf("Error: %n", q->GetError().c_str());
+gen_10.cpp:11:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto q = con.Query("SELECT UNNEST([{'a': 1}, {'a': 2}]) ORDER BY 1");
+  if (q->HasError()) {
+    duckdb::Printf("Error: %s\n", q->GetError().c_str());
+  } else {
+    duckdb::Printf("%s\n", q->ToString().c_str());
+  }
+  return 0;
+}
+```
+
+## gen_11.cpp (compile)
+Intent: Probes statistics propagation on unnested data combined with DISTINCT.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_11.cpp:9:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+9 |     duckdb::Printf("Error: %n", q->GetError().c_str());
+gen_11.cpp:11:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto q = con.Query("SELECT DISTINCT x FROM UNNEST([1, 2, 2, 3, 1]) tbl(x) ORDER BY x");
+  if (q->HasError()) {
+    duckdb::Printf("Error: %s\n", q->GetError().c_str());
+  } else {
+    duckdb::Printf("%s\n", q->ToString().c_str());
+  }
+  return 0;
+}
+```
+
+## gen_12.cpp (compile)
+Intent: Probes statistics propagation on unnested results with LIMIT and OFFSET.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_12.cpp:9:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+9 |     duckdb::Printf("Error: %n", q->GetError().c_str());
+gen_12.cpp:11:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto q = con.Query("SELECT x FROM UNNEST([10, 20, 30, 40, 50]) tbl(x) ORDER BY x LIMIT 2 OFFSET 1");
+  if (q->HasError()) {
+    duckdb::Printf("Error: %s\n", q->GetError().c_str());
+  } else {
+    duckdb::Printf("%s\n", q->ToString().c_str());
+  }
+  return 0;
+}
+```
+
+## gen_13.cpp (compile)
+Intent: Probes window functions applied over unnested inputs.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_13.cpp:9:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+9 |     duckdb::Printf("Error: %n", q->GetError().c_str());
+gen_13.cpp:11:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto q = con.Query("SELECT x, ROW_NUMBER() OVER (ORDER BY x) FROM UNNEST([5, 1, 3]) tbl(x) ORDER BY x");
+  if (q->HasError()) {
+    duckdb::Printf("Error: %s\n", q->GetError().c_str());
+  } else {
+    duckdb::Printf("%s\n", q->ToString().c_str());
+  }
+  return 0;
+}
+```
+
+## gen_14.cpp (compile)
+Intent: Probes statistics propagation when unnested queries are combined with UNION.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_14.cpp:9:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+9 |     duckdb::Printf("Error: %n", q->GetError().c_str());
+gen_14.cpp:11:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto q = con.Query("SELECT x FROM UNNEST([1, 2]) tbl(x) UNION SELECT x FROM UNNEST([2, 3]) tbl(x) ORDER BY x");
+  if (q->HasError()) {
+    duckdb::Printf("Error: %s\n", q->GetError().c_str());
+  } else {
+    duckdb::Printf("%s\n", q->ToString().c_str());
+  }
+  return 0;
+}
+```
+
+## gen_15.cpp (compile)
+Intent: Probes alias handling and statistics propagation in unnest expressions.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_15.cpp:9:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+9 |     duckdb::Printf("Error: %n", q->GetError().c_str());
+gen_15.cpp:11:13: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection con(db);
+  auto q = con.Query("SELECT val AS aliased_val FROM UNNEST([7, 8, 9]) AS t(val) ORDER BY aliased_val");
+  if (q->HasError()) {
+    duckdb::Printf("Error: %s\n", q->GetError().c_str());
+  } else {
+    duckdb::Printf("%s\n", q->ToString().c_str());
+  }
+  return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

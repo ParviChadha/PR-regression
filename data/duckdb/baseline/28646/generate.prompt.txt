@@ -1,0 +1,317 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28646: Stop hash aggregates from abandoning on every chunk when their states cannot spill
+
+## Description
+Some aggregates keep their states in the arena but have no spill plan (e.g. `quantile_cont`, `arg_max`, the `top-N` in h2o q08, `approx_top_k` etc). Their memory can't shrink when the sink abandons, because abandoning clears only the pointer table and the arena stays. Once the arena alone is above the thread limit, Sink abandons on every chunk. Each abandon re-creates the states of every repeated group in the arena, so memory only grows. Going external doesn't help either, because it can't release the arena.
+
+This PR changes three heuristics, only for layouts without a spill plan:
+- Abandon pressure: with a non-empty arena, abandon again only once the HT's spillable part (everything but the arena) has grown by `thread_limit / AGGREGATE_STATE_SPILL_DIVISOR` since the last abandon, so re-created states don't trigger the next abandon.
+- Going external: the decision ignores the arena, which stays in memory either way.
+- TryGrow: the arena doesn't count against the limit, and the cost of a duplicate row includes its arena bytes.
+
+Layouts with a spill plan or no arena take the old paths.
+
+Release builds, threads=4 unless noted, median of 5 interleaved runs:
+
+| query                                           | before                           | after                 |
+|-------------------------------------------------|----------------------------------|-----------------------|
+| h2o q08, 500 MB                                 | OOM after 68 s, 14 GB spilled    | 0.39 s                |
+| h2o q08, 16 threads, 1 GB                       | OOM after 55–65 s, 12 GB spilled | 0.27 s                |
+| quantile_cont, 1M groups, 1 GB                  | OOM after 82 s, 20 GB spilled    | 0.88 s, 32 MB spilled |
+| arg_max(v, v, 10), 1M groups, 1 GB              | 0.90 s, 128 MB spilled           | 0.75 s, 34 MB spilled |
+| h2o q08, 300 MB                                 | OOM after 27 s, 6 GB spilled     | OOM after 0.7 s       |
+| 4 × approx_top_k, 200k groups, 16 threads, 2 GB | OOM after 106 s, 38 GB RSS       | 10.0 s, 6.5 GB RSS    |
+
+This also happens at 1–2 threads. With 48-character string keys, `quantile_cont` over 1M groups ran out of memory after 97–98 s and 23 GB spilled, at both 1 thread / 500 MB and 2 threads / 700 MB. With this PR it finishes in 1.7 s and 1.0 s.
+
+## Commit message
+Some aggregates keep their states in the arena but have no spill plan
+(e.g. `quantile_cont`, `arg_max`, the `top-N` in h2o q08, `approx_top_k`
+etc). Their memory can't shrink when the sink abandons, because
+abandoning clears only the pointer table and the arena stays. Once the
+arena alone is above the thread limit, Sink abandons on every chunk.
+Each abandon re-creates the states of every repeated group in the arena,
+so memory only grows. Going external doesn't help either, because it
+can't release the arena.
+
+This PR changes three heuristics, only for layouts without a spill plan:
+- Abandon pressure: with a non-empty arena, abandon again only once the
+HT's spillable part (everything but the arena) has grown by
+`thread_limit / AGGREGATE_STATE_SPILL_DIVISOR` since the last abandon,
+so re-created states don't trigger the next abandon.
+- Going external: the decision ignores the arena, which stays in memory
+either way.
+- TryGrow: the arena doesn't count against the limit, and the cost of a
+duplicate row includes its arena bytes.
+
+Layouts with a spill plan or no arena take the old paths.
+
+Release builds, threads=4 unless noted, median of 5 interleaved runs:
+
+| query | before | after |
+
+|-------------------------------------------------|----------------------------------|-----------------------|
+| h2o q08, 500 MB | OOM after 68 s, 14 GB spilled | 0.39 s |
+| h2o q08, 16 threads, 1 GB | OOM after 55–65 s, 12 GB spilled | 0.27 s
+|
+| quantile_cont, 1M groups, 1 GB | OOM after 82 s, 20 GB spilled | 0.88
+s, 32 MB spilled |
+| arg_max(v, v, 10), 1M groups, 1 GB | 0.90 s, 128 MB spilled | 0.75 s,
+34 MB spilled |
+| h2o q08, 300 MB | OOM after 27 s, 6 GB spilled | OOM after 0.7 s |
+| 4 × approx_top_k, 200k groups, 16 threads, 2 GB | OOM after 106 s, 38
+GB RSS | 10.0 s, 6.5 GB RSS |
+
+This also happens at 1–2 threads. With 48-character string keys,
+`quantile_cont` over 1M groups ran out of memory after 97–98 s and 23 GB
+spilled, at both 1 thread / 500 MB and 2 threads / 700 MB. With th
+[... truncated, 37 more characters]
+
+## Discussion before merge
+- lnkuiper: AI-assisted review:
+
+> Thanks for the PR! This still prevents useful row spilling when the aggregate states fit in memory but the group keys don't. This query succeeds 5/5 on merge base `c3dc01af116c` and OOMs 5/5 on head `163f8f075b08`:
+>
+> ```sql
+> SET threads=4;
+> SET memory_limit='180MB';
+> SELECT count(*), sum(v[1])
+> FROM (
+>     SELECT max(i, 200) AS v
+>     FROM range(100000) t(i)
+>     GROUP BY repeat(md5(i::VARCHAR), 16)
+> );
+> -- expected: 100000,4999950000
+> ```
+>
+> Could we keep the protection against repeatedly rebuilding large states, while still spilling substantial row data? The reservation reaches 648 MB against this query's 180 MB memory limit, so comparing only spillable bytes against the reservation-derived allowance postpones useful spilling.
+>
+> I prototyped a middle ground: keep the PR's native abandon interval when the unspillable arena is at least four times the spillable footprint; otherwise, and once external, cap the row allowance at 80% of memory per configured thread. The same cap controls entering external mode. Oversized no-plan reservations also use the existing conservative partition budget, leaving headroom for repartitioning.
+>
+> The exact teste
+[... truncated, 1154 more characters]
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/execution/radix_ht_adaptivity.cpp b/src/execution/radix_ht_adaptivity.cpp
+index af99abfeba9..b68711249dc 100644
+--- a/src/execution/radix_ht_adaptivity.cpp
++++ b/src/execution/radix_ht_adaptivity.cpp
+@@ -32,10 +32,18 @@ bool RadixHTAdaptivity::TryGrow(RadixHTGlobalSinkState &gstate, RadixHTLocalSink
+ 	if (next_capacity > NumericLimits<idx_t>::Maximum() / sizeof(ht_entry_t)) {
+ 		return false;
+ 	}
+-	const auto current_size = ht.GetSizeInBytes();
++	// Without a spill plan the arena stays in memory either way, so it does not count against the growth.
++	const auto current_size = gstate.SpillableSize(ht);
+ 	const auto table_size = next_capacity * sizeof(ht_entry_t);
+ 	// Grow only when repeated tuple materialization outweighs the larger pointer table.
+-	if (static_cast<double>(materialized_count - hll_count) * static_cast<double>(ht.GetLayout().GetRowWidth()) <
++	// Without a spill plan, a duplicate row also re-creates its states in the arena, which cannot spill,
++	// so count those bytes too.
++	const auto arena_bytes_per_row = gstate.spill_plan
++	                                     ? 0.0
++	                                     : static_cast<double>(ht.GetAggregateAllocator()->AllocationSize()) /
++	                                           static_cast<double>(materialized_count);
++	const auto duplicate_bytes_per_row = static_cast<double>(ht.GetLayout().GetRowWidth()) + arena_bytes_per_row;
++	if (static_cast<double>(materialized_count - hll_count) * duplicate_bytes_per_row <
+ 	    GROWTH_DUPLICATE_BYTES_FACTOR * static_cast<double>(table_size)) {
+ 		return false;
+ 	}
+diff --git a/src/execution/radix_partitioned_hashtable.cpp b/src/execution/radix_partitioned_hashtable.cpp
+index 153ae8988d3..f32179d849f 100644
+--- a/src/execution/radix_partitioned_hashtable.cpp
++++ b/src/execution/radix_partitioned_hashtable.cpp
+@@ -282,7 +282,10 @@ idx_t RadixHTConfig::ExternalRadixBits(const bool dynamic) const {
+ 	// Because we'll have too many pages in memory to do the partitioning in the first place
+ 
+ 	// Budget row blocks and optional heap or exported-state blocks, with headroom for repartitioning.
+-	const auto memory_limit = dynamic ? sink.temporary_memory_state->GetReservation() : sink.memory_limit / 2;
++	const auto reservation = sink.temporary_memory_state->GetReservation();
++	// An unspillable arena cannot fund a larger partitioning working set.
++	const auto use_reservation = dynamic && (sink.spill_plan || reservation <= sink.memory_limit);
++	const auto memory_limit = use_reservation ? reservation : sink.memory_limit / 2;
+ 	const idx_t pages_per_partition = sink.radix_ht.GetLayout().AllConstant() && !sink.spill_plan ? 2 : 4;
+ 	const auto max_partitions = memory_limit / sink.number_of_threads / sink.block_alloc_size / pages_per_partition;
+ 
+@@ -357,6 +360,7 @@ void RadixHTLocalSinkState::ResetForReuse(const RadixPartitionedHashTable &radix
+ 	}
+ 	registered = false;
+ 	spilling = false;
++	size_after_abandon = 0;
+ 	abandoned_data.reset();
+ 	abandoned_exported_data.clear();
+ 	if (!ht) {
+@@ -573,6 +577,14 @@ bool RadixHTGlobalSinkState::StatePressureExceeded(GroupedAggregateHashTable &ht
+ 	       GetThreadLimit() / RadixHTConfig::AGGREGATE_STATE_PRESSURE_DIVISOR;
+ }
+ 
++idx_t RadixHTGlobalSinkState::SpillableSize(GroupedAggregateHashTable &ht) const {
++	const auto total_size = ht.GetSizeInBytes();
++	if (spill_plan) {
++		return total_size;
++	}
++	return total_size - MinValue(total_size, ht.GetAggregateAllocator()->AllocationSize());
++}
++
+ // Whether this thread's aggregate states should be exported to spillable storage
+ bool ShouldExportStates(RadixHTGlobalSinkState &gstate, RadixHTLocalSinkState &lstate, GroupedAggregateHashTable &ht) {
+ 	const auto arena_size = ht.GetAggregateAllocator()->AllocationSize();
+@@ -589,6 +601,38 @@ bool ShouldExportStates(RadixHTGlobalSinkState &gstate, RadixHTLocalSinkState &l
+ 	return arena_size >= gstate.GetThreadLimit() / RadixHTConfig::AGGREGATE_STATE_SPILL_DIVISOR;
+ }
+ 
++idx_t SpillableLimit(RadixHTGlobalSinkState &gstate, GroupedAggregateHashTable &ht) {
++	const auto thread_limit = gstate.GetThreadLimit();
++	if (gstate.spill_plan || ht.GetAggregateAllocator()->AllocationSize() == 0 ||
++	    !BufferManager::GetBufferManager(gstate.context).HasTemporaryDirectory()) {
++		return thread_limit;
++	}
++	// The arena's minimum reservation can exceed the memory limit.
++	return MinValue(thread_limit, gstate.memory_limit / gstate.number_of_threads / 10 * 8);
++}
++
++// Without a spill plan, arena pressure alone must not repeatedly abandon and re-create the same states.
++bool MemoryPressure(RadixHTGlobalSinkState &gstate, RadixHTLocalSinkState &lstate, GroupedAggregateHashTable &ht,
++                    idx_t total_size) {
++	const auto thread_limit = gstate.GetThreadLimit();
++	if (gstate.spill_plan) {
++		return total_size > thread_limit || gstate.StatePressureExceeded(ht);
++	}
++	if (total_size <= thread_limit) {
++		return false;
++	}
++	if (ht.GetAggregateAllocator()->AllocationSize() == 0) {
++		// abandoning duplicates nothing that cannot spill
++		return true;
++	}
++	const auto spillable_size = gstate.SpillableSize(ht);
++	const auto arena_size = ht.GetAggregateAllocator()->AllocationSize();
++	// Preserve growth opportunities when spilling rows would reclaim little compared with the arena.
++	const auto growth_limit =
++	    gstate.external || spillable_size > arena_size / 4 ? SpillableLimit(gstate, ht) : thread_limit;
++	return spillable_size > lstate.size_after_abandon + growth_limit / RadixHTConfig::AGGREGATE_STATE_SPILL_DIVISOR;
++}
++
+ void UpdateSinkReservation(ClientContext &context, RadixHTGlobalSinkState &gstate, GroupedAggregateHashTable &ht,
+                            idx_t total_size) {
+ 	// Include the headroom required by the arena's export threshold.
+@@ -623,7 +667,7 @@ void MaybeRepartition(ClientContext &context, RadixHTGlobalSinkState &gstate, Ra
+ 	const auto total_size = ht.GetSizeInBytes();
+ 	UpdateSinkReservation(context, gstate, ht, total_size);
+ 
+-	if (total_size > gstate.GetThreadLimit()) {
++	if (gstate.SpillableSize(ht) > SpillableLimit(gstate, ht)) {
+ 		if (gstate.config.SetRadixBitsToExternal()) {
+ 			lstate.PrepareForSpill(gstate);
+ 			// We're approaching the memory limit, unpin the data
+@@ -695,8 +739,7 @@ void RadixPartitionedHashTable::Sink(ExecutionContext &context, DataChunk &chunk
+ 	// Row width and aggregate state size can increase without filling the pointer table.
+ 	const auto total_size = ht.GetSizeInBytes();
+ 	UpdateSinkReservation(context.client, gstate, ht, total_size);
+-	const auto memory_pressure =
+-	    total_size > gstate.GetThreadLimit() || (gstate.spill_plan && gstate.StatePressureExceeded(ht));
++	const auto memory_pressure = MemoryPressure(gstate, lstate, ht, total_size);
+ 	if (!memory_pressure &&
+ 	    ht.Count() + STANDARD_VECTOR_SIZE < GroupedAggregateHashTable::ResizeThreshold(lstate.local_sink_capacity)) {
+ 		return;
+@@ -709,11 +752,13 @@ void RadixPartitionedHashTable::Sink(ExecutionContext &context, DataChunk &chunk
+ 		RadixHTAdaptivity::MaybeSkipLookups(gstate, lstate);
+ 	}
+ 
++	bool abandoned = false;
+ 	if (gstate.number_of_threads > RadixHTConfig::GROW_STRATEGY_THREAD_THRESHOLD || gstate.external) {
+ 		// Keep the materialized rows and clear only the local pointer table
+ 		// We don't do this when running with 1 or 2 threads, it only makes sense when there's many threads
+ 		gstate.any_abandoned = true;
+ 		ht.Abandon();
++		abandoned = true;
+ 		if (!memory_pressure) {
+ 			RadixHTAdaptivity::MaybeResumeLookups(gstate, lstate);
+ 		}
+@@ -728,6 +773,7 @@ void RadixPartitionedHashTable::Sink(ExecutionContext &context, DataChunk &chunk
+ 		// We repartitioned, but we didn't clear the pointer table / reset the count because we're on 1 or 2 threads
+ 		gstate.any_abandoned = true;
+ 		ht.Abandon();
++		abandoned = true;
+ 		if (gstate.external) {
+ 			ht.Resize(lstate.local_sink_capacity);
+ 		}
+@@ -755,6 +801,10 @@ void RadixPartitionedHashTable::Sink(ExecutionContext &context, DataChunk &chunk
+ 		ht.AcquirePartitionedData()->Repartition(context.client, *lstate.abandoned_data);
+ 		ExportAbandonedData(context.client, gstate, lstate);
+ 		ht.GetAggregateAllocator()->FreeAll();
++		abandoned = true;
++	}
++	if (abandoned) {
++		lstate.size_after_abandon = gstate.SpillableSize(ht);
+ 	}
+ 
+ 	// TODO: combine early and often
+diff --git a/src/include/duckdb/execution/radix_ht_sink_state.hpp b/src/include/duckdb/execution/radix_ht_sink_state.hpp
+index 0c2f1ff815a..8f700566875 100644
+--- a/src/include/duckdb/execution/radix_ht_sink_state.hpp
++++ b/src/include/duckdb/execution/radix_ht_sink_state.hpp
+@@ -110,6 +110,8 @@ public:
+ 	}
+ 	//! Whether the aggregate arena alone approaches the thread memory limit
+ 	bool StatePressureExceeded(GroupedAggregateHashTable &ht) const;
++	//! HT size without the arena when there is no spill plan: the arena then stays in memory whatever the sink does
++	idx_t SpillableSize(GroupedAggregateHashTable &ht) const;
+ 
+ public:
+ 	ClientContext &context;
+@@ -186,6 +188,8 @@ public:
+ 	bool spilling = false;
+ 	//! Sink capacity for this thread
+ 	idx_t local_sink_capacity;
++	//! Spillable size of the HT after it was last abandoned
++	idx_t size_after_abandon = 0;
+ 	//! Data that is abandoned ends up here (only if we're doing external aggregation)
+ 	unique_ptr<PartitionedTupleData> abandoned_data;
+ 	//! Exported abandoned aggregate states, aligned one-to-one with the partitions of abandoned_data
+```
+
+# Task
+Write 20 test programs for this pull request. Return JSON with a "tests" array; each item has "name" (short snake_case), "intent" (one sentence: what behavior it probes) and "code" (the complete C++ program).

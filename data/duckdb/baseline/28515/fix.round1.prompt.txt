@@ -1,0 +1,848 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28515: Apply adaptive min/max filters to equality join probe rows
+
+## Description
+## Summary
+
+Enable adaptive min/max filtering of equality-join probe rows through shared machinery used by Parquet, native RLE, and DICT_FSST scans.
+
+   The design separates two questions:
+
+   - Does this value pass the filter? Cache that answer.
+   - Is this optional filter saving work? Measure that from actual rows.
+
+   Required predicates continue to apply when optional filters pause.
+
+## Why this belongs in shared machinery
+
+   A compressed entry can represent thousands of rows. Counting dictionary entries or runs therefore gives a different picture from counting actual rows.
+
+   For example, two stored values might each appear once in a dictionary, while one represents almost every row. Evaluating the dictionary can suggest a useful filter even when it rejects almost nothing in
+practice.
+   Native cached scans have this same problem as Parquet. They can also cache a temporary “accept everything” result when an adaptive filter is paused.
+
+   Following the review feedback (https://github.com/duckdb/duckdb/pull/28515#issuecomment-6821426694), this change replaces the Parquet-specific min/max matcher with shared cache support.
+
+   ## Implementation
+
+   The shared implementation provides three guarantees:
+
+   1. Pure mask construction. Evaluate the underlying predicate without advancing adaptive counters or recording a paused pass-through result.
+   2. Feedback from actual row batches. Cached and fallback paths update the same per-filter state. Paused filters still advance their retry clock.                                                                3. Independent mandatory filtering. Keep mandatory and optional results separate, preserving required predicates and evaluation order when optional filters pause.
+
+   Caches are invalidated when their owning filter state expires. Unsafe predicates, unsupported adaptive expressions, and native segments requiring separate NULL validity use the existing row-evaluation
+fallback.
+
+## Performance
+
+<img width="687" height="262" alt="image" src="https://github.com/user-attachments/assets/26d4a18b-6ef9-4a89-80a9-984ab262671e" />
+
+<img width="1312" height="477" alt="image" src="https://github.com/user-attachments/assets/cd5de492-75d6-4d5e-82d2-0990f80019d7" />
+
+There will be 
+- Before the fix 
+- Original PR with min-max adaptive filter 
+- Then the current after follow comments of reviewer 
+
+## The measured tradeoff comparing with original PR 
+
+Keeping cached answers adds machinery, so we compared it with both the original PR and the simpler row-evaluation fallback.
+
+The table below shows earlier selective native-storage fixtures. A millisecond (ms) is one thousandth of a second. Lower times are better.
+
+The shared cache was about 36–38% faster than fallback, while costing about 3% for RLE and 6% for the string dictionary versus the original PR.
+
+There is a counterexample to a universal speedup: skewed native RLE was 13.7% slower than fallback.
+
+These were small warm tests before the upstream merge: 737,280 rows, one thread, 18 measured queries per image and case. Timings were not repeated after that merge.
+
+
+Deprecated change - reference as bellow 
+
+<details> 
+
+Equality-join min/max fallback filters currently prune Parquet row groups 
+ 
+- But do not reject individual probe rows when groups overlap the build range. 
+Then 
+- **Enable adaptive row** evaluation and **keep scalar comparisons** on the **fast executor path**.
+
+Parquet measures actual row rejection outside dictionary-mask evaluation, keeps cached predicates deterministic, and preserves periodic pause/resume so an unrepresentative prefix cannot disable filtering for the whole group. Predicates proved exactly `ALWAYS_TRUE` skip evaluation. The specialized path accepts direct scalar ranges; other expression shapes use the existing evaluator.
+
+Regression coverage includes 
+- Selective filtering within overlapping groups, 
+- Recovery after a matching prefix, 
+- Dictionary row-frequency feedback, 
+- Mandatory predicates, NULL semantic
+[... truncated, 2675 more characters]
+
+## Commit message
+## Summary
+
+Enable adaptive min/max filtering of equality-join probe rows through
+shared machinery used by Parquet, native RLE, and DICT_FSST scans.
+
+   The design separates two questions:
+
+   - Does this value pass the filter? Cache that answer.
+   - Is this optional filter saving work? Measure that from actual rows.
+
+   Required predicates continue to apply when optional filters pause.
+
+## Why this belongs in shared machinery
+
+A compressed entry can represent thousands of rows. Counting dictionary
+entries or runs therefore gives a different picture from counting actual
+rows.
+
+For example, two stored values might each appear once in a dictionary,
+while one represents almost every row. Evaluating the dictionary can
+suggest a useful filter even when it rejects almost nothing in
+practice.
+Native cached scans have this same problem as Parquet. They can also
+cache a temporary “accept everything” result when an adaptive filter is
+paused.
+
+Following the review feedback
+(https://github.com/duckdb/duckdb/pull/28515#issuecomment-6821426694),
+this change replaces the Parquet-specific min/max matcher with shared
+cache support.
+
+   ## Implementation
+
+   The shared implementation provides three guarantees:
+
+1. Pure mask construction. Evaluate the underlying predicate without
+advancing adaptive counters or recording a paused pass-through result.
+2. Feedback from actual row batches. Cached and fallback paths update
+the same per-filter state. Paused filters still advance their retry
+clock. 3. Independent mandatory filtering. Keep mandatory and optional
+results separate, preserving required predicates and evaluation order
+when optional filters pause.
+
+Caches are invalidated when their owning filter state expires. Unsafe
+predicates, unsupported adaptive expressions, and native segments
+requiring separate NULL validity use the existing row-evaluation
+fallback.
+
+## Performance
+
+<img width="687" height="262" alt="image"
+src="https://github.com/user-attachments/assets/26d4a18b-6ef9-4a89-
+[... truncated, 4553 more characters]
+
+## Discussion before merge
+- kevintruong: @lnkuiper , @pedroerp Could you help to check it out, I double check it few round with evaluate back by notebook for cell by cell evaluating
+- lnkuiper: AI-assisted review:
+
+> Thanks for the PR! Could we address this through the shared filter machinery? Native `RLEFilter` and `DictFSSTFilter` also evaluate filters over run values/dictionary entries and cache the matches. They therefore have the same mismatch between adaptive feedback and actual row frequency.
+>
+> A straightforward starting point would be a shared capability indicating whether a filter can safely be evaluated once and cached. Adaptive filters would use the existing row-evaluation fallback in both native and Parquet scans; deterministic filters could retain dictionary/run-mask filtering. This would also handle mixed mandatory and optional predicates without the Parquet-specific min/max expression matcher.
+>
+> If benchmarks show that retaining cached masks for adaptive filters is worthwhile, the implementation needs these explicit guarantees:
+>
+> - Mask construction always evaluates the underlying predicate, without advancing adaptive counters or capturing a temporary “paused” result.
+> - Adaptive decisions advance on actual row batches, including batches served through cached masks.
+> - Pausing an optional predicate still applies mandatory predicates. A combined `man
+[... truncated, 382 more characters]
+- kevintruong: Deprecated which is wrong experimental/implement , wrong info 
+
+<details>
+
+@lnkuiper, I tried the shared-capability/row-fallback starting point from [your review](https://github.com/duckdb/duckdb/pull/28515#issuecomment-6821426694). The implementation and reproducible benchmark are isolated in **[kevintruong/duckdb#5](https://github.com/kevintruong/duckdb/pull/5)**, based on this PR's unchanged head `0b6d5a35ed`. 
+
+The output : **Functional validation passes,**
+
+
+The simpler fallback has a measurable selective-case cost:
+
+| Fixture | Original PR | Shared fallback | Change |
+|---|---:|---:|---:|
+| Selective native RLE | 1.974 ms | 3.298 ms | +67.03% |
+| Selective native DICT_FSST | 3.217 ms | 5.391 ms | +67.56% |
+| Selective Parquet, integer keys | 4.097 ms | 5.119 ms | +24.93% |
+| Selective Parquet, string keys | 4.218 ms | 5.454 ms | +29.29% | 
+
+The native row-frequency concern is confirmed: 
+
+- the two-entry sample reports 50% passing and remains active, while six actual row batches report 99.9512% passing and pause. 
+- The shared `can_cache` guard now routes adaptive filters through row evaluation in native and Parquet scans, before Parquet's NULL probe; deterministic masks rema
+[... truncated, 1442 more characters]
+- kevintruong: <details>
+> AI-assisted review:
+> 
+> > Thanks for updating this! I would build on this version, keeping the shared adaptive policy, cache lifetime checks, mandatory/optional composition and existing fast paths. Mask construction should remain pure; cached and ordinary-row execution should share the existing policy and thresholds.
+> > I compared `263947ab8cc` with a local implementation (`56995417a27`, unpublished), both based on `b468c567f51`. Your version wins all 12 small min/max cases by 6–24%, but there are substantial gaps elsewhere:
+> > 
+> > 
+> > 
+> > Workload
+> > This PR
+> > Local comparison
+> > 
+> > 
+> > 
+> > 
+> > Mandatory selective RLE
+> > 84.9 ms
+> > 18.5 ms
+> > 
+> > 
+> > Bloom over RLE
+> > 303.1 ms
+> > 124.0 ms
+> > 
+> > 
+> > Prefix-range over RLE
+> > 159.0 ms
+> > 53.3 ms
+> > 
+> > 
+> > 
+> > Medians of five interleaved unprofiled samples after warmup: same x86 machine, clang 15 optimized assertion builds, one thread, 5 GB memory limit. Results match. The comparison retains run-level filtering and cached Bloom/prefix-range predicates. Those execution benefits are worth recovering; its separate sampler is unnecessary here.
+> > Two correctness issues need fixing first:
+> > 
+
+[... truncated, 5898 more characters]
+- kevintruong: @lnkuiper  Look good now , could you take a look
+- lnkuiper: I'll work on fixing the small RLE regression, then this can be merged. Thanks
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/planner/table_filter_state.cpp b/src/planner/table_filter_state.cpp
+index e0b57adf71e..d706fb6a2b2 100644
+--- a/src/planner/table_filter_state.cpp
++++ b/src/planner/table_filter_state.cpp
+@@ -666,18 +666,23 @@ protected:
+ 
+ 	void FilterRunsInternal(const SelectionVector &values, array_ptr<const idx_t> row_counts, SelectionVector &sel,
+ 	                        idx_t &count) override {
+-		const auto before_rows = CountRunRows(row_counts, sel, count);
+-		if (before_rows == 0) {
++		if (!stats.get().IsActive()) {
++			for (idx_t i = 0; i < count; i++) {
++				if (row_counts[sel.get_index(i)] != 0) {
++					stats.get().Update(0, 0);
++					break;
++				}
++			}
+ 			return;
+ 		}
+-		if (!stats.get().IsActive()) {
+-			stats.get().Update(0, 0);
++		const auto before_rows = CountRunRows(row_counts, sel, count);
++		if (before_rows == 0) {
+ 			return;
+ 		}
+ 		const auto before_count = count;
+ 		const auto had_selection = sel.IsSet();
+ 		child->FilterRuns(values, row_counts, sel, count);
+-		const auto accepted_rows = CountRunRows(row_counts, sel, count);
++		const auto accepted_rows = count == before_count ? before_rows : CountRunRows(row_counts, sel, count);
+ 		stats.get().Update(accepted_rows, before_rows);
+ 		if (!had_selection && !KeepOptionalSelection(stats.get(), accepted_rows, before_rows)) {
+ 			sel = SelectionVector();
+diff --git a/src/storage/compression/rle.cpp b/src/storage/compression/rle.cpp
+index 167e67a7295..a3215966b7d 100644
+--- a/src/storage/compression/rle.cpp
++++ b/src/storage/compression/rle.cpp
+@@ -583,8 +583,13 @@ void RLESelect(ColumnSegment &segment, ColumnScanState &state, idx_t vector_coun
+ template <class T>
+ void RLEFilter(ColumnSegment &segment, ColumnScanState &state, idx_t vector_count, Vector &result, SelectionVector &sel,
+                idx_t &sel_count, const TableFilter &filter, TableFilterState &filter_state) {
++	D_ASSERT(sel_count <= vector_count);
+ 	auto &scan_state = state.scan_state->Cast<RLEScanState<T>>();
+ 	const auto run_count = scan_state.layout.ValidateAllRuns();
++	if (sel_count == 0) {
++		scan_state.SkipInternal(vector_count);
++		return;
++	}
+ 	const auto run_values = scan_state.layout.GetRunValues(run_count);
+ 	if (!scan_state.filter_cache || !scan_state.filter_cache->IsValidFor(filter_state)) {
+ 		Vector values(result.GetType(), run_count);
+@@ -701,10 +706,10 @@ void RLEFilter(ColumnSegment &segment, ColumnScanState &state, idx_t vector_coun
+ 	scan_state.SkipInternal(vector_count - previous);
+ 	scan_state.filter_cache->Filter(scan_state.run_indices, sel, sel_count);
+ 	result.SetVectorType(VectorType::FLAT_VECTOR);
+-	auto data = FlatVector::GetDataMutable<T>(result);
++	auto writer = FlatVector::ScatterWriter<T>(result);
+ 	for (idx_t i = 0; i < sel_count; i++) {
+ 		const auto row = sel.get_index(i);
+-		data[row] = run_values[scan_state.run_indices.get_index(row)];
++		writer[row] = run_values[scan_state.run_indices.get_index(row)];
+ 	}
+ }
+diff --git a/src/storage/table/standard_column_data.cpp b/src/storage/table/standard_column_data.cpp
+index ecff31adb45..1f0dfef0f0e 100644
+--- a/src/storage/table/standard_column_data.cpp
++++ b/src/storage/table/standard_column_data.cpp
+@@ -104,7 +104,7 @@ void StandardColumnData::Filter(TransactionData transaction, idx_t vector_index,
+ 	}
+ 	FilterVector(state, result, target_count, sel, count, filter, filter_state);
+ 	if (!filter_includes_validity) {
+-		validity->FilterVector(state.child_states[0], result, target_count, sel, count, filter, filter_state);
++		validity->ScanVector(state.child_states[0], result, target_count, scan_type);
+ 	} else {
+ 		validity->Skip(state.child_states[0], target_count);
+ 	}
+```
+
+# Programs to repair
+
+## gen_01.cpp (compile)
+Intent: Probes RLE filter state behavior when stats are inactive and run counts are encountered.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_01.cpp:9:37: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+9 |         if (r1->HasError()) duckdb::Printf("%n", r1->GetError().c_str());
+gen_01.cpp:11:37: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+11 |         if (r2->HasError()) duckdb::Printf("%n", r2->GetError().c_str());
+gen_01.cpp:14:21: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+14 |             duckdb::Printf("%n", r3->GetError().c_str());
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        auto r1 = con.Query("CREATE TABLE t (a INTEGER);");
+        if (r1->HasError()) duckdb::Printf("%s\n", r1->GetError().c_str());
+        auto r2 = con.Query("INSERT INTO t VALUES (1), (1), (2), (2), (3), (3);");
+        if (r2->HasError()) duckdb::Printf("%s\n", r2->GetError().c_str());
+        auto r3 = con.Query("SELECT a FROM t WHERE a = 2 ORDER BY a;");
+        if (r3->HasError()) {
+            duckdb::Printf("%s\n", r3->GetError().c_str());
+        } else {
+            for (duckdb::idx_t i = 0; i < r3->RowCount(); i++) {
+                duckdb::Printf("%s\n", r3->GetValue(0, i).ToString().c_str());
+            }
+        }
+    } catch (const std::exception &e) {
+        duckdb::Printf("Exception: %s\n", e.what());
+    }
+    return 0;
+}
+```
+
+## gen_02.cpp (compile)
+Intent: Probes RLE filter when selection count is zero, ensuring internal skip handling is exercised.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_02.cpp:12:21: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+12 |             duckdb::Printf("%n", res->GetError().c_str());
+gen_02.cpp:14:21: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_02.cpp:17:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE t (a INTEGER);");
+        con.Query("INSERT INTO t VALUES (10), (20), (30);");
+        auto res = con.Query("SELECT a FROM t WHERE a = 10 AND a = 20 ORDER BY a;");
+        if (res->HasError()) {
+            duckdb::Printf("%s\n", res->GetError().c_str());
+        } else {
+            duckdb::Printf("Row count: %d\n", (int)res->RowCount());
+        }
+    } catch (const std::exception &e) {
+        duckdb::Printf("Exception: %s\n", e.what());
+    }
+    return 0;
+}
+```
+
+## gen_03.cpp (compile)
+Intent: Probes StandardColumnData filtering when filter_includes_validity is false and validity scan is invoked.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_03.cpp:12:21: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+12 |             duckdb::Printf("%n", res->GetError().c_str());
+gen_03.cpp:15:25: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_03.cpp:15:45: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_03.cpp:19:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE t (a INTEGER);");
+        con.Query("INSERT INTO t VALUES (NULL), (1), (NULL), (2);");
+        auto res = con.Query("SELECT a FROM t WHERE a IS NOT NULL ORDER BY a;");
+        if (res->HasError()) {
+            duckdb::Printf("%s\n", res->GetError().c_str());
+        } else {
+            for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+                duckdb::Printf("%s\n", res->GetValue(0, i).ToString().c_str());
+            }
+        }
+    } catch (const std::exception &e) {
+        duckdb::Printf("Exception: %s\n", e.what());
+    }
+    return 0;
+}
+```
+
+## gen_04.cpp (compile)
+Intent: Probes optimized accepted_rows evaluation path in FilterRunsInternal when count matches before_count.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_04.cpp:12:21: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+12 |             duckdb::Printf("%n", res->GetError().c_str());
+gen_04.cpp:14:21: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_04.cpp:14:41: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_04.cpp:17:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE t (a INTEGER);");
+        con.Query("INSERT INTO t SELECT 1 FROM range(100);");
+        auto res = con.Query("SELECT count(*) FROM t WHERE a = 1;");
+        if (res->HasError()) {
+            duckdb::Printf("%s\n", res->GetError().c_str());
+        } else {
+            duckdb::Printf("%s\n", res->GetValue(0, 0).ToString().c_str());
+        }
+    } catch (const std::exception &e) {
+        duckdb::Printf("Exception: %s\n", e.what());
+    }
+    return 0;
+}
+```
+
+## gen_05.cpp (compile)
+Intent: Probes RLE filter vector population using ScatterWriter over run values.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_05.cpp:12:21: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+12 |             duckdb::Printf("%n", res->GetError().c_str());
+gen_05.cpp:15:25: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_05.cpp:15:45: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_05.cpp:19:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE t (a VARCHAR);");
+        con.Query("INSERT INTO t VALUES ('hello'), ('hello'), ('world'), ('world');");
+        auto res = con.Query("SELECT a FROM t WHERE a = 'world' ORDER BY a;");
+        if (res->HasError()) {
+            duckdb::Printf("%s\n", res->GetError().c_str());
+        } else {
+            for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+                duckdb::Printf("%s\n", res->GetValue(0, i).ToString().c_str());
+            }
+        }
+    } catch (const std::exception &e) {
+        duckdb::Printf("Exception: %s\n", e.what());
+    }
+    return 0;
+}
+```
+
+## gen_06.cpp (compile)
+Intent: Probes the inactive stats branch looping over row counts to trigger stats.Update(0,0).
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_06.cpp:12:21: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+12 |             duckdb::Printf("%n", res->GetError().c_str());
+gen_06.cpp:14:21: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_06.cpp:17:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE t (a INTEGER);");
+        con.Query("INSERT INTO t VALUES (5), (5), (5);");
+        auto res = con.Query("SELECT a FROM t WHERE a = 5 ORDER BY a;");
+        if (res->HasError()) {
+            duckdb::Printf("%s\n", res->GetError().c_str());
+        } else {
+            duckdb::Printf("Rows: %d\n", (int)res->RowCount());
+        }
+    } catch (const std::exception &e) {
+        duckdb::Printf("Exception: %s\n", e.what());
+    }
+    return 0;
+}
+```
+
+## gen_07.cpp (compile)
+Intent: Probes RLE filter cache invalidation when filter state conditions change across queries.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_07.cpp:13:21: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+13 |             duckdb::Printf("%n", res->GetError().c_str());
+gen_07.cpp:16:25: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_07.cpp:16:45: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_07.cpp:20:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE t (a INTEGER);");
+        con.Query("INSERT INTO t VALUES (1), (2), (3), (4);");
+        con.Query("SELECT a FROM t WHERE a > 1;");
+        auto res = con.Query("SELECT a FROM t WHERE a < 4 ORDER BY a;");
+        if (res->HasError()) {
+            duckdb::Printf("%s\n", res->GetError().c_str());
+        } else {
+            for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+                duckdb::Printf("%s\n", res->GetValue(0, i).ToString().c_str());
+            }
+        }
+    } catch (const std::exception &e) {
+        duckdb::Printf("Exception: %s\n", e.what());
+    }
+    return 0;
+}
+```
+
+## gen_08.cpp (compile)
+Intent: Probes standard column data filter handling when validity requires explicit fallback scanning.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_08.cpp:12:21: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+12 |             duckdb::Printf("%n", res->GetError().c_str());
+gen_08.cpp:15:25: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_08.cpp:15:45: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_08.cpp:19:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE t (a INTEGER);");
+        con.Query("INSERT INTO t VALUES (1), (NULL), (3);");
+        auto res = con.Query("SELECT a FROM t WHERE a > 0 ORDER BY a NULLS LAST;");
+        if (res->HasError()) {
+            duckdb::Printf("%s\n", res->GetError().c_str());
+        } else {
+            for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+                duckdb::Printf("%s\n", res->GetValue(0, i).ToString().c_str());
+            }
+        }
+    } catch (const std::exception &e) {
+        duckdb::Printf("Exception: %s\n", e.what());
+    }
+    return 0;
+}
+```
+
+## gen_09.cpp (compile)
+Intent: Probes the D_ASSERT(sel_count <= vector_count) guard in RLEFilter execution path.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_09.cpp:12:21: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+12 |             duckdb::Printf("%n", res->GetError().c_str());
+gen_09.cpp:15:25: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_09.cpp:15:45: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_09.cpp:19:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE t (a INTEGER);");
+        con.Query("INSERT INTO t VALUES (1), (2), (3);");
+        auto res = con.Query("SELECT a FROM t WHERE a IN (1, 3) ORDER BY a;");
+        if (res->HasError()) {
+            duckdb::Printf("%s\n", res->GetError().c_str());
+        } else {
+            for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+                duckdb::Printf("%s\n", res->GetValue(0, i).ToString().c_str());
+            }
+        }
+    } catch (const std::exception &e) {
+        duckdb::Printf("Exception: %s\n", e.what());
+    }
+    return 0;
+}
+```
+
+## gen_10.cpp (compile)
+Intent: Probes the KeepOptionalSelection logic within FilterRunsInternal with active adaptive stats.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_10.cpp:12:21: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+12 |             duckdb::Printf("%n", res->GetError().c_str());
+gen_10.cpp:14:21: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_10.cpp:14:41: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_10.cpp:17:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE t (a INTEGER);");
+        con.Query("INSERT INTO t SELECT 42 FROM range(2000);");
+        auto res = con.Query("SELECT count(*) FROM t WHERE a = 42;");
+        if (res->HasError()) {
+            duckdb::Printf("%s\n", res->GetError().c_str());
+        } else {
+            duckdb::Printf("%s\n", res->GetValue(0, 0).ToString().c_str());
+        }
+    } catch (const std::exception &e) {
+        duckdb::Printf("Exception: %s\n", e.what());
+    }
+    return 0;
+}
+```
+
+## gen_11.cpp (compile)
+Intent: Probes RLE scan state skip handling when zero selection count forces skipping full vectors.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_11.cpp:12:21: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+12 |             duckdb::Printf("%n", res->GetError().c_str());
+gen_11.cpp:14:21: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_11.cpp:17:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE t (a INTEGER);");
+        con.Query("INSERT INTO t VALUES (1), (2), (3), (4), (5);");
+        auto res = con.Query("SELECT a FROM t WHERE a = 999 ORDER BY a;");
+        if (res->HasError()) {
+            duckdb::Printf("%s\n", res->GetError().c_str());
+        } else {
+            duckdb::Printf("Count: %d\n", (int)res->RowCount());
+        }
+    } catch (const std::exception &e) {
+        duckdb::Printf("Exception: %s\n", e.what());
+    }
+    return 0;
+}
+```
+
+## gen_12.cpp (compile)
+Intent: Probes StandardColumnData::Filter where filter_includes_validity branch skips validity filtering.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_12.cpp:12:21: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+12 |             duckdb::Printf("%n", res->GetError().c_str());
+gen_12.cpp:15:25: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_12.cpp:15:45: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_12.cpp:19:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE t (a INTEGER NOT NULL);");
+        con.Query("INSERT INTO t VALUES (1), (2), (3);");
+        auto res = con.Query("SELECT a FROM t WHERE a = 2 ORDER BY a;");
+        if (res->HasError()) {
+            duckdb::Printf("%s\n", res->GetError().c_str());
+        } else {
+            for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+                duckdb::Printf("%s\n", res->GetValue(0, i).ToString().c_str());
+            }
+        }
+    } catch (const std::exception &e) {
+        duckdb::Printf("Exception: %s\n", e.what());
+    }
+    return 0;
+}
+```
+
+## gen_13.cpp (compile)
+Intent: Probes result vector type adjustment to FLAT_VECTOR inside RLEFilter.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_13.cpp:12:21: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+12 |             duckdb::Printf("%n", res->GetError().c_str());
+gen_13.cpp:15:25: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_13.cpp:15:45: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_13.cpp:19:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE t (a BIGINT);");
+        con.Query("INSERT INTO t VALUES (100), (200), (300);");
+        auto res = con.Query("SELECT a FROM t WHERE a >= 200 ORDER BY a;");
+        if (res->HasError()) {
+            duckdb::Printf("%s\n", res->GetError().c_str());
+        } else {
+            for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+                duckdb::Printf("%s\n", res->GetValue(0, i).ToString().c_str());
+            }
+        }
+    } catch (const std::exception &e) {
+        duckdb::Printf("Exception: %s\n", e.what());
+    }
+    return 0;
+}
+```
+
+## gen_14.cpp (compile)
+Intent: Probes FilterRunsInternal early return when before_rows evaluates to zero.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_14.cpp:12:21: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+12 |             duckdb::Printf("%n", res->GetError().c_str());
+gen_14.cpp:14:21: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_14.cpp:17:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE t (a INTEGER);");
+        con.Query("INSERT INTO t VALUES (1);");
+        auto res = con.Query("SELECT a FROM t WHERE a = 2 ORDER BY a;");
+        if (res->HasError()) {
+            duckdb::Printf("%s\n", res->GetError().c_str());
+        } else {
+            duckdb::Printf("Empty rows: %d\n", (int)res->RowCount());
+        }
+    } catch (const std::exception &e) {
+        duckdb::Printf("Exception: %s\n", e.what());
+    }
+    return 0;
+}
+```
+
+## gen_15.cpp (compile)
+Intent: Probes index mapping from scan_state.run_indices to scatter writer destination slots.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_15.cpp:12:21: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+12 |             duckdb::Printf("%n", res->GetError().c_str());
+gen_15.cpp:15:25: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+gen_15.cpp:15:47: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_15.cpp:15:61: error: request for member ‘toDouble’ in ‘i’, which is of non-class type ‘duckdb::idx_t’ {aka ‘long unsigned int’}
+gen_15.cpp:19:17: error: ‘Printf’ is not a member of ‘duckdb’; did you mean ‘Printer’?
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE t (a DOUBLE);");
+        con.Query("INSERT INTO t VALUES (1.1), (1.1), (2.2), (2.2);");
+        auto res = con.Query("SELECT a FROM t WHERE a > 1.5 ORDER BY a;");
+        if (res->HasError()) {
+            duckdb::Printf("%s\n", res->GetError().c_str());
+        } else {
+            for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+                duckdb::Printf("%.1f\n", res->GetValue(0, i.toDouble()).toDouble());
+            }
+        }
+    } catch (const std::exception &e) {
+        duckdb::Printf("Exception: %s\n", e.what());
+    }
+    return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

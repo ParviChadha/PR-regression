@@ -1,0 +1,436 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28748: "NUMA-aware `BlockAllocator`" follow-up
+
+## Description
+Add inaccessible gaps between `BlockAllocator` shards so Linux keeps their writable regions in separate VMAs. This reduces contention on the VMA reference counter during first-touch page faults, which can bottleneck allocation and skew NUMA placement.
+
+## Commit message
+Add inaccessible gaps between `BlockAllocator` shards so Linux keeps
+their writable regions in separate VMAs. This reduces contention on the
+VMA reference counter during first-touch page faults, which can
+bottleneck allocation and skew NUMA placement.
+
+## Discussion before merge
+- duckdb-bot: I think these paths should be covered regardless of runner CPU count; this isn't blocking. With `(hardware_concurrency() + 3) / 4` shards, every case here expects zero guards on runners with 4 or fewer CPUs. The rollback check in `block_allocator_fault_injection.cpp` returns early unless there are at least 2 guards, requiring 9 or more CPUs. Small runners can therefore pass both without exercising protection or rollback. I would let the test helper choose the shard count so these paths run everywhere.
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/include/duckdb/storage/block_allocator.hpp b/src/include/duckdb/storage/block_allocator.hpp
+index df2210386e8..5cac17bae18 100644
+--- a/src/include/duckdb/storage/block_allocator.hpp
++++ b/src/include/duckdb/storage/block_allocator.hpp
+@@ -75,6 +75,9 @@ public:
+ 	bool TryFlushDeallocated(idx_t threshold, idx_t memory_headroom) const noexcept DUCKDB_EXCLUDES(flush_lock);
+ 
+ private:
++	//! Explicit pool geometry for tests; production construction uses the CPU-count heuristic.
++	BlockAllocator(Allocator &allocator, idx_t block_size, idx_t pool_size, idx_t shard_count);
++
+ 	//! The buffer allocator's huge-page backend keeps matching allocation and release ownership.
+ 	data_ptr_t AllocateHugeData(idx_t size) const;
+ 	void FreeHugeData(data_ptr_t pointer, idx_t size) const;
+@@ -85,8 +88,12 @@ private:
+ 
+ 	bool TryUsePool() const DUCKDB_EXCLUDES(pool_init_lock);
+ 	bool InitializePool() const DUCKDB_EXCLUDES(pool_init_lock);
++	bool ProtectPoolGuards(data_ptr_t pointer) const;
+ 	bool IsInitialized() const;
+ 	bool IsInPool(data_ptr_t pointer) const;
++	bool IsGuardBlock(uint32_t block_id) const;
++	idx_t GetGuardBlockCount() const;
++	idx_t GetUsableBlockCount() const;
+ 
+ 	idx_t ModuloBlockSize(idx_t n) const;
+ 	idx_t DivBlockSize(idx_t n) const;
+@@ -137,7 +144,7 @@ private:
+ 	//! Shift for dividing by block size
+ 	const idx_t block_size_div_shift;
+ 
+-	//! Fixed capacity, rounded down to whole blocks; zero on 32-bit.
++	//! Virtual reservation, including guards, rounded down to whole blocks; zero on 32-bit.
+ 	const idx_t pool_size;
+ 	//! Allocation permission is independent of the lifetime of the mapping.
+ 	atomic<bool> enabled {true};
+diff --git a/src/storage/block_allocator.cpp b/src/storage/block_allocator.cpp
+index 3a890dc69a0..33feceee438 100644
+--- a/src/storage/block_allocator.cpp
++++ b/src/storage/block_allocator.cpp
+@@ -173,6 +173,24 @@ static void FreeVirtualMemory(const data_ptr_t pointer, const idx_t size) {
+ 	}
+ }
+ 
++static bool ProtectVirtualMemory(const data_ptr_t pointer, const idx_t size) {
++#if defined(_WIN32)
++	MEMORY_BASIC_INFORMATION info;
++	if (!VirtualQuery(pointer, &info, sizeof(info))) {
++		return false;
++	}
++	if (info.State == MEM_RESERVE) {
++		// Uncommitted reservations are already inaccessible; keep the guards unbacked.
++		const auto offset = uintptr_t(pointer) - uintptr_t(info.BaseAddress);
++		return offset <= info.RegionSize && size <= info.RegionSize - offset;
++	}
++	DWORD old_protection;
++	return VirtualProtect(pointer, size, PAGE_NOACCESS, &old_protection) != 0;
++#else
++	return mprotect(pointer, size, PROT_NONE) == 0;
++#endif
++}
++
+ static void OnFirstAllocation(const data_ptr_t pointer, const idx_t size) {
+ 	bool success = true;
+ #if defined(_WIN32)
+@@ -396,8 +414,7 @@ private:
+ 		if (count == 0) {
+ 			return true;
+ 		}
+-		block_allocator->retention.Return(count, block_allocator->DivBlockSize(block_allocator->pool_size),
+-		                                  RetentionTimeMillis());
++		block_allocator->retention.Return(count, block_allocator->GetUsableBlockCount(), RetentionTimeMillis());
+ 		if (count < touched.size() || block_allocator->touched->queues.Count() > 1) {
+ 			std::sort(touched.begin(), touched.end());
+ 		}
+@@ -656,14 +673,31 @@ private:
+ 	array<unique_ptr<Bucket>, MAX_SHIFT - MIN_SHIFT + 1> buckets;
+ };
+ 
++idx_t BlockAllocator::GetGuardBlockCount() const {
++	// Power-of-two blocks of at least 64 KiB align to all supported OS page sizes.
++	if (touched->blocks_per_shard > 1 && block_size >= 64ULL * 1024) {
++		return touched->queues.Count() - 1;
++	}
++	return 0;
++}
++
++idx_t BlockAllocator::GetUsableBlockCount() const {
++	return DivBlockSize(pool_size) - GetGuardBlockCount();
++}
++
+ BlockAllocator::BlockAllocator(Allocator &allocator_p, const idx_t block_size_p, const idx_t pool_size_p)
++    : BlockAllocator(allocator_p, block_size_p, pool_size_p, AllocatorShardCount()) {
++}
++
++BlockAllocator::BlockAllocator(Allocator &allocator_p, const idx_t block_size_p, const idx_t pool_size_p,
++                               const idx_t shard_count)
+     : uuid(UUID::GenerateRandomUUID()), allocator(allocator_p), allocation_cache(make_uniq<AllocationCache>(allocator)),
+       block_size(block_size_p), block_size_div_shift(CountZeros<idx_t>::Trailing(block_size)),
+       pool_size(sizeof(void *) == 8 ? pool_size_p - pool_size_p % block_size : 0),
+       pool_state(pool_size != 0 && DivBlockSize(pool_size) <= NumericLimits<uint32_t>::Maximum()
+                      ? PoolState::UNINITIALIZED
+                      : PoolState::UNAVAILABLE),
+-      touched(make_unsafe_uniq<BlockQueue>(DivBlockSize(pool_size), AllocatorShardCount())),
++      touched(make_unsafe_uniq<BlockQueue>(DivBlockSize(pool_size), shard_count)),
+       lifetime_state(make_shared_ptr<BlockAllocatorLifetimeState>()) {
+ 	D_ASSERT(IsPowerOfTwo(block_size));
+ 	retention.Reset(RetentionTimeMillis());
+@@ -732,15 +766,24 @@ bool BlockAllocator::InitializePool() const {
+ 		touched->ReserveOverflow(DivBlockSize(pool_size));
+ 		uint32_t block_ids[STANDARD_VECTOR_SIZE];
+ 		const auto count = DivBlockSize(pool_size);
+-		for (idx_t block_id = 0; block_id < count; block_id += STANDARD_VECTOR_SIZE) {
+-			const auto next = MinValue<idx_t>(count - block_id, STANDARD_VECTOR_SIZE);
+-			for (idx_t i = 0; i < next; i++) {
+-				block_ids[i] = NumericCast<uint32_t>(block_id + i);
++		const auto guard_block_count = GetGuardBlockCount();
++		for (idx_t shard = 0; shard < queue->queues.Count(); shard++) {
++			const auto start = shard * queue->blocks_per_shard;
++			auto end = MinValue(count, start + queue->blocks_per_shard);
++			if (shard < guard_block_count) {
++				// Skip the last slot: ProtectPoolGuards uses it to separate adjacent shard mappings.
++				end--;
+ 			}
+-			if (!queue->EnqueueBulk(block_ids, next)) {
+-				touched->ReleaseOverflow();
+-				pool_state.store(PoolState::UNAVAILABLE, std::memory_order_release);
+-				return false;
++			for (idx_t block_id = start; block_id < end; block_id += STANDARD_VECTOR_SIZE) {
++				const auto next = MinValue<idx_t>(end - block_id, STANDARD_VECTOR_SIZE);
++				for (idx_t i = 0; i < next; i++) {
++					block_ids[i] = NumericCast<uint32_t>(block_id + i);
++				}
++				if (!queue->queues.Get(shard).EnqueueBulk(block_ids, next)) {
++					touched->ReleaseOverflow();
++					pool_state.store(PoolState::UNAVAILABLE, std::memory_order_release);
++					return false;
++				}
+ 			}
+ 		}
+ 	} catch (const std::bad_alloc &) {
+@@ -750,9 +793,12 @@ bool BlockAllocator::InitializePool() const {
+ 	}
+ 
+ 	const auto pointer = AllocateVirtualMemory(pool_size);
+-	if (!pointer) {
++	if (!pointer || !ProtectPoolGuards(pointer)) {
+ 		touched->ReleaseOverflow();
+ 		pool_state.store(PoolState::UNAVAILABLE, std::memory_order_release);
++		if (pointer) {
++			FreeVirtualMemory(pointer, pool_size);
++		}
+ 		return false;
+ 	}
+ 	untouched = std::move(queue);
+@@ -761,6 +807,19 @@ bool BlockAllocator::InitializePool() const {
+ 	return true;
+ }
+ 
++bool BlockAllocator::ProtectPoolGuards(data_ptr_t pointer) const {
++	// Separate writable VMAs reduce contention on Linux's VMA reference counter during page faults.
++	// That contention can bottleneck first-touch faults and skew NUMA placement toward one node.
++	const auto guard_block_count = GetGuardBlockCount();
++	for (idx_t shard = 0; shard < guard_block_count; shard++) {
++		const auto guard_block_id = (shard + 1) * touched->blocks_per_shard - 1;
++		if (!ProtectVirtualMemory(pointer + guard_block_id * block_size, block_size)) {
++			return false;
++		}
++	}
++	return true;
++}
++
+ bool BlockAllocator::IsInitialized() const {
+ 	return pool_state.load(std::memory_order_acquire) == PoolState::READY;
+ }
+@@ -797,6 +856,12 @@ uint32_t BlockAllocator::GetBlockID(const data_ptr_t pointer) const {
+ 
+ void BlockAllocator::VerifyBlockID(const uint32_t block_id) const {
+ 	D_ASSERT(block_id < DivBlockSize(pool_size));
++	D_ASSERT(!IsGuardBlock(block_id));
++}
++
++bool BlockAllocator::IsGuardBlock(const uint32_t block_id) const {
++	const auto home = touched->Home(block_id);
++	return home < GetGuardBlockCount() && idx_t(block_id) + 1 == (home + 1) * touched->blocks_per_shard;
+ }
+ 
+ data_ptr_t BlockAllocator::GetPointer(const uint32_t block_id) const {
+@@ -852,7 +917,7 @@ void BlockAllocator::FreeData(const data_ptr_t pointer, const idx_t size) const
+ 		// creating the state of a thread that only frees allocates and registers a thread_local destructor, which
+ 		// glibc aborts on when memory is exhausted: hand the block to the global pool directly
+ 		UpdateCachedBlocks(1, 0);
+-		retention.Return(1, DivBlockSize(pool_size), RetentionTimeMillis());
++		retention.Return(1, GetUsableBlockCount(), RetentionTimeMillis());
+ 		touched->Enqueue(GetBlockID(pointer));
+ 		return;
+ 	}
+@@ -1119,8 +1184,8 @@ idx_t BlockAllocator::FlushAllocationCache(idx_t byte_limit, ReclaimMode mode) c
+ idx_t BlockAllocator::TrimCachedMemory(idx_t memory_headroom, optional_idx pool_block_limit) const noexcept {
+ 	const auto cached = allocation_cache->GetCachedMemory();
+ 	// Avoid reading the fixed pool's per-thread counters when even its capacity fits.
+-	if (cached <= memory_headroom &&
+-	    (pool_size <= memory_headroom - cached || GetCachedPoolMemory() <= memory_headroom - cached)) {
++	if (cached <= memory_headroom && (GetUsableBlockCount() * block_size <= memory_headroom - cached ||
++	                                  GetCachedPoolMemory() <= memory_headroom - cached)) {
+ 		return 0;
+ 	}
+ 	idx_t freed = 0;
+@@ -1284,6 +1349,8 @@ idx_t BlockAllocator::FreeInternal(const optional_idx block_limit, const optiona
+ }
+ 
+ bool BlockAllocator::FreeContiguousBlocks(const uint32_t block_id_start, const uint32_t block_id_end_including) const {
++	VerifyBlockID(block_id_end_including);
++	D_ASSERT(touched->Home(block_id_start) == touched->Home(block_id_end_including));
+ 	const auto pointer = GetPointer(block_id_start);
+ 	const auto num_blocks = block_id_end_including - block_id_start + 1;
+ 	const auto size = num_blocks * block_size;
+```
+
+# Programs to repair
+
+## gen_16.cpp (compile)
+Intent: Run conditional CASE WHEN expressions over tables to check evaluation paths.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_16.cpp:15:54: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_16.cpp:15:98: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto result = con.Query("SELECT CASE WHEN range % 2 = 0 THEN 'even' ELSE 'odd' END as t, count(*) FROM range(1000) GROUP BY t ORDER BY t;");
+		if (result->HasError()) {
+			std::cout << result->GetError() << std::endl;
+		} else {
+			for (idx_t r = 0; r < result->Collection().Count(); r++) {
+				std::cout << result->GetValue(0, r).ToString() << ":" << result->GetValue(1, r).ToString() << std::endl;
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_17.cpp (compile)
+Intent: Exercise queries with NULL values and IS NULL checks across allocated blocks.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_17.cpp:15:46: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_17.cpp:15:90: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto result = con.Query("CREATE TABLE nulls AS SELECT CASE WHEN range % 3 = 0 THEN NULL ELSE range END AS val FROM range(300);");
+		result = con.Query("SELECT count(*), count(val) FROM nulls;");
+		if (result->HasError()) {
+			std::cout << result->GetError() << std::endl;
+		} else {
+			std::cout << result->GetValue(0, 0).ToString() << " " << result->GetValue(1, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_18.cpp (compile)
+Intent: Run multiple levels of nested subqueries to test expression and memory tree structures.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_18.cpp:14:46: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto result = con.Query("SELECT (SELECT (SELECT (SELECT 42))) AS val;");
+		if (result->HasError()) {
+			std::cout << result->GetError() << std::endl;
+		} else {
+			std::cout << result->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_19.cpp (compile)
+Intent: Generate large number series using range functions to test bulk allocation streams.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_19.cpp:14:46: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto result = con.Query("SELECT sum(range) FROM range(1, 100000, 2);");
+		if (result->HasError()) {
+			std::cout << result->GetError() << std::endl;
+		} else {
+			std::cout << result->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_20.cpp (compile)
+Intent: Run a mixed workload of creates, inserts, updates, deletes, and drops to stress the block allocator.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_20.cpp:19:46: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE stress (id INTEGER, val VARCHAR);");
+		for (int i = 0; i < 5; i++) {
+			con.Query("INSERT INTO stress SELECT range, repeat('x', range % 10) FROM range(500);");
+			con.Query("DELETE FROM stress WHERE id % 2 = 0;");
+		}
+		auto result = con.Query("SELECT count(*) FROM stress;");
+		if (result->HasError()) {
+			std::cout << result->GetError() << std::endl;
+		} else {
+			std::cout << result->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

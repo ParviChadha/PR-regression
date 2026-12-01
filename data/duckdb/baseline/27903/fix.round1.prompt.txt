@@ -1,0 +1,742 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #27903: Fix: SUMMARIZE over nanosecond temporal types (TIMESTAMP_NS, TIME_NS, TIMESTAMPTZ_NS)
+
+## Description
+## Issue #27867
+
+SUMMARIZE over the nanosecond temporal types added in 2.0 raised a binder error:
+
+
+
+SUMMARIZE generates \x60avg()\x60 and \x60approx_quantile(x, pos)\x60 for temporal columns, but neither function had overloads for \x60TIMESTAMP_NS\x60, \x60TIMESTAMPTZ_NS\x60 or \x60TIME_NS\x60.
+
+## Root cause
+
+- \x60avg\x60: no overloads for the three \x60_NS\x60 temporal types. \x60TIMESTAMP_NS\x60 only worked at all via a lossy implicit cast to \x60TIMESTAMP\x60 (nanoseconds truncated to microseconds); \x60TIMESTAMPTZ_NS\x60 and \x60TIME_NS\x60 did not bind at all.
+- \x60approx_quantile\x60: the \x60INT64\x60 internal-type dispatch path already handled these types, but they were never registered.
+
+## Fix
+
+- **avg.cpp**: add native \x60avg()\x60 overloads for \x60TIMESTAMP_NS\x60, \x60TIMESTAMPTZ_NS\x60 and \x60TIME_NS\x60 using \x60DiscreteAverageOperation\x60 (the same integer-rounding path as \x60TIME\x60/\x60TIMESTAMP\x60), preserving nanosecond precision. \x60TIME_NS\x60 gets a nanosecond state-import validator mirroring the existing microsecond \x60ValidateTimeAverageStates\x60.
+- **approximate_quantile.cpp**: register the three \x60_NS\x60 temporal types for \x60approx_quantile(x, FLOAT)\x60 (the single-arg form SUMMARIZE uses).
+
+## Verification
+
+- New regression test \x60test/sql/show_select/test_summarize_temporal_ns.test\x60 (8 assertions) — passes.
+- Existing suites all green: \x60test/sql/aggregate/*\x60 (232 cases, 258345 assertions), \x60*quantile*\x60 (24 cases), \x60*summarize*\x60 (6), \x60[show_select]\x60 (14), \x60temporal_avg.fuzz\60, \x60test_time_ns.test\x60.
+
+Note: \x60approx_quantile\x60 over \x60_NS\x60 types returns values with sub-second precision limited by the 53-bit HLL sketch (pre-existing property of the approximate function) — SUMMARIZE only requires it to bind and return the correct type, which this provides. \x60avg\x60 is exact.
+
+Fixes #27867
+
+## Commit message
+## Issue #27867
+
+SUMMARIZE over the nanosecond temporal types added in 2.0 raised a
+binder error:
+
+SUMMARIZE generates \x60avg()\x60 and \x60approx_quantile(x, pos)\x60
+for temporal columns, but neither function had overloads for
+\x60TIMESTAMP_NS\x60, \x60TIMESTAMPTZ_NS\x60 or \x60TIME_NS\x60.
+
+## Root cause
+
+- \x60avg\x60: no overloads for the three \x60_NS\x60 temporal types.
+\x60TIMESTAMP_NS\x60 only worked at all via a lossy implicit cast to
+\x60TIMESTAMP\x60 (nanoseconds truncated to microseconds);
+\x60TIMESTAMPTZ_NS\x60 and \x60TIME_NS\x60 did not bind at all.
+- \x60approx_quantile\x60: the \x60INT64\x60 internal-type dispatch path
+already handled these types, but they were never registered.
+
+## Fix
+
+- **avg.cpp**: add native \x60avg()\x60 overloads for
+\x60TIMESTAMP_NS\x60, \x60TIMESTAMPTZ_NS\x60 and \x60TIME_NS\x60 using
+\x60DiscreteAverageOperation\x60 (the same integer-rounding path as
+\x60TIME\x60/\x60TIMESTAMP\x60), preserving nanosecond precision.
+\x60TIME_NS\x60 gets a nanosecond state-import validator mirroring the
+existing microsecond \x60ValidateTimeAverageStates\x60.
+- **approximate_quantile.cpp**: register the three \x60_NS\x60 temporal
+types for \x60approx_quantile(x, FLOAT)\x60 (the single-arg form
+SUMMARIZE uses).
+
+## Verification
+
+- New regression test
+\x60test/sql/show_select/test_summarize_temporal_ns.test\x60 (8
+assertions) — passes.
+- Existing suites all green: \x60test/sql/aggregate/*\x60 (232 cases,
+258345 assertions), \x60*quantile*\x60 (24 cases), \x60*summarize*\x60
+(6), \x60[show_select]\x60 (14), \x60temporal_avg.fuzz\60,
+\x60test_time_ns.test\x60.
+
+Note: \x60approx_quantile\x60 over \x60_NS\x60 types returns values with
+sub-second precision limited by the 53-bit HLL sketch (pre-existing
+property of the approximate function) — SUMMARIZE only requires it to
+bind and return the correct type, which this provides. \x60avg\x60 is
+exact.
+
+Fixes #27867
+
+## Linked issue #27867: avg(TIMESTAMPTZ_NS) error in 2.0 with SUMMARIZE 
+### What happens?
+
+I have upgraded from 1.5.x to 2.0 today and discovered that the SUMMARIZE statement caused an error when detecting TIMESTAMPTZ_NS column types
+
+`SUMMARIZE SELECT
+    TIMESTAMPTZ_NS '2026-10-26 09:30:15.123456789+10:00' AS ts_ns;
+`
+
+with 
+
+_SQL Error: Binder Error: No function matches the given name and argument types 'avg(TIMESTAMPTZ_NS)'. You might need to add explicit type casts.
+	Candidate functions:
+	avg(x DECIMAL) -> DECIMAL
+	avg(x SMALLINT, /) -> DOUBLE
+	avg(x INTEGER, /) -> DOUBLE
+	avg(x BIGINT, /) -> DOUBLE
+	avg(x HUGEINT, /) -> DOUBLE
+	avg(x INTERVAL, /) -> INTERVAL
+	avg(x DOUBLE, /) -> DOUBLE
+	avg(x TIMESTAMP, /) -> TIMESTAMP
+	avg(x TIMESTAMP WITH TIME ZONE, /) -> TIMESTAMP WITH TIME ZONE
+	avg(x TIME, /) -> TIME
+	avg(x TIME WITH TIME ZONE, /) -> TIME WITH TIME ZONE_
+
+
+
+
+
+### To Reproduce
+
+SUMMARIZE SELECT
+    TIMESTAMPTZ_NS '2026-10-26 09:30:15.123456789+10:00' AS ts_ns;
+
+### OS:
+
+windows
+
+### DuckDB Version:
+
+2.0.0
+
+### DuckDB Client:
+
+DBbrowser
+
+### Hardware:
+
+_No response_
+
+### Full Name:
+
+thorsten hohenstrater
+
+### Affiliation:
+
+Private
+
+### Did you include all relevant configuration (e.g., CPU architecture, Linux distribution) to reproduce the issue?
+
+- [x] Yes, I have
+
+### Did you include all code required to reproduce the issue?
+
+- [x] Yes, I have
+
+### Did you include all relevant data sets for reproducing the issue?
+
+Yes
+
+## Discussion before merge
+- hawkfish: Please mark this no longer a draft.
+- alitrack: The only failure in this run is `test/sql/storage/reclaim_space/test_reclaim_space_update_large_string.test` under `Linux Config (Persistence)` (config `force_storage_restart.json`). It fails right after a `restart` with `Catalog Error: Table with name test does not exist` — i.e. the table was not recovered from storage. This is a storage/WAL-recovery path that is not touched by this PR (which only adds avg/approx_quantile overloads for nanosecond temporal types in `avg.cpp` / `approximate_quantile.cpp`). The test passes locally on the exact commit (60 assertions, all green), including under repeated runs; the failure is a CI-environment flake that also failed all 4 CI retries (consistent with a transient runner state issue). Re-triggering CI.
+- alitrack: Re-running: the only failure in this run (40731649872) is `regression / Bench IMDB`, which failed with `The self-hosted runner lost communication with the server` — a self-hosted runner disconnection (infrastructure), not a test failure or code issue. The previous run's single failure (the `reclaim_space` storage-restart test) did not recur. All functional test jobs — including every avg/temporal/timestamp/date regression — pass in both runs.
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/extension/core_functions/aggregate/algebraic/avg.cpp b/extension/core_functions/aggregate/algebraic/avg.cpp
+index a1e1e11431a..527a1e8e047 100644
+--- a/extension/core_functions/aggregate/algebraic/avg.cpp
++++ b/extension/core_functions/aggregate/algebraic/avg.cpp
+@@ -229,6 +229,92 @@ struct TimestampAverageOperation : public DiscreteAverageOperation {
+ 	}
+ };
+ 
++//! The average of timestamps in nanosecond resolution - mirrors TimestampAverageOperation, but
++//! interprets the state value as a nanosecond timestamp so infinity is the ns infinity
++template <class NS_TIMESTAMP>
++struct TimestampNSAverageOperation : public DiscreteAverageOperation {
++	static constexpr uint64_t INFINITE_COUNT = NumericLimits<uint64_t>::Maximum();
++	static constexpr uint64_t POSITIVE_INFINITY = 1;
++	static constexpr uint64_t NEGATIVE_INFINITY = 2;
++	static constexpr uint64_t BOTH_INFINITIES = POSITIVE_INFINITY | NEGATIVE_INFINITY;
++
++	template <class STATE>
++	static void AddInfinities(STATE &state, uint64_t infinities) {
++		if (state.count != INFINITE_COUNT) {
++			state.count = INFINITE_COUNT;
++			state.value = hugeint_t(0);
++		}
++		state.value.lower |= infinities;
++	}
++
++	static uint64_t GetInfinity(int64_t input) {
++		return input > 0 ? POSITIVE_INFINITY : NEGATIVE_INFINITY;
++	}
++
++	template <class STATE, class OP>
++	static void Combine(const STATE &source, STATE &target, AggregateInputData &) {
++		if (source.count == INFINITE_COUNT) {
++			AddInfinities(target, source.value.lower);
++		} else if (source.count != 0 && target.count != INFINITE_COUNT) {
++			if (target.count == 0) {
++				// an empty target holds no sum
++				target.value = hugeint_t(0);
++			}
++			if (!TryAddOperator::Operation(target.count, source.count, target.count) ||
++			    target.count == INFINITE_COUNT) {
++				throw OutOfRangeException("Overflow in aggregate state combine");
++			}
++			CombineSumStateValue(target.value, source.value);
++		}
++	}
++
++	template <class STATE, class OP>
++	static void RepeatedCombine(const STATE &source, STATE &target, AggregateInputData &input, idx_t count) {
++		if (source.count == INFINITE_COUNT) {
++			if (count > 0) {
++				AddInfinities(target, source.value.lower);
++			}
++		} else if (target.count != INFINITE_COUNT) {
++			DiscreteAverageOperation::RepeatedCombine<STATE, OP>(source, target, input, count);
++			if (target.count == INFINITE_COUNT) {
++				throw OutOfRangeException("Overflow in repeated aggregate state combine");
++			}
++		}
++	}
++
++	template <class INPUT_TYPE, class STATE, class OP>
++	static void Operation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &unary_input) {
++		if (DUCKDB_UNLIKELY(!NS_TIMESTAMP(input).IsFinite())) {
++			AddInfinities(state, GetInfinity(input));
++		} else if (state.count != INFINITE_COUNT) {
++			DiscreteAverageOperation::Operation<INPUT_TYPE, STATE, OP>(state, input, unary_input);
++		}
++	}
++
++	template <class INPUT_TYPE, class STATE, class OP>
++	static void ConstantOperation(STATE &state, const INPUT_TYPE &input, AggregateUnaryInput &unary_input,
++	                              idx_t count) {
++		if (DUCKDB_UNLIKELY(!NS_TIMESTAMP(input).IsFinite())) {
++			AddInfinities(state, GetInfinity(input));
++		} else if (state.count != INFINITE_COUNT) {
++			DiscreteAverageOperation::ConstantOperation<INPUT_TYPE, STATE, OP>(state, input, unary_input, count);
++		}
++	}
++
++	template <class T, class STATE>
++	static void Finalize(STATE &state, T &target, AggregateFinalizeData &finalize_data) {
++		if (state.count != INFINITE_COUNT) {
++			DiscreteAverageOperation::Finalize<T, STATE>(state, target, finalize_data);
++		} else if (state.value == hugeint_t(POSITIVE_INFINITY)) {
++			target = NS_TIMESTAMP::infinity().value;
++		} else if (state.value == hugeint_t(NEGATIVE_INFINITY)) {
++			target = NS_TIMESTAMP::ninfinity().value;
++		} else {
++			finalize_data.ReturnNull();
++		}
++	}
++};
++
+ //! A state with the maximum count holds only infinities, reject imported ones that hold other values
+ void ValidateTimestampAverageStates(const_data_ptr_t states, idx_t count, idx_t stride) {
+ 	for (idx_t i = 0; i < count; i++) {
+@@ -271,6 +357,27 @@ AggregateStateLayout TimeAverageStateLayout(AggregateLayoutInput &input) {
+ 	return layout;
+ }
+ 
++//! The average of TIME_NS values is within a day - reject imported states that average outside of it
++void ValidateTimeNSAverageStates(const_data_ptr_t states, idx_t count, idx_t stride) {
++	for (idx_t i = 0; i < count; i++) {
++		const auto state = Load<AvgState<hugeint_t>>(states + i * stride);
++		if (state.count == 0) {
++			continue;
++		}
++		const auto max_value = hugeint_t(0, state.count) * hugeint_t(Interval::NANOS_PER_DAY);
++		if (state.value < 0 || state.value > max_value) {
++			throw InvalidInputException("Invalid avg state - the average of %s over %llu values is not a valid time",
++			                            state.value.ToString(), state.count);
++		}
++	}
++}
++
++AggregateStateLayout TimeNSAverageStateLayout(AggregateLayoutInput &input) {
++	auto layout = AggregateFunction::StructStateLayout<AvgState<hugeint_t>>(input);
++	layout.validate_state = ValidateTimeNSAverageStates;
++	return layout;
++}
++
+ struct HugeintAverageOperation : public BaseSumOperation<AverageSetOperation, HugeintAdd> {
+ 	template <class STATE, class OP>
+ 	static void RepeatedCombine(const STATE &source, STATE &target, AggregateInputData &input, idx_t count) {
+@@ -488,6 +595,27 @@ AggregateFunctionSet AvgFun::GetFunctions() {
+ 	time_tz_avg.SetStructStateExport(TimeAverageStateLayout);
+ 	avg.AddFunction(time_tz_avg);
+ 
++	auto timestamp_ns_avg = AggregateFunction::UnaryAggregate<AvgState<hugeint_t>, int64_t, int64_t,
++	                                                          TimestampNSAverageOperation<timestamp_ns_t>>(
++	    LogicalType::TIMESTAMP_NS, LogicalType::TIMESTAMP_NS);
++	timestamp_ns_avg.GetSignature().GetParameter(0).SetName("x");
++	timestamp_ns_avg.SetStructStateExport(TimestampAverageStateLayout);
++	avg.AddFunction(timestamp_ns_avg);
++
++	auto timestamp_tz_ns_avg = AggregateFunction::UnaryAggregate<AvgState<hugeint_t>, int64_t, int64_t,
++	                                                             TimestampNSAverageOperation<timestamp_tz_ns_t>>(
++	    LogicalType::TIMESTAMP_TZ_NS, LogicalType::TIMESTAMP_TZ_NS);
++	timestamp_tz_ns_avg.GetSignature().GetParameter(0).SetName("x");
++	timestamp_tz_ns_avg.SetStructStateExport(TimestampAverageStateLayout);
++	avg.AddFunction(timestamp_tz_ns_avg);
++
++	auto time_ns_avg =
++	    AggregateFunction::UnaryAggregate<AvgState<hugeint_t>, int64_t, int64_t, DiscreteAverageOperation>(
++	        LogicalType::TIME_NS, LogicalType::TIME_NS);
++	time_ns_avg.GetSignature().GetParameter(0).SetName("x");
++	time_ns_avg.SetStructStateExport(TimeNSAverageStateLayout);
++	avg.AddFunction(time_ns_avg);
++
+ 	return avg;
+ }
+diff --git a/extension/core_functions/aggregate/holistic/approximate_quantile.cpp b/extension/core_functions/aggregate/holistic/approximate_quantile.cpp
+index c70f3b4a891..4c3ea0fdd06 100644
+--- a/extension/core_functions/aggregate/holistic/approximate_quantile.cpp
++++ b/extension/core_functions/aggregate/holistic/approximate_quantile.cpp
+@@ -673,9 +673,12 @@ AggregateFunctionSet ApproxQuantileFun::GetFunctions() {
+ 
+ 	approx_quantile.AddFunction(GetApproximateQuantileAggregate(LogicalType::DATE));
+ 	approx_quantile.AddFunction(GetApproximateQuantileAggregate(LogicalType::TIME));
++	approx_quantile.AddFunction(GetApproximateQuantileAggregate(LogicalType::TIME_NS));
+ 	approx_quantile.AddFunction(GetApproximateQuantileAggregate(LogicalType::TIME_TZ));
+ 	approx_quantile.AddFunction(GetApproximateQuantileAggregate(LogicalType::TIMESTAMP));
++	approx_quantile.AddFunction(GetApproximateQuantileAggregate(LogicalType::TIMESTAMP_NS));
+ 	approx_quantile.AddFunction(GetApproximateQuantileAggregate(LogicalType::TIMESTAMP_TZ));
++	approx_quantile.AddFunction(GetApproximateQuantileAggregate(LogicalType::TIMESTAMP_TZ_NS));
+ 
+ 	// List variants
+ 	approx_quantile.AddFunction(GetApproxQuantileDecimalList());
+```
+
+# Programs to repair
+
+## gen_01.cpp (compile)
+Intent: Test that SUMMARIZE executes successfully over TIMESTAMP_NS columns.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_01.cpp:13:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_01.cpp:13:78: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SUMMARIZE SELECT TIMESTAMP_NS '2026-10-26 09:30:15.123456789' AS ts_ns;");
+    if (result->HasError()) {
+        std::cout << "Error: " << result->GetError() << std::endl;
+    } else {
+        for (duckdb::idx_t r = 0; r < result->RowCount(); r++) {
+            std::cout << result->GetValue(0, r).ToString() << "|" << result->GetValue(1, r).ToString() << std::endl;
+        }
+    }
+    return 0;
+}
+```
+
+## gen_02.cpp (compile)
+Intent: Test that SUMMARIZE executes successfully over TIMESTAMP_TZ_NS columns.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_02.cpp:13:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_02.cpp:13:78: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SUMMARIZE SELECT TIMESTAMPTZ_NS '2026-10-26 09:30:15.123456789+10:00' AS tstz_ns;");
+    if (result->HasError()) {
+        std::cout << "Error: " << result->GetError() << std::endl;
+    } else {
+        for (duckdb::idx_t r = 0; r < result->RowCount(); r++) {
+            std::cout << result->GetValue(0, r).ToString() << "|" << result->GetValue(1, r).ToString() << std::endl;
+        }
+    }
+    return 0;
+}
+```
+
+## gen_03.cpp (compile)
+Intent: Test that SUMMARIZE executes successfully over TIME_NS columns.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_03.cpp:13:34: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_03.cpp:13:78: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SUMMARIZE SELECT TIME_NS '09:30:15.123456789' AS time_ns;");
+    if (result->HasError()) {
+        std::cout << "Error: " << result->GetError() << std::endl;
+    } else {
+        for (duckdb::idx_t r = 0; r < result->RowCount(); r++) {
+            std::cout << result->GetValue(0, r).ToString() << "|" << result->GetValue(1, r).ToString() << std::endl;
+        }
+    }
+    return 0;
+}
+```
+
+## gen_04.cpp (compile)
+Intent: Test direct avg() aggregation over TIMESTAMP_NS values.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_04.cpp:12:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT avg(t) FROM (VALUES (TIMESTAMP_NS '2026-01-01 00:00:00.000000000'), (TIMESTAMP_NS '2026-01-01 00:00:00.000000002')) tbl(t);");
+    if (result->HasError()) {
+        std::cout << "Error: " << result->GetError() << std::endl;
+    } else {
+        std::cout << result->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_05.cpp (compile)
+Intent: Test direct avg() aggregation over TIMESTAMP_TZ_NS values.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_05.cpp:12:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT avg(t) FROM (VALUES (TIMESTAMPTZ_NS '2026-01-01 00:00:00.000000000+00'), (TIMESTAMPTZ_NS '2026-01-01 00:00:00.000000002+00')) tbl(t);");
+    if (result->HasError()) {
+        std::cout << "Error: " << result->GetError() << std::endl;
+    } else {
+        std::cout << result->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_06.cpp (compile)
+Intent: Test direct avg() aggregation over TIME_NS values.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_06.cpp:12:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT avg(t) FROM (VALUES (TIME_NS '00:00:00.000000000'), (TIME_NS '00:00:00.000000002')) tbl(t);");
+    if (result->HasError()) {
+        std::cout << "Error: " << result->GetError() << std::endl;
+    } else {
+        std::cout << result->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_07.cpp (compile)
+Intent: Test approx_quantile over TIMESTAMP_NS values.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_07.cpp:12:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT approx_quantile(t, 0.5) FROM (VALUES (TIMESTAMP_NS '2026-01-01 00:00:00.000000000'), (TIMESTAMP_NS '2026-01-01 00:00:00.000000002')) tbl(t);");
+    if (result->HasError()) {
+        std::cout << "Error: " << result->GetError() << std::endl;
+    } else {
+        std::cout << result->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_08.cpp (compile)
+Intent: Test approx_quantile over TIMESTAMP_TZ_NS values.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_08.cpp:12:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT approx_quantile(t, 0.5) FROM (VALUES (TIMESTAMPTZ_NS '2026-01-01 00:00:00.000000000+00'), (TIMESTAMPTZ_NS '2026-01-01 00:00:00.000000002+00')) tbl(t);");
+    if (result->HasError()) {
+        std::cout << "Error: " << result->GetError() << std::endl;
+    } else {
+        std::cout << result->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_09.cpp (compile)
+Intent: Test approx_quantile over TIME_NS values.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_09.cpp:12:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT approx_quantile(t, 0.5) FROM (VALUES (TIME_NS '00:00:00.000000000'), (TIME_NS '00:00:00.000000002')) tbl(t);");
+    if (result->HasError()) {
+        std::cout << "Error: " << result->GetError() << std::endl;
+    } else {
+        std::cout << result->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_10.cpp (compile)
+Intent: Test avg() with infinite TIMESTAMP_NS values.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_10.cpp:12:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT avg(t) FROM (VALUES (TIMESTAMP_NS '-infinity'), (TIMESTAMP_NS 'infinity')) tbl(t);");
+    if (result->HasError()) {
+        std::cout << "Error: " << result->GetError() << std::endl;
+    } else {
+        std::cout << result->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_11.cpp (compile)
+Intent: Test avg() with infinite TIMESTAMP_TZ_NS values.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_11.cpp:12:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT avg(t) FROM (VALUES (TIMESTAMPTZ_NS '-infinity'), (TIMESTAMPTZ_NS 'infinity')) tbl(t);");
+    if (result->HasError()) {
+        std::cout << "Error: " << result->GetError() << std::endl;
+    } else {
+        std::cout << result->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_12.cpp (compile)
+Intent: Test avg() with boundary TIME_NS values.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_12.cpp:12:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT avg(t) FROM (VALUES (TIME_NS '00:00:00.000000000'), (TIME_NS '23:59:59.999999999')) tbl(t);");
+    if (result->HasError()) {
+        std::cout << "Error: " << result->GetError() << std::endl;
+    } else {
+        std::cout << result->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_13.cpp (compile)
+Intent: Test avg() over TIMESTAMP_NS containing NULL values.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_13.cpp:12:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT avg(t) FROM (VALUES (TIMESTAMP_NS '2026-01-01 00:00:00.000000000'), (CAST(NULL AS TIMESTAMP_NS))) tbl(t);");
+    if (result->HasError()) {
+        std::cout << "Error: " << result->GetError() << std::endl;
+    } else {
+        std::cout << result->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_14.cpp (compile)
+Intent: Test avg() over TIMESTAMP_TZ_NS containing NULL values.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_14.cpp:12:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT avg(t) FROM (VALUES (TIMESTAMPTZ_NS '2026-01-01 00:00:00.000000000+00'), (CAST(NULL AS TIMESTAMPTZ_NS))) tbl(t);");
+    if (result->HasError()) {
+        std::cout << "Error: " << result->GetError() << std::endl;
+    } else {
+        std::cout << result->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_15.cpp (compile)
+Intent: Test avg() over TIME_NS containing NULL values.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_15.cpp:12:30: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection con(db);
+    auto result = con.Query("SELECT avg(t) FROM (VALUES (TIME_NS '12:00:00.000000000'), (CAST(NULL AS TIME_NS))) tbl(t);");
+    if (result->HasError()) {
+        std::cout << "Error: " << result->GetError() << std::endl;
+    } else {
+        std::cout << result->GetValue(0, 0).ToString() << std::endl;
+    }
+    return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

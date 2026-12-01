@@ -1,0 +1,565 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28751: Remove CheckpointWriter::GetCheckpointContext
+
+## Description
+Remove the public `GetCheckpointContext()` accessor from `CheckpointWriter` and make the `checkpoint_context` member protected; the subclasses that need it (`SingleFileCheckpointWriter`, `InMemoryCheckpointer`) read the member directly. Its only callers were the two `ActiveCheckpointWrapper` constructions in those subclasses.
+
+## Commit message
+Remove the public `GetCheckpointContext()` accessor from
+`CheckpointWriter` and make the `checkpoint_context` member protected;
+the subclasses that need it (`SingleFileCheckpointWriter`,
+`InMemoryCheckpointer`) read the member directly. Its only callers were
+the two `ActiveCheckpointWrapper` constructions in those subclasses.
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/include/duckdb/storage/checkpoint_manager.hpp b/src/include/duckdb/storage/checkpoint_manager.hpp
+index 3f623ead0a2..99c461055fb 100644
+--- a/src/include/duckdb/storage/checkpoint_manager.hpp
++++ b/src/include/duckdb/storage/checkpoint_manager.hpp
+@@ -80,10 +80,6 @@ public:
+ 	Context &GetContext() const {
+ 		return context;
+ 	}
+-	//! The context the checkpoint transaction runs in (null on shutdown and DETACH)
+-	optional_ptr<ClientContext> GetCheckpointContext() const {
+-		return checkpoint_context;
+-	}
+ 
+ 	virtual void CreateCheckpoint() = 0;
+ 	virtual MetadataManager &GetMetadataManager() = 0;
+@@ -92,9 +88,11 @@ public:
+ 
+ private:
+ 	Context &context;
+-	optional_ptr<ClientContext> checkpoint_context;
+ 
+ protected:
++	//! The context the checkpoint transaction runs in (null on shutdown and DETACH)
++	optional_ptr<ClientContext> checkpoint_context;
++
+ 	virtual void WriteEntry(CatalogEntry &entry, Serializer &serializer);
+ 	virtual void WriteSchema(SchemaCatalogEntry &schema, Serializer &serializer);
+ 	virtual void WriteTable(TableCatalogEntry &table, Serializer &serializer) = 0;
+diff --git a/src/storage/checkpoint_manager.cpp b/src/storage/checkpoint_manager.cpp
+index bdf16b93750..e9ce2b29ecc 100644
+--- a/src/storage/checkpoint_manager.cpp
++++ b/src/storage/checkpoint_manager.cpp
+@@ -257,7 +257,7 @@ void SingleFileCheckpointWriter::CreateCheckpoint() {
+ 	auto &transaction_manager = db.GetTransactionManager().Cast<DuckTransactionManager>();
+ 
+ 	// If there is a checkpoint context (non shutdown path), WALStartCheckpoint creates the checkpoint transaction.
+-	ActiveCheckpointWrapper active_checkpoint(GetCheckpointContext(), db, transaction_manager);
++	ActiveCheckpointWrapper active_checkpoint(checkpoint_context, db, transaction_manager);
+ 	auto has_wal = storage_manager.WALStartCheckpoint(meta_block, options, active_checkpoint);
+ 
+ 	catalog_entry_vector_t catalog_entries;
+diff --git a/src/storage/table/in_memory_checkpoint.cpp b/src/storage/table/in_memory_checkpoint.cpp
+index 4e6954e8683..21081e7f617 100644
+--- a/src/storage/table/in_memory_checkpoint.cpp
++++ b/src/storage/table/in_memory_checkpoint.cpp
+@@ -30,7 +30,7 @@ InMemoryCheckpointer::InMemoryCheckpointer(QueryContext context, AttachedDatabas
+ void InMemoryCheckpointer::CreateCheckpoint() {
+ 	auto &transaction_manager = DuckTransactionManager::Get(db);
+ 	// appends that run alongside the checkpoint start new row groups, index changes go to the checkpoint deltas
+-	ActiveCheckpointWrapper active_checkpoint(GetCheckpointContext(), db, transaction_manager);
++	ActiveCheckpointWrapper active_checkpoint(checkpoint_context, db, transaction_manager);
+ 	{
+ 		unique_lock<mutex> commit_lock;
+ 		if (!options.commit_lock) {
+```
+
+# Programs to repair
+
+## gen_02.cpp (compile)
+Intent: Verify that checkpoints work correctly when multiple tables with various data types exist.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_02.cpp:18:45: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE t1(id INTEGER, name VARCHAR);");
+        con.Query("INSERT INTO t1 VALUES (1, 'hello'), (2, 'world');");
+        con.Query("CREATE TABLE t2(val DOUBLE);");
+        con.Query("INSERT INTO t2 VALUES (3.14), (2.718);");
+        auto cp = con.Query("CHECKPOINT;");
+        if (cp->HasError()) {
+            std::cout << "Error: " << cp->GetError() << std::endl;
+        } else {
+            auto res = con.Query("SELECT sum(id) FROM t1 ORDER BY 1;");
+            std::cout << "Result: " << res->GetValue(0, 0).ToString() << std::endl;
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_04.cpp (compile)
+Intent: Verify checkpoint execution following multiple updates and deletions.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_04.cpp:20:36: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_04.cpp:20:78: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE items(id INT, val INT);");
+        con.Query("INSERT INTO items VALUES (1, 10), (2, 20), (3, 30);");
+        con.Query("UPDATE items SET val = val + 5 WHERE id = 2;");
+        con.Query("DELETE FROM items WHERE id = 3;");
+        auto cp = con.Query("CHECKPOINT;");
+        if (cp->HasError()) {
+            std::cout << "Error: " << cp->GetError() << std::endl;
+        } else {
+            auto res = con.Query("SELECT count(*) FROM items;casting... ");
+            auto res2 = con.Query("SELECT id, val FROM items ORDER BY id;");
+            for (duckdb::idx_t i = 0; i < res2->RowCount(); i++) {
+                std::cout << res2->GetValue(0, i).ToString() << ":" << res2->GetValue(1, i).ToString() << std::endl;
+            }
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_05.cpp (compile)
+Intent: Verify that sequential queries and checkpoints executed from multiple connection objects behave correctly.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_05.cpp:14:44: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con1(db);
+        duckdb::Connection con2(db);
+        con1.Query("CREATE TABLE shared(x INT);");
+        con1.Query("INSERT INTO shared VALUES (100);");
+        auto cp = con1.Query("CHECKPOINT;");
+        auto res = con2.Query("SELECT x FROM shared ORDER BY 1;");
+        std::cout << "Con2 read: " << res->GetValue(0, 0).ToString() << std::endl;
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_06.cpp (compile)
+Intent: Verify checkpointing behavior after inserting a larger batch of rows.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_06.cpp:13:38: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE bulk(n INT);");
+        con.Query("INSERT INTO bulk SELECT range FROM range(1000);");
+        auto cp = con.Query("CHECKPOINT;");
+        auto res = con.Query("SELECT sum(n) FROM bulk;");
+        std::cout << "Sum: " << res->GetValue(0, 0).ToString() << std::endl;
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_08.cpp (compile)
+Intent: Verify checkpoint execution when transactions are explicitly committed and rolled back.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_08.cpp:18:38: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE trans(x INT);");
+        con.Query("BEGIN TRANSACTION;");
+        con.Query("INSERT INTO trans VALUES (42);");
+        con.Query("COMMIT;");
+        auto cp = con.Query("CHECKPOINT;");
+        con.Query("BEGIN TRANSACTION;");
+        con.Query("INSERT INTO trans VALUES (99);");
+        con.Query("ROLLBACK;");
+        auto res = con.Query("SELECT sum(x) FROM trans;");
+        std::cout << "Sum: " << res->GetValue(0, 0).ToString() << std::endl;
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_09.cpp (compile)
+Intent: Verify checkpoint creation on tables that contain indexes.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_09.cpp:14:38: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE indexed_tbl(id INT, val VARCHAR);");
+        con.Query("CREATE INDEX idx ON indexed_tbl(id);");
+        con.Query("INSERT INTO indexed_tbl VALUES (1, 'one'), (2, 'two');");
+        auto cp = con.Query("CHECKPOINT;");
+        auto res = con.Query("SELECT val FROM indexed_tbl WHERE id = 2;");
+        std::cout << "Val: " << res->GetValue(0, 0).ToString() << std::endl;
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_10.cpp (compile)
+Intent: Verify checkpoint operation when database views are present.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_10.cpp:15:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE base(a INT);");
+        con.Query("INSERT INTO base VALUES (10), (20);");
+        con.Query("CREATE VIEW v AS SELECT a * 2 AS val FROM base;");
+        auto cp = con.Query("CHECKPOINT;");
+        auto res = con.Query("SELECT val FROM v ORDER BY 1;");
+        for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+            std::cout << res->GetValue(0, i).ToString() << std::endl;
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_11.cpp (compile)
+Intent: Verify checkpoint execution alongside prepared statement usage.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_11.cpp:14:40: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE prep(a INT);");
+        auto stmt = con.Prepare("INSERT INTO prep VALUES (?);");
+        stmt->Execute(123);
+        con.Query("CHECKPOINT;");
+        auto res = con.Query("SELECT a FROM prep;");
+        std::cout << "Value: " << res->GetValue(0, 0).ToString() << std::endl;
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_12.cpp (compile)
+Intent: Verify checkpointing tables with diverse data types (boolean, date, blob, double).
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_12.cpp:13:27: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_12.cpp:13:68: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_12.cpp:13:109: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE types(b BOOLEAN, d DATE, f DOUBLE, s VARCHAR);");
+        con.Query("INSERT INTO types VALUES (true, '2023-01-01', 3.14, 'abc');");
+        con.Query("CHECKPOINT;");
+        auto res = con.Query("SELECT b, f, s FROM types;");
+        std::cout << res->GetValue(0, 0).ToString() << "," << res->GetValue(1, 0).ToString() << "," << res->GetValue(2, 0).ToString() << std::endl;
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_13.cpp (compile)
+Intent: Verify checkpointing after tables have been created and dropped.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_13.cpp:15:40: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE temp_t(a INT);");
+        con.Query("DROP TABLE temp_t;");
+        con.Query("CREATE TABLE keep_t(b INT);");
+        con.Query("INSERT INTO keep_t VALUES (77);");
+        con.Query("CHECKPOINT;");
+        auto res = con.Query("SELECT b FROM keep_t;");
+        std::cout << "Value: " << res->GetValue(0, 0).ToString() << std::endl;
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_14.cpp (compile)
+Intent: Verify checkpointing after table schemas have been altered (adding columns).
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_14.cpp:14:27: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_14.cpp:14:68: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE alt(x INT);");
+        con.Query("INSERT INTO alt VALUES (1);");
+        con.Query("ALTER TABLE alt ADD COLUMN y INT DEFAULT 5;");
+        con.Query("CHECKPOINT;");
+        auto res = con.Query("SELECT x, y FROM alt;");
+        std::cout << res->GetValue(0, 0).ToString() << "," << res->GetValue(1, 0).ToString() << std::endl;
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_15.cpp (compile)
+Intent: Verify checkpoints with nested savepoints or subtransactions.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_15.cpp:18:40: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE sub(n INT);");
+        con.Query("BEGIN;");
+        con.Query("INSERT INTO sub VALUES (1);");
+        con.Query("SAVEPOINT sp1;");
+        con.Query("INSERT INTO sub VALUES (2);");
+        con.Query("ROLLBACK TO SAVEPOINT sp1;");
+        con.Query("COMMIT;");
+        con.Query("CHECKPOINT;");
+        auto res = con.Query("SELECT count(*) FROM sub;");
+        std::cout << "Count: " << res->GetValue(0, 0).ToString() << std::endl;
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_16.cpp (compile)
+Intent: Verify checkpoint functionality when tables contain widespread NULL values.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_16.cpp:13:47: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE nils(a INT, b VARCHAR);");
+        con.Query("INSERT INTO nils VALUES (NULL, NULL), (1, NULL), (NULL, 'hello');");
+        con.Query("CHECKPOINT;");
+        auto res = con.Query("SELECT count(*) FROM nils WHERE a IS NULL;");
+        std::cout << "Null count A: " << res->GetValue(0, 0).ToString() << std::endl;
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_17.cpp (compile)
+Intent: Verify that aggregation queries over checkpointed persistent data return consistent values.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_17.cpp:14:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_17.cpp:14:72: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE TABLE aggs(grp VARCHAR, val INT);");
+        con.Query("INSERT INTO aggs VALUES ('A', 10), ('A', 20), ('B', 30), ('B', 40);");
+        con.Query("CHECKPOINT;");
+        auto res = con.Query("SELECT grp, sum(val) FROM aggs GROUP BY grp ORDER BY grp;");
+        for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+            std::cout << res->GetValue(0, i).ToString() << ":" << res->GetValue(1, i).ToString() << std::endl;
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+## gen_18.cpp (compile)
+Intent: Verify checkpoint execution when database sequences are utilized and incremented.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_18.cpp:15:31: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+int main() {
+    try {
+        duckdb::DuckDB db(nullptr);
+        duckdb::Connection con(db);
+        con.Query("CREATE SEQUENCE seq START 10 INCREMENT 5;");
+        con.Query("CREATE TABLE seq_t(id INT);");
+        con.Query("INSERT INTO seq_t VALUES (nextval('seq')), (nextval('seq'));");
+        con.Query("CHECKPOINT;");
+        auto res = con.Query("SELECT id FROM seq_t ORDER BY 1;");
+        for (duckdb::idx_t i = 0; i < res->RowCount(); i++) {
+            std::cout << res->GetValue(0, i).ToString() << std::endl;
+        }
+    } catch (const std::exception &e) {
+        std::cout << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.

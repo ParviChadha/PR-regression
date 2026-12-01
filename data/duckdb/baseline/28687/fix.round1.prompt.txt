@@ -1,0 +1,678 @@
+[system]
+You write test programs that probe a C++ library for behavioral changes made by one pull request.
+Each program is compiled and run twice, once against the library before the change and once after, and the two
+outputs are compared. Your job is to produce programs whose output reveals whether the change altered behavior,
+including side effects the author did not intend.
+
+Rules for every program:
+- It is standalone: one file with its own int main(), compiled as C++17, printing results to stdout.
+- Use only the library's documented public API. Never include internal headers or use detail/impl namespaces,
+  private members or undocumented macros.
+- Do not judge results (no assert, no expected-value comparisons): just print what the library returns. Print
+  enough to make differences visible, one fact per line.
+- Output must be deterministic. Never print pointers or addresses, uninitialized data, the order of
+  hash-based containers, timings, thread ids, random values, file paths or environment data. Print floating point
+  values with an explicit precision. No input, files, network, threads, clocks or randomness.
+- Wrap calls that may throw in try/catch and print the exception's type and message, so an exception is an
+  observable result. Do not crash on purpose.
+- Aim at the code the diff changes. Prefer calls that compile against both the old and the new library; one or two
+  programs may use an API the PR adds. Cover ordinary inputs and edge cases (empty, minimum and maximum values,
+  boundaries, special values, nesting, unusual types) and also neighbouring behavior the change could disturb.
+- When the diff changes which types or inputs an API accepts or rejects (constraints, overloads, traits,
+  conversions), test it with the detection idiom (std::void_t or requires) and `if constexpr`, so the program
+  compiles against both versions, prints whether the expression is well-formed, and exercises it when it is.
+  Accepting an input is not enough: also use it through every entry point that should follow (const and
+  non-const, read, write, insert, erase, lookup, nested use), because a change that admits new inputs can leave
+  later code unable to handle them.
+- If the changed code is internal (a detail, impl or internal namespace, a trait, a helper), do not name it in the
+  program. Reach it through the public API that depends on it, using detection (as above) where needed.
+- Use the exact types and values the diff is about (the new trait's argument types, the new overload's
+  parameters), not stand-ins.
+- Spread the programs over distinct public entry points and overloads, one main idea per program. Do not write
+  several programs that only rename a type or change a literal.
+- Make the programs differ from each other: different inputs, different entry points, different features.
+
+Rules specific to this library:
+- Include the library with #include "duckdb.hpp" and use its C++ API: duckdb::DuckDB db(nullptr); duckdb::Connection con(db); auto result = con.Query("..."); always check result->HasError() and print result->GetError() instead of crashing.
+- Use only an in-memory database. No files, no network, no extensions: the icu, json and parquet extensions are NOT available, only the core engine and core_functions (so no time zone or JSON/Parquet functions).
+- Row order is not guaranteed without ORDER BY: give every query that can return more than one row a total ORDER BY. Do not print timings, memory or thread counts, or the version or commit hash.
+- Print results with result->ToString(), or iterate rows with result->GetValue(column, row).ToString(). Use fixed precision for floating point.
+- The upstream test examples in the prompt are sqllogictest records: "statement ok" or "query <column types>", then the SQL, then "----" and the expected result. Use their SQL (and the CREATE/INSERT statements before them) through con.Query(...) in your C++ program; do not write sqllogictest, and do not print or compare against the expected results shown after "----".
+
+[user]
+# Pull request #28687: Release the read-ahead memory reservation when the scan is exhausted
+
+## Description
+A finished scan kept its read-ahead memory reservation with the `TemporaryMemoryManager` until the query ended. With `read_ahead_depth=-1` (the default), each read-ahead scan reserves at least `min(8MB × threads, memory_limit / 16)` for its backlog, however small its table is. Joins and aggregates that ran after it were granted that much less memory and spilled when they did not need to.
+
+`ScanReadAhead` now releases its memory governor once the scan is exhausted, as `ManagedAsyncTaskQueue` and `ManagedAsyncWriteQueue` already do when they finish. A scan that stops early (e.g. under a `LIMIT`) still releases when it is destroyed, as before. For some scenarios with tight memory, this PR can benefit them as an example below. 
+
+### Reproducer
+
+A fact table is joined to nine 100-row dimension tables, then grouped into 30M groups. Each dimension scan holds its read-ahead reservation until the query ends, so the aggregate gets about 576MB less memory and spills.
+
+Setup:
+
+```sql
+-- duckdb repro.db
+CREATE TABLE fact AS SELECT range AS g, range % 100 AS k, range * 3 AS x FROM range(30000000);
+CREATE TABLE d1 AS SELECT range AS k FROM range(100);
+CREATE TABLE d2 AS FROM d1; CREATE TABLE d3 AS FROM d1; CREATE TABLE d4 AS FROM d1; CREATE TABLE d5 AS FROM d1;
+CREATE TABLE d6 AS FROM d1; CREATE TABLE d7 AS FROM d1; CREATE TABLE d8 AS FROM d1; CREATE TABLE d9 AS FROM d1;
+CHECKPOINT;
+```
+
+Query:
+
+```sql
+SET threads=8;
+SET async_threads=4;
+SET storage_block_prefetch='debug_force_always';
+SET memory_limit='1700MB';
+SET enable_profiling='json';
+SET profiling_output='profile.json';
+SET tracked_metrics=['system.total_bytes_spilled'];
+.timer on
+SELECT count(*), sum(s) FROM (
+	SELECT g, sum(x) AS s
+	FROM fact
+	JOIN d1 USING (k) JOIN d2 USING (k) JOIN d3 USING (k) JOIN d4 USING (k) JOIN d5 USING (k)
+	JOIN d6 USING (k) JOIN d7 USING (k) JOIN d8 USING (k) JOIN d9 USING (k)
+	GROUP BY g
+);
+.timer off
+SET enable_profiling='no_output';
+SELECT system.total_bytes_spilled // 1000000 AS spilled_mb FROM read_json('profile.json');
+```
+
+Three runs each, on an 18-core Apple M5:
+| | Time | Spilled |
+|---|---|---|
+| main | 0.28–0.32s | 346–379MB |
+| this PR | 0.19–0.22s | 0MB |
+
+## Commit message
+A finished scan kept its read-ahead memory reservation with the
+`TemporaryMemoryManager` until the query ended. With
+`read_ahead_depth=-1` (the default), each read-ahead scan reserves at
+least `min(8MB × threads, memory_limit / 16)` for its backlog, however
+small its table is. Joins and aggregates that ran after it were granted
+that much less memory and spilled when they did not need to.
+
+`ScanReadAhead` now releases its memory governor once the scan is
+exhausted, as `ManagedAsyncTaskQueue` and `ManagedAsyncWriteQueue`
+already do when they finish. A scan that stops early (e.g. under a
+`LIMIT`) still releases when it is destroyed, as before. For some
+scenarios with tight memory, this PR can benefit them as an example
+below.
+
+### Reproducer
+
+A fact table is joined to nine 100-row dimension tables, then grouped
+into 30M groups. Each dimension scan holds its read-ahead reservation
+until the query ends, so the aggregate gets about 576MB less memory and
+spills.
+
+Setup:
+
+```sql
+-- duckdb repro.db
+CREATE TABLE fact AS SELECT range AS g, range % 100 AS k, range * 3 AS x FROM range(30000000);
+CREATE TABLE d1 AS SELECT range AS k FROM range(100);
+CREATE TABLE d2 AS FROM d1; CREATE TABLE d3 AS FROM d1; CREATE TABLE d4 AS FROM d1; CREATE TABLE d5 AS FROM d1;
+CREATE TABLE d6 AS FROM d1; CREATE TABLE d7 AS FROM d1; CREATE TABLE d8 AS FROM d1; CREATE TABLE d9 AS FROM d1;
+CHECKPOINT;
+```
+
+Query:
+
+```sql
+SET threads=8;
+SET async_threads=4;
+SET storage_block_prefetch='debug_force_always';
+SET memory_limit='1700MB';
+SET enable_profiling='json';
+SET profiling_output='profile.json';
+SET tracked_metrics=['system.total_bytes_spilled'];
+.timer on
+SELECT count(*), sum(s) FROM (
+	SELECT g, sum(x) AS s
+	FROM fact
+	JOIN d1 USING (k) JOIN d2 USING (k) JOIN d3 USING (k) JOIN d4 USING (k) JOIN d5 USING (k)
+	JOIN d6 USING (k) JOIN d7 USING (k) JOIN d8 USING (k) JOIN d9 USING (k)
+	GROUP BY g
+);
+.timer off
+SET enable_profiling='no_output';
+SELECT system.total_bytes_spilled // 1000000 AS spilled_mb FR
+[... truncated, 175 more characters]
+
+## Discussion before merge
+- Mytherin: Thanks! LGTM
+- anhphanmd: @Mytherin Thanks! The CI workflows are waiting for maintainer approval since this is my first contribution. Could you approve them?
+- anhphanmd: The CI failures look unrelated: they're existing tests tripping the new `warnings_as_errors` config, and those are already fixed on main (#28694). Happy to merge main and re-run if you want a green check!
+- anhphanmd: It seems to be stuck at getting a approval again for CI to run. Would appreciate a stamp to let the CI run if anyone is available.
+
+## Diff of the library source (before -> after)
+```diff
+diff --git a/src/include/duckdb/parallel/scan_read_ahead.hpp b/src/include/duckdb/parallel/scan_read_ahead.hpp
+index 275fd1f8b32..b74ddce4d5d 100644
+--- a/src/include/duckdb/parallel/scan_read_ahead.hpp
++++ b/src/include/duckdb/parallel/scan_read_ahead.hpp
+@@ -210,6 +210,8 @@ private:
+ 	bool HasActiveProducers() const;
+ 	//! Pop the oldest queued job
+ 	unique_ptr<ScanReadAheadJob> ClaimJob();
++	//! Return the memory governor's reservation once the scan is exhausted
++	void ReleaseMemoryReservation();
+ 	//! Mark the scan as done, i.e., no more jobs to produce
+ 	void SetDone();
+ 	//! Whether jobs are held back from admission, used to detect gaps in the batch indexes on exhaustion
+diff --git a/src/parallel/scan_read_ahead.cpp b/src/parallel/scan_read_ahead.cpp
+index edd56bf2a85..7fd4750a24a 100644
+--- a/src/parallel/scan_read_ahead.cpp
++++ b/src/parallel/scan_read_ahead.cpp
+@@ -221,6 +221,15 @@ bool ScanReadAhead::HasActiveProducers() const {
+ 	return active_producers.load() > 0;
+ }
+ 
++void ScanReadAhead::ReleaseMemoryReservation() {
++	// a finished scan returns its reservation now, not at query end, so later joins and aggregates can use it
++	if (!memory_governor) {
++		return;
++	}
++	memory_governor->Release();
++	backlog_budget = 0;
++}
++
+ unique_ptr<ScanReadAheadJob> ScanReadAhead::ClaimJob() {
+ 	lock_guard<mutex> guard(lock);
+ 	if (ready_queue.empty()) {
+@@ -266,6 +275,7 @@ ScanReadAheadAcquire ScanReadAhead::AcquireJob(ClientContext &context, TableFunc
+ 					throw InternalException("Read-ahead exhausted with jobs still held back, "
+ 					                        "batch indexes must be gapless from 0");
+ 				}
++				ReleaseMemoryReservation();
+ 				return ScanReadAheadAcquire::EXHAUSTED;
+ 			}
+ 		}
+```
+
+# Programs to repair
+
+## gen_01.cpp (compile)
+Intent: Verify basic table scan execution with read-ahead enabled returns correct row count.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_01.cpp:19:58: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		auto res1 = con.Query("CREATE TABLE t AS SELECT range AS id FROM range(10000);");
+		if (res1->HasError()) {
+			std::cout << "Error: " << res1->GetError() << std::endl;
+			return 0;
+		}
+		auto res2 = con.Query("SELECT count(*) FROM t;");
+		if (res2->HasError()) {
+			std::cout << "Error: " << res2->GetError() << std::endl;
+		} else {
+			std::cout << "Result: " << res2->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_02.cpp (compile)
+Intent: Verify that small tables scanned fully trigger the exhaustion path and complete successfully.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_02.cpp:15:54: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE small_t AS SELECT range AS a FROM range(50);");
+		auto res = con.Query("SELECT sum(a) FROM small_t;");
+		if (res->HasError()) {
+			std::cout << "Error: " << res->GetError() << std::endl;
+		} else {
+			std::cout << "Sum: " << res->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_03.cpp (compile)
+Intent: Verify multiple small dimension tables joined with a larger table execute correctly under tight memory parameters.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_03.cpp:18:56: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("SET memory_limit='100MB';");
+		con.Query("CREATE TABLE fact AS SELECT range AS g, range % 10 AS k, range * 2 AS x FROM range(1000);");
+		con.Query("CREATE TABLE d1 AS SELECT range AS k FROM range(10);");
+		con.Query("CREATE TABLE d2 AS FROM d1;");
+		auto res = con.Query("SELECT count(*) FROM fact JOIN d1 USING (k) JOIN d2 USING (k);");
+		if (res->HasError()) {
+			std::cout << "Error: " << res->GetError() << std::endl;
+		} else {
+			std::cout << "Count: " << res->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_04.cpp (compile)
+Intent: Verify query execution with debug_force_always storage block prefetch configuration.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_04.cpp:16:54: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("SET storage_block_prefetch='debug_force_always';");
+		con.Query("CREATE TABLE t AS SELECT range AS x FROM range(500);");
+		auto res = con.Query("SELECT max(x) FROM t;");
+		if (res->HasError()) {
+			std::cout << "Error: " << res->GetError() << std::endl;
+		} else {
+			std::cout << "Max: " << res->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_05.cpp (compile)
+Intent: Verify that a scan stopping early under a LIMIT clause runs and releases memory cleanly.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_05.cpp:16:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t AS SELECT range AS x FROM range(10000);");
+		auto res = con.Query("SELECT x FROM t ORDER BY x LIMIT 5;");
+		if (res->HasError()) {
+			std::cout << "Error: " << res->GetError() << std::endl;
+		} else {
+			for (duckdb::idx_t i = 0; i < res->Collection().Count(); ++i) {
+				std::cout << res->GetValue(0, i).ToString() << std::endl;
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_06.cpp (compile)
+Intent: Verify aggregation queries executed immediately following table scans perform correctly.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_06.cpp:16:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_06.cpp:16:93: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE items AS SELECT range % 5 AS category, range AS val FROM range(2000);");
+		auto res = con.Query("SELECT category, sum(val) FROM items GROUP BY category ORDER BY category;");
+		if (res->HasError()) {
+			std::cout << "Error: " << res->GetError() << std::endl;
+		} else {
+			for (duckdb::idx_t i = 0; i < res->Collection().Count(); ++i) {
+				std::cout << res->GetValue(0, i).ToString() << ": " << res->GetValue(1, i).ToString() << std::endl;
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_07.cpp (compile)
+Intent: Verify query execution with explicit thread settings combined with read-ahead behavior.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_07.cpp:17:56: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("SET threads=4;");
+		con.Query("SET async_threads=2;");
+		con.Query("CREATE TABLE t AS SELECT range AS id FROM range(5000);");
+		auto res = con.Query("SELECT count(*) FROM t;");
+		if (res->HasError()) {
+			std::cout << "Error: " << res->GetError() << std::endl;
+		} else {
+			std::cout << "Count: " << res->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_08.cpp (compile)
+Intent: Verify scan behavior and memory release on an empty table.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_08.cpp:15:56: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE empty_t AS SELECT range AS id FROM range(0);");
+		auto res = con.Query("SELECT count(*) FROM empty_t;");
+		if (res->HasError()) {
+			std::cout << "Error: " << res->GetError() << std::endl;
+		} else {
+			std::cout << "Count: " << res->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_09.cpp (compile)
+Intent: Verify multiple sequential scans in a single query transaction execute properly.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_09.cpp:16:56: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t1 AS SELECT range AS a FROM range(100);");
+		con.Query("CREATE TABLE t2 AS SELECT range AS b FROM range(100);");
+		auto res = con.Query("SELECT sum(a) + (SELECT sum(b) FROM t2) FROM t1;");
+		if (res->HasError()) {
+			std::cout << "Error: " << res->GetError() << std::endl;
+		} else {
+			std::cout << "Total: " << res->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_10.cpp (compile)
+Intent: Verify scan and memory release behavior when using subqueries in the FROM clause.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_10.cpp:16:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t AS SELECT range AS x FROM range(500);");
+		auto res = con.Query("SELECT sub.x FROM (SELECT x FROM t WHERE x < 10) AS sub ORDER BY sub.x;");
+		if (res->HasError()) {
+			std::cout << "Error: " << res->GetError() << std::endl;
+		} else {
+			for (duckdb::idx_t i = 0; i < res->Collection().Count(); ++i) {
+				std::cout << res->GetValue(0, i).ToString() << std::endl;
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_12.cpp (compile)
+Intent: Verify scan and read-ahead memory handling on a larger generated range table.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_12.cpp:15:56: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE big_t AS SELECT range AS id FROM range(200000);");
+		auto res = con.Query("SELECT count(*) FROM big_t;");
+		if (res->HasError()) {
+			std::cout << "Error: " << res->GetError() << std::endl;
+		} else {
+			std::cout << "Count: " << res->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_13.cpp (compile)
+Intent: Verify behavior of scans inside correlated subqueries.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_13.cpp:17:51: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+gen_13.cpp:17:93: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE main_t AS SELECT range AS id FROM range(5);");
+		con.Query("CREATE TABLE sub_t AS SELECT range AS id, range * 10 AS val FROM range(5);");
+		auto res = con.Query("SELECT id, (SELECT val FROM sub_t WHERE sub_t.id = main_t.id) FROM main_t ORDER BY id;");
+		if (res->HasError()) {
+			std::cout << "Error: " << res->GetError() << std::endl;
+		} else {
+			for (duckdb::idx_t i = 0; i < res->Collection().Count(); ++i) {
+				std::cout << res->GetValue(0, i).ToString() << ": " << res->GetValue(1, i).ToString() << std::endl;
+			}
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_14.cpp (compile)
+Intent: Verify table scan correctness and memory reservation release after a explicit checkpoint operation.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_14.cpp:16:54: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t AS SELECT range AS x FROM range(1000);");
+		con.Query("CHECKPOINT;");
+		auto res = con.Query("SELECT sum(x) FROM t;");
+		if (res->HasError()) {
+			std::cout << "Error: " << res->GetError() << std::endl;
+		} else {
+			std::cout << "Sum: " << res->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_15.cpp (compile)
+Intent: Verify filtered scan execution and completion.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_15.cpp:15:56: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE t AS SELECT range AS x FROM range(1000);");
+		auto res = con.Query("SELECT count(*) FROM t WHERE x % 2 = 0;");
+		if (res->HasError()) {
+			std::cout << "Error: " << res->GetError() << std::endl;
+		} else {
+			std::cout << "Count: " << res->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+## gen_16.cpp (compile)
+Intent: Verify execution of queries involving explicit joins and grouped aggregations.
+COMPILE ERROR. The program fails to compile, the same way against the old and the new library. Fix the error (wrong or missing include, typo, misuse of the public API) and keep the intent: the call under test must stay. Include only headers that exist; if you are unsure a header exists, use the library's main header.
+Compiler errors:
+```
+gen_16.cpp:16:56: error: ‘class duckdb::QueryResult’ has no member named ‘GetValue’
+```
+Source:
+```cpp
+#include "duckdb.hpp"
+#include <iostream>
+
+int main() {
+	try {
+		duckdb::DuckDB db(nullptr);
+		duckdb::Connection con(db);
+		con.Query("CREATE TABLE a AS SELECT range AS id FROM range(100);");
+		con.Query("CREATE TABLE b AS SELECT range AS id FROM range(100);");
+		auto res = con.Query("SELECT count(*) FROM a JOIN b ON a.id = b.id;");
+		if (res->HasError()) {
+			std::cout << "Error: " << res->GetError() << std::endl;
+		} else {
+			std::cout << "Count: " << res->GetValue(0, 0).ToString() << std::endl;
+		}
+	} catch (const std::exception &e) {
+		std::cout << "Exception: " << e.what() << std::endl;
+	}
+	return 0;
+}
+```
+
+# Task
+Return JSON with a "fixes" array: one item per program above, with "file" (exactly as given) and "code" (the complete repaired program, standalone, with its own int main). Do not return programs you cannot repair.
