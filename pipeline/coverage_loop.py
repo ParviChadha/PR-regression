@@ -7,8 +7,9 @@
                     keep only the changed lines. cmake targets (QuantLib, with `coverage_cmake_args`): the test links the
                     merge commit's coverage-instrumented library (env.py, <export>/lib-cov) and runs with GCOV_PREFIX
                     set to its own temp dir, so parallel runs do not share .gcda files; gcov then reads the library
-                    objects compiled from a file with a changed file's name (serbia.cpp.gcda for serbia.cpp/.hpp), with
-                    their .gcno notes from the build volume, plus the test's own object (header code it instantiated).
+                    objects compiled from a file with a changed file's name (serbia.cpp.gcda for serbia.cpp/.hpp), or,
+                    for duckdb's unity build, from a ub_*.cpp that #includes a changed .cpp, with their .gcno notes from
+                    the build volume, plus the test's own object (header code it instantiated).
 3. union          = a changed line is covered if any test ran it. Remaining changed lines are
                       uncovered  executable code that no test ran,
                       macro      line of a #define body: gcov attributes that code to the expansion site, so it cannot be measured here,
@@ -22,8 +23,9 @@ Input/output: data/<target>/tests/<key>/*.cpp  ->  coverage.json next to them (s
 Only the new version is measured, so a PR that only deletes lines has no changed lines (reported as n/a).
 
 CLI:  python3 pipeline/coverage_loop.py <target> (--pr N | --merge SHA) [--parent SHA] [--docker] [--std STD]
-          [--timeout 10] [--compile-timeout 180] [--jobs 4] [--tests-dir DIR] [--context]
-      --context also prints the refine prompt context. Runs in the same container as run.py with --docker (gcov from the image).
+          [--timeout 10] [--compile-timeout 180] [--jobs 4] [--tests-dir DIR] [--variant baseline] [--context] [--remeasure]
+      --context also prints the refine prompt context. --remeasure measures the programs of an existing coverage.json
+      again and keeps its rounds (no LLM call): for results lost to a measuring problem. Runs in the same container as run.py with --docker (gcov from the image).
 """
 import argparse, json, os, re, shutil, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
@@ -88,17 +90,39 @@ def worker(a):
 
     stems = {Path(f).stem for f in changed}
     prefixes = a.prefix if isinstance(a.prefix, list) else [a.prefix]
+    unity_hits = {}
+
+    def unity_includes_change(orig):
+        """duckdb compiles each source directory as one unity file: CMake writes <dir>/ub_<target>.cpp, a list of
+        #include "<relative path>.cpp" lines, and compiles it to <dir>/CMakeFiles/<target>.dir/ub_<target>.cpp.o.
+        True when that ub file includes a changed file (gcov then reports the changed file's lines from it)."""
+        if orig not in unity_hits:
+            ub = Path(orig).parent.parent.parent / Path(orig).name[:-len(".gcda")]
+            hit = False
+            try:
+                for line in ub.read_text(errors="replace").splitlines():
+                    m = re.match(r'\s*#include\s+"([^"]+)"', line)
+                    if m:
+                        path = os.path.normpath(os.path.join(str(ub.parent), m[1]))
+                        rel = next((path[len(p):] for p in prefixes if path.startswith(p)), None)
+                        hit = hit or rel in changed
+            except OSError:
+                pass
+            unity_hits[orig] = hit
+        return unity_hits[orig]
 
     def gcda_files(td):
-        """.gcda files to read: next to the test (header-only) or, with GCOV_PREFIX, under <td>/gcda: the test's own and
-        the library objects compiled from a file named like a changed file. Each gets its .gcno copied next to it."""
+        """.gcda files to read: next to the test (header-only) or, with GCOV_PREFIX, under <td>/gcda: the test's own,
+        the library objects compiled from a file named like a changed file, and the unity objects (ub_*.cpp, duckdb)
+        that include a changed file. Each gets its .gcno copied next to it."""
         if not a.gcov_prefix:
             return list(Path(td).glob("*.gcda"))
         root, out = Path(td) / "gcda", []
         for g in root.rglob("*.gcda"):
             orig = "/" + str(g.relative_to(root))
             own = orig.startswith(str(td) + "/")
-            if not own and g.name.split(".")[0] not in stems:
+            if not own and g.name.split(".")[0] not in stems and not (
+                    g.name.startswith("ub_") and unity_includes_change(orig)):
                 continue
             note = Path(orig[:-len(".gcda")] + ".gcno")
             if note.is_file():
@@ -111,7 +135,8 @@ def worker(a):
             exe = Path(td) / "t"
             ok, err, _ = _compile(Path(a.tests) / name, exe, a.flag, a.std, a.compile_timeout, extra=["--coverage"],
                                   link=a.link_flag)
-            res = {"compiled": ok, "exit": None, "timeout": False, "covered": {}, "uncovered": {}, "gcda": 0, "gcov_files": 0}
+            res = {"compiled": ok, "exit": None, "timeout": False, "covered": {}, "uncovered": {}, "gcda": 0, "gcov_files": 0,
+                   "compile_error": "" if ok else err[:2000]}
             if ok:
                 run_env = {"GCOV_PREFIX": str(Path(td) / "gcda"), "GCOV_PREFIX_STRIP": "0"} if a.gcov_prefix else None
                 r = _run_once(exe, td, a.timeout, run_env)
@@ -138,11 +163,24 @@ def worker(a):
                                     (cov if ln["count"] > 0 else unc).setdefault(rel, set()).add(n)
                 res["covered"] = {f: sorted(v) for f, v in cov.items()}
                 res["uncovered"] = {f: sorted(v - cov.get(f, set())) for f, v in unc.items()}
-            print(f"[cov] {name}: " + (f"compile FAILED" if not ok else
+            first = next((l.strip() for l in err.splitlines() if "error" in l.lower()), err.strip()[-300:]) if not ok else ""
+            print(f"[cov] {name}: " + (f"compile FAILED: {first[:300]}" if not ok else
                   f"{sum(map(len, res['covered'].values()))} changed lines covered"), file=sys.stderr, flush=True)
             return name, res
     with ThreadPoolExecutor(a.jobs) as ex:
-        json.dump(dict(ex.map(one, a.names)), sys.stdout)
+        out = dict(ex.map(one, a.names))
+    # A compile that fails without printing anything was killed, in practice by the container's memory limit when
+    # several big --coverage compiles (duckdb: 3 GB, 4 at a time) run at once. Retry those one at a time; one still
+    # killed alone is marked, so it is not mistaken for a program that does not compile.
+    killed = [n for n, r in out.items() if not r["compiled"] and not r["compile_error"].strip()]
+    if killed:
+        print(f"[cov] {len(killed)} compile(s) died without an error message (out of memory?); retrying them one at a "
+              f"time", file=sys.stderr, flush=True)
+        for n in killed:
+            out[n] = one(n)[1]
+            if not out[n]["compiled"] and not out[n]["compile_error"].strip():
+                out[n]["compile_error"] = "compiler killed without an error message, also when compiled alone"
+    json.dump(out, sys.stdout)
 
 
 # ---------------------------------------------------------------- host: measure, aggregate, context, loop
@@ -254,7 +292,38 @@ def loop(env, tests_dir, a, refine=None, rounds=1):
             "docker": a.docker, "wall_seconds": round(time.time() - t0, 1), "changed": changed,
             "summary": counts(union), "union": union, "history": history,
             "per_test": {n: {"compiled": t["compiled"], "exit": t["exit"], "timeout": t["timeout"],
-                             "covered": sum(map(len, t["covered"].values()))} for n, t in per_test.items()}}
+                             "covered": sum(map(len, t["covered"].values())),
+                             **({"compile_error": t["compile_error"][:500]} if t.get("compile_error") else {})}
+                         for n, t in per_test.items()}}
+
+
+def remeasure(env, tests_dir, a, old):
+    """Measure again the programs an earlier coverage.json measured (no LLM call, no new programs) and rebuild its
+    history the same way: round 0 = the programs measured before the coverage loop, round r adds that round's
+    "added" programs. For results lost to a measuring problem (e.g. compiles killed by the memory limit)."""
+    from env import load_cfg
+    repo = ROOT / "repos" / env.target
+    changed = changed_lines(repo, env.parent, env.merge, load_cfg(env.target).get("coverage_paths") or env.include_dirs)
+    names = list(old.get("per_test", {}))
+    t0 = time.time()
+    per_test = measure(env, tests_dir, names, changed, a) if (changed and names) else {}
+    rounds = [h.get("added", []) for h in old.get("history", [])[1:]]
+    later = {n for added in rounds for n in added}
+    cur = {n: per_test[n] for n in names if n not in later and n in per_test}
+    union = aggregate(env, changed, cur)
+    history = [{"round": 0, "tests": len([n for n in names if n not in later]), **counts(union)}]
+    for r, added in enumerate(rounds, 1):
+        cur.update({n: per_test[n] for n in added if n in per_test})
+        union = aggregate(env, changed, cur)
+        history.append({"round": r, "tests": history[-1]["tests"] + len(added),
+                        "added": added, **counts(union)})
+    return {"target": env.target, "pr": env.pr, "parent": env.parent, "merge": env.merge, "std": a.std,
+            "docker": a.docker, "wall_seconds": round(time.time() - t0, 1), "changed": changed,
+            "summary": counts(union), "union": union, "history": history, "remeasured": True,
+            "per_test": {n: {"compiled": t["compiled"], "exit": t["exit"], "timeout": t["timeout"],
+                             "covered": sum(map(len, t["covered"].values())),
+                             **({"compile_error": t["compile_error"][:500]} if t.get("compile_error") else {})}
+                         for n, t in per_test.items()}}
 
 
 def default_std(target, pr):
@@ -280,6 +349,8 @@ def main():
     ap.add_argument("--variant", choices=["main", "baseline"], default="main",
                     help="baseline: data/<t>/baseline/<pr> (the basic pipeline); ignored with --tests-dir")
     ap.add_argument("--context", action="store_true", help="print the refine prompt context")
+    ap.add_argument("--remeasure", action="store_true",
+                    help="measure again the programs in the existing coverage.json and keep its rounds (no LLM call)")
     ap.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--tag", default="", help=argparse.SUPPRESS)
     ap.add_argument("--flag", action="append", default=[], help=argparse.SUPPRESS)
@@ -299,7 +370,13 @@ def main():
     env = prepare(a.target, a.pr, a.merge, a.parent, a.docker, coverage=True)
     key = str(env.pr) if env.pr else env.merge[:12]
     tests_dir = Path(a.tests_dir or ROOT / "data" / a.target / ("tests" if a.variant == "main" else a.variant) / key).resolve()
-    rep = loop(env, tests_dir, a)
+    if a.remeasure:
+        prev = tests_dir / "coverage.json"
+        if not prev.is_file():
+            die(f"--remeasure: {prev} is missing")
+        rep = remeasure(env, tests_dir, a, json.loads(prev.read_text()))
+    else:
+        rep = loop(env, tests_dir, a)
     (tests_dir / "coverage.json").write_text(json.dumps(rep, indent=2) + "\n")
     s = rep["summary"]
     print(f"{a.target} {key}: changed lines in {', '.join(rep['changed']) or '(none)'} "

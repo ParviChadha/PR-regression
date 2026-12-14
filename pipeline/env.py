@@ -13,7 +13,7 @@ build_mode in targets/<t>/target.toml:
                built with coverage instrumentation in a tree of its own (/build/cov-src -> /build/cov) and its library
                copied to <export>/lib-cov/. The .gcno notes stay in /build/cov, which holds the last commit built
                there (/build/cov/.prh-commit), so the coverage build is redone whenever another commit was built in
-               between; it is incremental and shares ccache. (QuantLib; not set up for duckdb, whose build is too slow.)
+               between; it is incremental and shares ccache. (QuantLib, and duckdb since 2026-12-13.)
 
 Commits are exported with `git archive`, so the upstream clone in repos/<t> is only read, never written.
 Exports are idempotent: an export with a .prh-ok marker is reused; a partial one is redone. A built library has a

@@ -12,7 +12,7 @@ where it stopped (LLM responses are also cached by request, so an interrupted st
   refine    done when coverage.json exists. Measures changed-line coverage of the generated programs and makes ONE more
             request for programs aimed at the lines nobody reached (no request if everything measurable is covered).
             Without it a PR whose programs never reach the change looks like "no difference"; #6078's did. Skipped for
-            cmake targets without `coverage_cmake_args` (no coverage build of the library: duckdb) and with --no-refine.
+            cmake targets without `coverage_cmake_args` (no coverage build of the library) and with --no-refine.
   run       done when results.json covers every *.cpp in the PR folder, with the C++ standard and the source text each
             program ran with (a program regenerated outside batch.py makes it stale)
   fix       done when fix.py has run (manifest "fix") or made repairs, or nothing is left to repair
@@ -199,7 +199,7 @@ def batch(t, rows, args, runner=run_stage, say=print, data_dir=None, log_dir=Non
     out = {"ok": [], "failed": {}, "skipped": {}, "quota_stop": False, "ran": 0}
     variant = variant_of(args)
     redo = [s for s in (args.redo or "").split(",") if s]
-    no_cov = t.get("build_mode") == "cmake" and not t.get("coverage_cmake_args")   # duckdb: no coverage build
+    no_cov = t.get("build_mode") == "cmake" and not t.get("coverage_cmake_args")   # no coverage build of the library
     stages = tuple(st for st in STAGES if st != "refine" or not (args.no_refine or no_cov))
     plan = []
     for r in rows:

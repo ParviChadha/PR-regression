@@ -520,3 +520,27 @@ Date: 2026-11-23. `git clone https://github.com/lballabio/QuantLib.git repos/qua
   PR has something public to call; 0 parse errors; 49/60 PRs get test context (11 have no upstream test using
   the names). #3051 -> Calendar::isBusinessDay, Serbia::Serbia(Market); #3080 -> theta/vanna, context from
   test-suite/bacheliercalculator.cpp.
+
+## duckdb changed-line coverage (2026-12-13)
+- Added `coverage_cmake_args` and `coverage_paths` to targets/duckdb/target.toml, so batch.py now runs the refine stage for duckdb
+  (main: measure + one refine request; baseline: measure only), the same as QuantLib.
+- `CMAKE_BUILD_TYPE=Coverage` (a type duckdb's CMakeLists.txt adds no flags to), so the compile line is exactly
+  `--coverage -O0 -DNDEBUG` (+ FORCE_ASSERT): no -O3, no -g, no -DDEBUG.
+- First try had `DISABLE_UNITY=ON` (one object per .cpp, like QuantLib). On the #27903 merge commit that build failed at
+  1100/1965: sort_strategy.cpp uses TupleDataCollection without including it and only compiles inside its unity file. duckdb
+  only builds with unity on, so it is now explicitly `DISABLE_UNITY=OFF`, and coverage_loop.py also reads a library object
+  `ub_<target>.cpp.gcda` when the generated `<dir>/ub_<target>.cpp` #includes (by relative path) a changed .cpp. gcov reports
+  the included file's lines under its own path. Test: test_coverage_cmake.UnityLibraryCoverage.
+- Checked in the cloud sandbox (cmake 3.28, GCC 13) at the pinned SHA: configure succeeds, 346 units (160 unity), flags as above.
+  NOT checked there: the full coverage build (too slow on 2 cores) and a docker run.
+- Limitation (same as QuantLib): for a changed header, only objects named like the header and the test's own object are read.
+  45 of the 62 duckdb PRs change only .cpp files.
+- 2026-12-14, after the full duckdb rerun: 5 main PRs have coverage n/a (#25570, #27453, #28720, #28760, #28810)
+  because no program compiled when coverage was measured. Coverage runs right after generate/refine, BEFORE fix.py
+  (same for all three libraries). #28760: every program called QueryResult::GetValue, which duckdb does not have, and
+  fix.py's repairs repeated it; only round-5 repairs (gen_71-85, made after coverage) compile, and they reach 8 of the
+  8 measurable changed lines. A first guess that 4 parallel compiles ran out of memory was wrong: the "empty compile
+  errors" came from reading a stale coverage.json after `| head` killed the diagnostic run. Kept from that work: the
+  coverage worker saves each compile error and retries a compile that fails without any message one at a time;
+  `coverage_loop.py --remeasure` measures an existing coverage.json's programs again (no LLM call);
+  scripts/lost_coverage.py lists programs that compiled in the run stage but not for coverage (duckdb: none).
