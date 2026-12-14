@@ -1,89 +1,90 @@
 # Report: duckdb
 
-62 PR(s) checked, 1224 programs generated, 1224 in use (920 repaired by fix.py; 0 invented library #includes corrected before compiling). Numbers come only from the files on disk; see the module docstring of pipeline/report.py for each definition.
+62 PR(s) checked, 1474 programs generated, 1474 in use (1309 repaired by fix.py; 7 invented library #includes corrected before compiling). Numbers come only from the files on disk; see the module docstring of pipeline/report.py for each definition.
 
 ## Summary
 
 | Measure | Value |
 |---|---|
 | PRs checked | 62 |
-| Compile success, as generated (new / both versions) | 36.4% / 35.7% |
-| Compile success, after fix.py (new / both versions) | 84.2% / 83.6% |
-| Deterministic on both versions | 1015 of 1023 compiled-on-both programs (99.2%) |
-| PRs with at least one behavioral difference | 12 of 62 (19.4%) |
-| Differences by verdict (clusters / programs) | intended 61 / 81, unintended 0 / 0, unclear 1 / 1 |
+| Compile success, as generated (new / both versions) | 36.5% / 35.9% |
+| Compile success, after fix.py (new / both versions) | 91.1% / 90.6% |
+| Deterministic on both versions | 1318 of 1335 compiled-on-both programs (98.7%) |
+| PRs with at least one behavioral difference | 16 of 62 (25.8%) |
+| Differences by verdict (clusters / programs) | intended 74 / 99, unintended 0 / 0, unclear 2 / 2 |
 | Regression candidates | 0 of 62 classified: none |
-| Changed-line coverage measured | 0 of 62 PRs; at least 80% reached for 0 |
-| Clean results that are INCONCLUSIVE (coverage missing or low) | 62: #25570, #27289, #27453, #27903, #27979, #28465, #28493, #28515, #28563, #28645, #28646, #28653, #28654, #28669, #28672, #28681, #28682, #28687, #28692, #28695, #28696, #28698, #28706, #28715, #28716, #28717, #28718, #28720, #28737, #28739, #28740, #28741, #28742, #28748, #28751, #28752, #28760, #28768, #28779, #28788, #28791, #28795, #28798, #28802, #28803, #28804, #28810, #28813, #28820, #28862, #28879, #28881, #28882, #28885, #28887, #28890, #28904, #28920, #28930, #28954, #28957, #28968 |
-| LLM calls (estimated) | 162 total, 2.6 per PR |
-| Wall time of the run.py stage | 2594.0 s |
+| Changed-line coverage measured | 62 of 62 PRs; at least 80% reached for 21 |
+| Clean results that are INCONCLUSIVE (coverage missing or low) | 28: #27289, #27903, #28465, #28515, #28646, #28653, #28654, #28669, #28682, #28687, #28706, #28715, #28739, #28742, #28751, #28795, #28804, #28862, #28879, #28881, #28885, #28887, #28904, #28920, #28930, #28954, #28957, #28968 |
+| Changed-line coverage before / after the loop (mean over 49 PRs) | 49.1% / 53.5% |
+| LLM calls (estimated) | 270 total, 4.4 per PR |
+| Wall time of the run.py stage | 8130.9 s |
 
 ## Per PR
 
 | PR | Programs (in use) | Compile new / both | Status counts | Differing | Verdict | Coverage | Calls |
 |---|---|---|---|---|---|---|---|
-| #25570 | 20 (20) | 0/20 / 0/20 | invalid 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #27289 | 20 (20) | 20/20 / 20/20 | output_diff 19, same 1 | 19 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 2 |
-| #27453 | 20 (20) | 0/20 / 0/20 | invalid 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #27903 | 20 (20) | 20/20 / 20/20 | output_diff 16, same 4 | 16 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 4 |
-| #27979 | 20 (20) | 15/20 / 15/20 | invalid 5, same 15 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28465 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28493 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 2 |
-| #28515 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 1 |
-| #28563 | 20 (20) | 20/20 / 20/20 | output_diff 5, same 15 | 5 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 4 |
-| #28645 | 20 (20) | 20/20 / 20/20 | output_diff 1, same 19 | 1 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28646 | 20 (20) | 20/20 / 20/20 | flaky 2, same 18 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 1 |
-| #28653 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28654 | 20 (20) | 19/20 / 19/20 | invalid 1, same 19 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28669 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 1 |
-| #28672 | 20 (20) | 20/20 / 20/20 | output_diff 8, same 12 | 8 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 4 |
-| #28681 | 20 (20) | 14/20 / 14/20 | invalid 6, output_diff 2, same 12 | 2 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 4 |
-| #28682 | 20 (20) | 20/20 / 20/20 | invalid 1, same 19 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28687 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 1 |
-| #28692 | 20 (20) | 20/20 / 20/20 | output_diff 9, same 11 | 9 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 4 |
-| #28695 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 1 |
-| #28696 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 1 |
-| #28698 | 20 (20) | 20/20 / 20/20 | flaky 1, output_diff 2, same 17 | 2 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 4 |
-| #28706 | 20 (20) | 4/20 / 4/20 | invalid 16, same 4 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28715 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28716 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28717 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28718 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 1 |
-| #28720 | 20 (20) | 0/20 / 0/20 | invalid 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28737 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28739 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 1 |
-| #28740 | 20 (20) | 0/20 / 0/20 | invalid 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28741 | 20 (20) | 20/20 / 20/20 | flaky 2, same 18 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 2 |
-| #28742 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 1 |
-| #28748 | 20 (20) | 19/20 / 19/20 | invalid 1, same 19 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28751 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28752 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 2 |
-| #28760 | 20 (20) | 0/20 / 0/20 | invalid 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28768 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28779 | 20 (20) | 2/20 / 2/20 | invalid 18, same 2 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28788 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 2 |
-| #28791 | 20 (20) | 20/20 / 20/20 | output_diff 1, same 19 | 1 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 4 |
-| #28795 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28798 | 20 (20) | 20/20 / 20/20 | output_diff 4, same 16 | 4 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 4 |
-| #28802 | 20 (20) | 20/20 / 20/20 | flaky 2, output_diff 11, same 7 | 11 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28803 | 4 (4) | 4/4 / 4/4 | same 4 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 2 |
-| #28804 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28810 | 20 (20) | 0/20 / 0/20 | invalid 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28813 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28820 | 20 (20) | 5/20 / 5/20 | invalid 15, same 5 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28862 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 1 |
-| #28879 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 1 |
-| #28881 | 20 (20) | 15/20 / 15/20 | invalid 5, same 15 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28882 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 2 |
-| #28885 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28887 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28890 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 1 |
-| #28904 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 1 |
-| #28920 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28930 | 20 (20) | 19/20 / 19/20 | invalid 1, same 19 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28954 | 20 (20) | 19/20 / 11/20 | compile_diff 8, invalid 1, same 11 | 8 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 4 |
-| #28957 | 20 (20) | 16/20 / 16/20 | invalid 4, same 16 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
-| #28968 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged, INCONCLUSIVE: coverage not measured | n/a | 3 |
+| #25570 | 25 (25) | 15/25 / 15/25 | invalid 10, same 15 | 0 | no regression flagged (no measurable changed lines) | n/a | 6 |
+| #27289 | 25 (25) | 25/25 / 25/25 | output_diff 24, same 1 | 24 | no regression flagged, INCONCLUSIVE: only 40% of changed lines reached | 40% of 62 lines | 3 |
+| #27453 | 25 (25) | 0/25 / 0/25 | invalid 25 | 0 | no regression flagged (no measurable changed lines) | n/a | 6 |
+| #27903 | 25 (25) | 25/25 / 25/25 | output_diff 21, same 4 | 21 | no regression flagged, INCONCLUSIVE: only 65% of changed lines reached | 65% of 80 lines | 6 |
+| #27979 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged (no measurable changed lines) | n/a | 4 |
+| #28465 | 25 (25) | 25/25 / 25/25 | same 25 | 0 | no regression flagged, INCONCLUSIVE: only 58% of changed lines reached | 58% of 59 lines | 5 |
+| #28493 | 25 (25) | 25/25 / 25/25 | same 25 | 0 | no regression flagged | 80% of 10 lines | 3 |
+| #28515 | 25 (25) | 25/25 / 25/25 | same 25 | 0 | no regression flagged, INCONCLUSIVE: only 0% of changed lines reached | 0% of 14 lines | 3 |
+| #28563 | 20 (20) | 20/20 / 20/20 | output_diff 5, same 15 | 5 | no regression flagged | 100% of 3 lines | 4 |
+| #28645 | 20 (20) | 20/20 / 20/20 | output_diff 1, same 19 | 1 | no regression flagged | 100% of 2 lines | 3 |
+| #28646 | 25 (25) | 25/25 / 25/25 | flaky 2, same 23 | 0 | no regression flagged, INCONCLUSIVE: only 67% of changed lines reached | 67% of 42 lines | 2 |
+| #28653 | 25 (25) | 25/25 / 25/25 | same 25 | 0 | no regression flagged, INCONCLUSIVE: only 0% of changed lines reached | 0% of 16 lines | 5 |
+| #28654 | 25 (25) | 25/25 / 25/25 | flaky 1, same 24 | 0 | no regression flagged, INCONCLUSIVE: only 0% of changed lines reached | 0% of 4 lines | 5 |
+| #28669 | 25 (25) | 25/25 / 25/25 | same 25 | 0 | no regression flagged, INCONCLUSIVE: only 0% of changed lines reached | 0% of 15 lines | 3 |
+| #28672 | 20 (20) | 20/20 / 20/20 | output_diff 8, same 12 | 8 | no regression flagged | 100% of 8 lines | 4 |
+| #28681 | 25 (25) | 25/25 / 25/25 | output_diff 4, same 21 | 4 | no regression flagged | 100% of 14 lines | 7 |
+| #28682 | 25 (25) | 25/25 / 25/25 | invalid 1, same 24 | 0 | no regression flagged, INCONCLUSIVE: only 75% of changed lines reached | 75% of 4 lines | 4 |
+| #28687 | 25 (25) | 25/25 / 25/25 | same 25 | 0 | no regression flagged, INCONCLUSIVE: only 0% of changed lines reached | 0% of 6 lines | 3 |
+| #28692 | 20 (20) | 20/20 / 20/20 | output_diff 9, same 11 | 9 | no regression flagged | 100% of 4 lines | 4 |
+| #28695 | 25 (25) | 25/25 / 25/25 | flaky 1, invalid 2, same 22 | 0 | no regression flagged (no measurable changed lines) | n/a | 3 |
+| #28696 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged | 100% of 2 lines | 1 |
+| #28698 | 20 (20) | 20/20 / 20/20 | flaky 1, output_diff 2, same 17 | 2 | no regression flagged (no measurable changed lines) | n/a | 4 |
+| #28706 | 25 (25) | 4/25 / 4/25 | invalid 21, same 4 | 0 | no regression flagged, INCONCLUSIVE: only 12% of changed lines reached | 12% of 34 lines | 6 |
+| #28715 | 25 (25) | 25/25 / 25/25 | output_diff 1, same 24 | 1 | no regression flagged, INCONCLUSIVE: only 50% of changed lines reached | 50% of 2 lines | 6 |
+| #28716 | 25 (25) | 24/25 / 24/25 | invalid 1, same 24 | 0 | no regression flagged | 90% of 21 lines | 6 |
+| #28717 | 25 (25) | 25/25 / 25/25 | same 25 | 0 | no regression flagged | 97% of 35 lines | 4 |
+| #28718 | 25 (25) | 25/25 / 25/25 | same 25 | 0 | no regression flagged | 93% of 69 lines | 3 |
+| #28720 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged (no measurable changed lines) | n/a | 5 |
+| #28737 | 25 (25) | 20/25 / 20/25 | invalid 5, same 20 | 0 | no regression flagged (no measurable changed lines) | n/a | 6 |
+| #28739 | 25 (25) | 25/25 / 25/25 | same 25 | 0 | no regression flagged, INCONCLUSIVE: only 0% of changed lines reached | 0% of 5 lines | 3 |
+| #28740 | 25 (25) | 4/25 / 4/25 | invalid 21, same 4 | 0 | no regression flagged (no measurable changed lines) | n/a | 6 |
+| #28741 | 25 (25) | 25/25 / 25/25 | flaky 2, same 23 | 0 | no regression flagged (no measurable changed lines) | n/a | 4 |
+| #28742 | 25 (25) | 25/25 / 25/25 | same 25 | 0 | no regression flagged, INCONCLUSIVE: only 30% of changed lines reached | 30% of 10 lines | 2 |
+| #28748 | 25 (25) | 25/25 / 25/25 | same 25 | 0 | no regression flagged | 91% of 43 lines | 6 |
+| #28751 | 25 (25) | 25/25 / 25/25 | same 25 | 0 | no regression flagged, INCONCLUSIVE: only 50% of changed lines reached | 50% of 2 lines | 5 |
+| #28752 | 25 (25) | 25/25 / 25/25 | flaky 2, same 23 | 0 | no regression flagged | 100% of 11 lines | 4 |
+| #28760 | 25 (25) | 15/25 / 15/25 | invalid 10, same 15 | 0 | no regression flagged (no measurable changed lines) | n/a | 6 |
+| #28768 | 25 (25) | 25/25 / 25/25 | same 25 | 0 | no regression flagged | 88% of 17 lines | 4 |
+| #28779 | 25 (25) | 25/25 / 25/25 | same 25 | 0 | no regression flagged | 100% of 22 lines | 6 |
+| #28788 | 25 (25) | 23/25 / 23/25 | compile_diff 1, flaky 2, invalid 1, same 21 | 1 | no regression flagged | 100% of 4 lines | 6 |
+| #28791 | 20 (20) | 20/20 / 20/20 | output_diff 1, same 19 | 1 | no regression flagged | 100% of 1 lines | 4 |
+| #28795 | 25 (25) | 25/25 / 25/25 | same 25 | 0 | no regression flagged, INCONCLUSIVE: only 76% of changed lines reached | 76% of 211 lines | 5 |
+| #28798 | 20 (20) | 20/20 / 20/20 | output_diff 4, same 16 | 4 | no regression flagged | 100% of 6 lines | 4 |
+| #28802 | 20 (20) | 20/20 / 20/20 | invalid 2, output_diff 11, same 7 | 11 | no regression flagged (no measurable changed lines) | n/a | 3 |
+| #28803 | 9 (9) | 9/9 / 9/9 | same 9 | 0 | no regression flagged | 100% of 4 lines | 4 |
+| #28804 | 25 (25) | 25/25 / 25/25 | same 25 | 0 | no regression flagged, INCONCLUSIVE: only 0% of changed lines reached | 0% of 4 lines | 5 |
+| #28810 | 25 (25) | 0/25 / 0/25 | invalid 25 | 0 | no regression flagged (no measurable changed lines) | n/a | 4 |
+| #28813 | 25 (25) | 25/25 / 25/25 | same 25 | 0 | no regression flagged | 93% of 43 lines | 5 |
+| #28820 | 25 (25) | 23/25 / 23/25 | invalid 2, output_diff 4, same 19 | 4 | no regression flagged (no measurable changed lines) | n/a | 7 |
+| #28862 | 25 (25) | 25/25 / 25/25 | same 25 | 0 | no regression flagged, INCONCLUSIVE: only 6% of changed lines reached | 6% of 36 lines | 2 |
+| #28879 | 25 (25) | 25/25 / 25/25 | same 25 | 0 | no regression flagged, INCONCLUSIVE: only 0% of changed lines reached | 0% of 123 lines | 3 |
+| #28881 | 25 (25) | 20/25 / 20/25 | invalid 5, same 20 | 0 | no regression flagged, INCONCLUSIVE: only 0% of changed lines reached | 0% of 4 lines | 6 |
+| #28882 | 25 (25) | 25/25 / 25/25 | output_diff 4, same 21 | 4 | no regression flagged | 100% of 1 lines | 4 |
+| #28885 | 25 (25) | 25/25 / 25/25 | same 25 | 0 | no regression flagged, INCONCLUSIVE: only 0% of changed lines reached | 0% of 2 lines | 5 |
+| #28887 | 25 (25) | 25/25 / 25/25 | same 25 | 0 | no regression flagged, INCONCLUSIVE: only 0% of changed lines reached | 0% of 1 lines | 4 |
+| #28890 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged | 100% of 14 lines | 1 |
+| #28904 | 25 (25) | 25/25 / 25/25 | same 25 | 0 | no regression flagged, INCONCLUSIVE: only 0% of changed lines reached | 0% of 2 lines | 2 |
+| #28920 | 25 (25) | 25/25 / 25/25 | same 25 | 0 | no regression flagged, INCONCLUSIVE: only 0% of changed lines reached | 0% of 9 lines | 4 |
+| #28930 | 25 (25) | 25/25 / 25/25 | same 25 | 0 | no regression flagged, INCONCLUSIVE: only 0% of changed lines reached | 0% of 9 lines | 5 |
+| #28954 | 25 (25) | 21/25 / 13/25 | compile_diff 9, invalid 3, same 13 | 9 | no regression flagged, INCONCLUSIVE: only 60% of changed lines reached | 60% of 35 lines | 7 |
+| #28957 | 25 (25) | 25/25 / 25/25 | same 25 | 0 | no regression flagged, INCONCLUSIVE: only 0% of changed lines reached | 0% of 127 lines | 5 |
+| #28968 | 25 (25) | 25/25 / 25/25 | flaky 1, same 24 | 0 | no regression flagged, INCONCLUSIVE: only 0% of changed lines reached | 0% of 51 lines | 5 |
 
 ## PR #25570: clusters
 
@@ -94,18 +95,18 @@
 
 | Cluster | Programs | Verdict | Reason |
 |---|---|---|---|
-| C1 output_diff | 4 | intended (high) | The PR adds the functions add_grammar_extension and remove_grammar_extension as well as the active column to duckdb_grammar_extensions. |
-| C2 output_diff | 1 | intended (high) | The active column on duckdb_grammar_extensions is explicitly added by the PR description. |
-| C3 output_diff | 1 | intended (high) | The PR introduces add_grammar_extension which checks whether a grammar extension exists and throws an Invalid Input Error if not. |
-| C4 output_diff | 1 | intended (high) | The PR introduces remove_grammar_extension which checks whether a grammar extension exists and throws an Invalid Input Error if not. |
-| C5 output_diff | 1 | intended (high) | The PR introduces input validation for add_grammar_extension to check if the argument is null. |
-| C6 output_diff | 1 | intended (high) | The PR introduces input validation for remove_grammar_extension to check if the argument is null. |
-| C7 output_diff | 1 | intended (high) | The PR adds add_grammar_extension, which handles adding active grammar extensions. |
-| C8 output_diff | 1 | intended (high) | The PR adds remove_grammar_extension and add_grammar_extension. |
-| C9 output_diff | 1 | intended (high) | The PR's add_grammar_extension function goes through ActiveGrammarExtensionsSetting::SetLocal, respecting locked configurations. |
-| C10 output_diff | 1 | intended (high) | The PR's remove_grammar_extension function goes through ActiveGrammarExtensionsSetting::SetLocal, respecting locked configurations. |
-| C11 output_diff | 1 | intended (high) | The active column is added to duckdb_grammar_extensions as stated in the PR description. |
-| C12 output_diff | 1 | intended (high) | Filtering by the newly added active column is now valid. |
+| C1 output_diff | 4 | intended (high) | The PR adds the `add_grammar_extension` and `remove_grammar_extension` table functions and the `active` column to `duckdb_grammar_extensions()`, making these commands available instead of throwing unknown function/column errors. |
+| C2 output_diff | 2 | intended (high) | The PR adds an `active` boolean column to `duckdb_grammar_extensions()`, which allows querying it successfully. |
+| C3 output_diff | 1 | intended (high) | The PR introduces `add_grammar_extension` and validates non-existent extension names with a helpful Invalid Input Error. |
+| C4 output_diff | 1 | intended (high) | The PR introduces `remove_grammar_extension` and validates non-existent extension names with an Invalid Input Error. |
+| C5 output_diff | 1 | intended (high) | The PR introduces `add_grammar_extension` which validates that inputs cannot be NULL. |
+| C6 output_diff | 1 | intended (high) | The PR introduces `remove_grammar_extension` which validates that inputs cannot be NULL. |
+| C7 output_diff | 1 | intended (high) | The PR implements `add_grammar_extension` as part of managing grammar extensions. |
+| C8 output_diff | 1 | intended (high) | The PR implements `remove_grammar_extension` and `add_grammar_extension` to manage grammar extensions. |
+| C9 output_diff | 1 | intended (high) | The PR routes `add_grammar_extension` through `ActiveGrammarExtensionsSetting::SetLocal`, which correctly respects locked configurations. |
+| C10 output_diff | 1 | intended (high) | The PR routes `remove_grammar_extension` through `ActiveGrammarExtensionsSetting::SetLocal`, which correctly respects locked configurations. |
+| C11 output_diff | 1 | intended (high) | The PR adds the `active` column to `duckdb_grammar_extensions()`, allowing it to be selected without binder errors. |
+| C12 output_diff | 1 | intended (high) | The PR introduces the `active` column in `duckdb_grammar_extensions()`, making filtering by `active` valid. |
 
 ## PR #27453: clusters
 
@@ -116,15 +117,17 @@
 
 | Cluster | Programs | Verdict | Reason |
 |---|---|---|---|
-| C1 output_diff | 4 | intended (high) | The PR explicitly adds native avg and approx_quantile overloads for TIMESTAMP_NS, preserving nanosecond precision instead of casting to TIMESTAMP. |
-| C2 output_diff | 3 | intended (high) | The PR fixes issue #27867 by adding avg overloads for TIME_NS, which previously failed with a binder error. |
-| C3 output_diff | 3 | intended (high) | The PR adds native avg overloads for TIMESTAMPTZ_NS as requested in issue #27867, replacing previous binder errors. |
-| C4 output_diff | 1 | intended (high) | SUMMARIZE over TIMESTAMP_NS now successfully computes native averages and quantiles without truncation, as described in the PR. |
-| C5 output_diff | 1 | intended (high) | The PR registers TIME_NS for approx_quantile to support SUMMARIZE, fixing the previous binder error. |
-| C6 output_diff | 1 | intended (high) | The PR registers TIMESTAMPTZ_NS for approx_quantile, enabling quantile calculations for this type. |
-| C7 output_diff | 1 | intended (high) | GROUP BY queries with avg(TIME_NS) now bind and execute successfully using the new nanosecond overloads. |
-| C8 output_diff | 1 | intended (high) | GROUP BY queries with avg(TIMESTAMP_NS) return TIMESTAMP_NS with full nanosecond precision instead of falling back to TIMESTAMP. |
-| C9 output_diff | 1 | intended (high) | SUMMARIZE over multiple nanosecond temporal types now correctly executes and computes summary statistics using the added overloads. |
+| C1 output_diff | 6 | intended (high) | The PR intended to add native avg() and approx_quantile() overloads for TIMESTAMP_NS preserving nanosecond precision instead of truncating via implicit cast. |
+| C2 output_diff | 3 | intended (high) | The PR specifically adds native avg() overloads for TIME_NS, making previously failing queries succeed. |
+| C3 output_diff | 3 | intended (high) | The PR specifically adds native avg() overloads for TIMESTAMPTZ_NS, directly fixing issue #27867. |
+| C4 output_diff | 2 | intended (high) | Grouped average over TIMESTAMP_NS now correctly retains TIMESTAMP_NS precision and type instead of falling back to truncated TIMESTAMP. |
+| C5 output_diff | 1 | intended (high) | SUMMARIZE over TIMESTAMP_NS now computes average without truncating nanoseconds to microseconds. |
+| C6 output_diff | 1 | intended (high) | The PR registers TIME_NS for approximate quantiles, fixing the previous binder error. |
+| C7 output_diff | 1 | intended (high) | The PR registers TIMESTAMPTZ_NS for approximate quantiles, fixing the previous binder error. |
+| C8 output_diff | 1 | intended (high) | Grouped average over TIME_NS is now supported thanks to the newly added overloads. |
+| C9 output_diff | 1 | intended (high) | SUMMARIZE over nanosecond temporal types now correctly resolves avg() and approx_quantile() without binder errors. |
+| C10 output_diff | 1 | intended (high) | The PR adds the requested avg() function overload for TIME_NS types. |
+| C11 output_diff | 1 | intended (high) | The PR fixes issue #27867 by allowing avg() over TIMESTAMPTZ_NS columns. |
 
 ## PR #27979: clusters
 
@@ -198,8 +201,10 @@
 
 | Cluster | Programs | Verdict | Reason |
 |---|---|---|---|
-| C1 output_diff | 1 | intended (high) | The PR aims to normalize the VARIANT type so equality matches between types constructed via LogicalTypeId::VARIANT and LogicalType::VARIANT(). |
-| C2 output_diff | 1 | intended (high) | The PR fixes VARIANT type normalization so that different ways of constructing a VARIANT type compare equal, which is directly stated in the PR description. |
+| C1 output_diff | 1 | intended (high) | The PR ensures that creating a VARIANT type via LogicalTypeId::VARIANT and LogicalType::VARIANT() both populate the type info, making them compare as equal. |
+| C2 output_diff | 1 | intended (high) | Building on cluster C1, different ways of constructing a VARIANT type now correctly produce identical instances that compare equal. |
+| C3 output_diff | 1 | intended (high) | The direct goal of the PR is to fix function metadata lookup for functions taking VARIANT parameters so their description and examples are no longer lost. |
+| C4 output_diff | 1 | intended (high) | Correctly populating function categories for variant-related functions in duckdb_functions() is part of fixing the VARIANT type normalization. |
 
 ## PR #28682: clusters
 
@@ -249,6 +254,7 @@
 
 | Cluster | Programs | Verdict | Reason |
 |---|---|---|---|
+| C1 output_diff | 1 | intended (high) | The PR intentionally prevents cheap expressions like comparisons (val = 1, val = 2) from being moved below joins when their inputs are still needed by other expressions, exactly as shown in this plan difference. |
 
 ## PR #28716: clusters
 
@@ -329,6 +335,7 @@
 
 | Cluster | Programs | Verdict | Reason |
 |---|---|---|---|
+| C1 compile_diff [both] | 1 | intended (high) | The PR specifically makes TableCatalogEntry::GetConstraints virtual so that subclasses can override it to lazily load constraints, which compiles successfully on the new version. |
 
 ## PR #28791: clusters
 
@@ -354,17 +361,17 @@
 
 | Cluster | Programs | Verdict | Reason |
 |---|---|---|---|
-| C1 output_diff | 1 | intended (high) | Views created via the Relation API now correctly show their SQL definition instead of returning an empty string, as stated in the PR description. |
-| C2 output_diff | 1 | intended (high) | Views created through the Relation API now render the stored AST as SQL, which populates the previously empty view definition column. |
-| C3 output_diff | 1 | intended (high) | Views created through the Relation API now output the generated SQL definition rather than an empty string. |
-| C4 output_diff | 1 | intended (high) | The PR removes the empty-string check in ViewCatalogEntry::ToSQL(), causing relation-based joined views to correctly report a non-empty SQL definition. |
-| C5 output_diff | 1 | intended (high) | Information schema views now properly reflect the view definition for relation-based views instead of an empty string. |
-| C6 output_diff | 1 | intended (high) | The PR ensures that relation-based views with limit clauses now correctly output their SQL representation. |
-| C7 output_diff | 1 | intended (high) | Ordered views created via the Relation API now correctly return their SQL definition instead of an empty string. |
-| C8 output_diff | 1 | intended (high) | Union views created via the Relation API now correctly expose their generated SQL definition. |
-| C9 output_diff | 1 | intended (high) | Except views created through the Relation API now properly return a non-empty SQL string. |
-| C10 output_diff | 1 | intended (high) | All views created via the Relation API now have a non-empty SQL string in duckdb_views() as intended by removing the empty check. |
-| C11 output_diff | 1 | intended (high) | Views created through the Relation API now correctly render their stored query AST as SQL instead of an empty string. |
+| C1 output_diff | 1 | intended (high) | The PR removes the empty-string check in ViewCatalogEntry::ToSQL() so that views created via the Relation API correctly render their stored AST instead of an empty string, making has_sql true. |
+| C2 output_diff | 1 | intended (high) | Views created via the Relation API now correctly show their rendered SQL definition in duckdb_views() rather than an empty string. |
+| C3 output_diff | 1 | intended (high) | The PR fixes views created through the Relation API to correctly display their stored query AST as SQL definitions in duckdb_views(). |
+| C4 output_diff | 1 | intended (high) | Views created via relation joins now correctly have a non-empty SQL string rendered from their stored AST. |
+| C5 output_diff | 1 | intended (high) | Information schema views now correctly reflect the view definition for relation-created views, as intended by removing the empty-string check. |
+| C6 output_diff | 1 | intended (high) | Views created with limit/offset via the Relation API now correctly render their SQL definition instead of returning an empty string. |
+| C7 output_diff | 1 | intended (high) | Views created with ordering via the Relation API now correctly render their SQL definition instead of returning an empty string. |
+| C8 output_diff | 1 | intended (high) | Views created via union relations now correctly show a non-empty SQL definition. |
+| C9 output_diff | 1 | intended (high) | Views created via except relations now correctly show a non-empty SQL definition. |
+| C10 output_diff | 1 | intended (high) | Relation-created views now correctly return a non-empty SQL definition in duckdb_views(). |
+| C11 output_diff | 1 | intended (high) | The PR explicitly aims to render stored ASTs for relation-created views, resulting in a populated SQL column instead of an empty string. |
 
 ## PR #28803: clusters
 
@@ -390,6 +397,9 @@
 
 | Cluster | Programs | Verdict | Reason |
 |---|---|---|---|
+| C1 output_diff | 2 | intended (high) | The PR explicitly adds 'glue' and 'legacy_parser' to the default extension table so they appear in duckdb_extensions(). |
+| C2 output_diff | 1 | intended (high) | The PR adds both 'glue' and 'legacy_parser' to the default extensions table, so querying them together correctly yields a count of 2. |
+| C3 output_diff | 1 | intended (high) | Adding two new default extensions (which are uninstalled by default) increases the count of uninstalled extensions in duckdb_extensions() by 2. |
 
 ## PR #28862: clusters
 
@@ -410,6 +420,10 @@
 
 | Cluster | Programs | Verdict | Reason |
 |---|---|---|---|
+| C1 output_diff | 1 | intended (high) | The PR marks the first character of a custom newline as requiring quotes, so values containing that character are now correctly quoted. |
+| C2 output_diff | 1 | intended (high) | The PR marks the first character of a custom newline as requiring quotes, so values containing that character are now correctly quoted. |
+| C3 output_diff | 1 | intended (high) | The PR marks the first character of a custom newline as requiring quotes, so values containing that character are now correctly quoted. |
+| C4 output_diff | 1 | intended (high) | The PR marks the first character of a custom newline as requiring quotes, so values containing that character are now correctly quoted. |
 
 ## PR #28885: clusters
 
@@ -445,7 +459,8 @@
 
 | Cluster | Programs | Verdict | Reason |
 |---|---|---|---|
-| C1 compile_diff [old] | 8 | intended (high) | The PR introduces `DecimalHelper<bignum_t>::RescaleState` and overloads for `Rescale`/`TryRescale` taking it, which enables reusing scratch space across wide-decimal casts as stated in the pull request description and diff. |
+| C1 compile_diff [old] | 8 | intended (high) | The PR introduces `DecimalHelper<bignum_t>::RescaleState` and the corresponding `Rescale` overload taking it, which these probe programs test successfully. |
+| C2 compile_diff [both] | 1 | unclear (high) | The test program fails to compile on both versions due to its own incorrect construction of `duckdb::bignum_t`, so it provides no useful signal about library changes. |
 
 ## PR #28957: clusters
 
