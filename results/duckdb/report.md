@@ -19,6 +19,17 @@
 | LLM calls (estimated) | 270 total, 4.4 per PR |
 | Wall time of the run.py stage | 8130.9 s |
 
+## Seeded PRs with a known answer
+
+A small set; recall here is not a general estimate.
+
+| PR | Expected | Pipeline | Match | Note |
+|---|---|---|---|---|
+| #27903 | unintended | no regression flagged | no | intended fix plus two regressions fixed in #28401: avg/approx_quantile of TIMESTAMP_S, TIMESTAMP_MS and DATE no longer widened to TIMESTAMP, infinite TIMESTAMP_NS became finite in approx_quantile |
+| #27289 | intended | no regression flagged | yes | intended new behavior (functions to add, list and remove grammar extensions) |
+
+Recall on seeded regressions: 0/1
+
 ## Per PR
 
 | PR | Programs (in use) | Compile new / both | Status counts | Differing | Verdict | Coverage | Calls |

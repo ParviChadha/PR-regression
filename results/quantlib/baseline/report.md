@@ -19,6 +19,17 @@
 | LLM calls (estimated) | 180 total, 3.0 per PR |
 | Wall time of the run.py stage | 488.2 s |
 
+## Seeded PRs with a known answer
+
+A small set; recall here is not a general estimate.
+
+| PR | Expected | Pipeline | Match | Note |
+|---|---|---|---|---|
+| #3051 | intended | no regression flagged | yes | intended change (Serbia calendar: Easter, Labour Day and Sunday holidays); QuantLib's history names no PR as the cause of a regression |
+| #3080 | intended | no regression flagged | yes | intended change (BachelierCalculator theta and vanna) |
+
+Recall on seeded regressions: n/a
+
 ## Per PR
 
 | PR | Programs (in use) | Compile new / both | Status counts | Differing | Verdict | Coverage | Calls |

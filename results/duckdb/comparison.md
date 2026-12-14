@@ -11,7 +11,7 @@
 | Differences by verdict (clusters) | intended 59, unintended 0, unclear 1 | intended 74, unintended 0, unclear 2 |
 | Regression candidates | 0: none | 0: none |
 | Clean results that are INCONCLUSIVE (coverage missing or low) | 29 | 28 |
-| Seeded regressions found | n/a | n/a |
+| Seeded regressions found | 0/1 | 0/1 |
 | LLM calls per PR (estimated) | 2.7 | 4.4 |
 
 ## Changed-line coverage (48 PRs measured by both)
