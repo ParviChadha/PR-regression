@@ -544,3 +544,14 @@ Date: 2026-11-23. `git clone https://github.com/lballabio/QuantLib.git repos/qua
   coverage worker saves each compile error and retries a compile that fails without any message one at a time;
   `coverage_loop.py --remeasure` measures an existing coverage.json's programs again (no LLM call);
   scripts/lost_coverage.py lists programs that compiled in the run stage but not for coverage (duckdb: none).
+
+## Compile-error comparison fix (2026-12-15)
+- Bug: `run.error_signature` took the first stderr line containing "error" in any case. For QuantLib that is often the include path
+  `.../<commit sha>/./ql/errors.hpp:29,`, which differs between versions, so programs failing the same way on both versions were saved
+  as `compile_diff [both]` instead of `invalid`. Now only lines with `error:` count. Tests: test_generate, test_report.
+- Affected saved programs: QuantLib 207 (main) and 124 (baseline), nlohmann-json 1 (main), duckdb none. None was in a cluster classified
+  unintended, so the regression candidates are unchanged.
+- The experiments were NOT rerun. `data/` is unchanged; `report.py` (`status_of`) counts these programs as invalid, and `results/` was regenerated.
+  PRs with a difference: QuantLib 53 -> 40 of 60 (baseline 40 -> 31), nlohmann-json 42 -> 41 of 122 (on the 59 shared PRs 22 -> 21).
+- Not corrected: cluster counts still include these programs (they were clustered and classified as saved), and fix.py never
+  tried to repair them, so QuantLib's compile success after fix is a little low.

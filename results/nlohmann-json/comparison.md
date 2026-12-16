@@ -7,7 +7,7 @@
 | Programs generated (mean per PR) | 19.9 | 23.2 |
 | Compile success, as generated (new / both) | 69.0% / 65.4% | 78.1% / 73.2% |
 | Compile success, after fix.py (new / both) | 80.0% / 76.4% | 89.2% / 85.2% |
-| PRs with at least one behavioral difference | 14 of 59 | 22 of 59 |
+| PRs with at least one behavioral difference | 14 of 59 | 21 of 59 |
 | Differences by verdict (clusters) | intended 35, unintended 5, unclear 4 | intended 70, unintended 8, unclear 5 |
 | Regression candidates | 2: #4958, #6005 | 3: #4958, #5890, #6005 |
 | Clean results that are INCONCLUSIVE (coverage missing or low) | 15 | 10 |
@@ -56,7 +56,7 @@ Basic -> improved before the loop is the effect of change analysis and test cont
 | #5992 | 100% | 100% -> 100% | 6 | 9 | no regression flagged | no regression flagged |
 | #5996 | 70% | 100% -> 100% | 0 | 0 | no regression flagged, INCONCLUSIVE: only 70% of changed lines reached | no regression flagged |
 | #5998 | 27% | 27% -> 27% | 0 | 0 | no regression flagged, INCONCLUSIVE: only 27% of changed lines reached | no regression flagged, INCONCLUSIVE: only 27% of changed lines reached |
-| #5999 | 20% | 20% -> 100% | 0 | 1 | no regression flagged, INCONCLUSIVE: only 20% of changed lines reached | no regression flagged |
+| #5999 | 20% | 20% -> 100% | 0 | 0 | no regression flagged, INCONCLUSIVE: only 20% of changed lines reached | no regression flagged |
 | #6000 | 57% | 92% -> 100% | 0 | 0 | no regression flagged, INCONCLUSIVE: only 57% of changed lines reached | no regression flagged |
 | #6001 | 50% | 60% -> 70% | 0 | 0 | no regression flagged, INCONCLUSIVE: only 50% of changed lines reached | no regression flagged, INCONCLUSIVE: only 70% of changed lines reached |
 | #6002 | 87% | 100% -> 100% | 3 | 2 | no regression flagged | no regression flagged |

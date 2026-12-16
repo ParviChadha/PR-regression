@@ -1,6 +1,6 @@
 # Report: nlohmann-json
 
-122 PR(s) checked, 2790 programs generated, 2790 in use (745 repaired by fix.py). Numbers come only from the files on disk; see the module docstring of pipeline/report.py for each definition.
+122 PR(s) checked, 2790 programs generated, 2790 in use (745 repaired by fix.py; 0 invented library #includes corrected before compiling). Numbers come only from the files on disk; see the module docstring of pipeline/report.py for each definition.
 
 ## Summary
 
@@ -10,7 +10,7 @@
 | Compile success, as generated (new / both versions) | 81.4% / 77.3% |
 | Compile success, after fix.py (new / both versions) | 91.8% / 89.0% |
 | Deterministic on both versions | 2477 of 2482 compiled-on-both programs (99.8%) |
-| PRs with at least one behavioral difference | 42 of 122 (34.4%) |
+| PRs with at least one behavioral difference | 41 of 122 (33.6%) |
 | Differences by verdict (clusters / programs) | intended 141 / 277, unintended 8 / 58, unclear 13 / 20 |
 | Regression candidates | 3 of 122 classified: #4958, #5890, #6005 |
 | Changed-line coverage measured | 122 of 122 PRs; at least 80% reached for 81 |
@@ -127,7 +127,7 @@ Recall on seeded regressions: 1/1
 | #5992 | 25 (25) | 24/25 / 24/25 | compile_diff 1, output_diff 8, same 16 | 9 | no regression flagged | 100% of 3 lines | 4 |
 | #5996 | 24 (24) | 23/24 / 23/24 | invalid 1, same 23 | 0 | no regression flagged | 100% of 10 lines | 4 |
 | #5998 | 25 (25) | 24/25 / 24/25 | invalid 1, same 24 | 0 | no regression flagged, INCONCLUSIVE: only 27% of changed lines reached | 27% of 11 lines | 4 |
-| #5999 | 25 (25) | 24/25 / 24/25 | compile_diff 1, same 24 | 1 | no regression flagged | 100% of 5 lines | 4 |
+| #5999 | 25 (25) | 24/25 / 24/25 | invalid 1, same 24 | 0 | no regression flagged | 100% of 5 lines | 4 |
 | #6000 | 25 (25) | 25/25 / 25/25 | same 25 | 0 | no regression flagged | 100% of 49 lines | 3 |
 | #6001 | 25 (25) | 23/25 / 23/25 | invalid 2, same 23 | 0 | no regression flagged, INCONCLUSIVE: only 70% of changed lines reached | 70% of 10 lines | 4 |
 | #6002 | 20 (20) | 20/20 / 20/20 | output_diff 2, same 18 | 2 | no regression flagged | 100% of 15 lines | 2 |

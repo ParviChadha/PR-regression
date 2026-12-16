@@ -240,6 +240,15 @@ class RunErrorsTests(unittest.TestCase):
               "runs": [{"timeout": False, "exit": 0, "sha256": "x"}]}
         self.assertEqual(run.classify(res(clean), ok), ("compile_diff", "old"))
 
+    def test_include_path_named_errors_is_not_the_error(self):
+        import run
+        def res(sha):
+            return {"compile_ok": False, "stable": True, "runs": [], "compile_stderr":
+                    f"In file included from /w/{sha}/./ql/errors.hpp:29,\n"
+                    f"/w/{sha}/ql/x.hpp:5:1: error: no matching function for call to \u2018A::A(int)\u2019"}
+        self.assertEqual(run.error_signature(res("e4090768")["compile_stderr"]), "no matching function for call to ''")
+        self.assertEqual(run.classify(res("e4090768"), res("5766fc92")), ("invalid", None))
+
     def test_coverage_refuses_to_report_zeros_when_gcov_produced_nothing(self):
         import coverage_loop
         bad = {"a.cpp": {"compiled": True, "exit": 0, "timeout": False, "covered": {}, "uncovered": {},

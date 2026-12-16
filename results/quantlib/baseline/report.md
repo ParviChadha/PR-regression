@@ -10,7 +10,7 @@
 | Compile success, as generated (new / both versions) | 41.2% / 37.3% |
 | Compile success, after fix.py (new / both versions) | 51.7% / 48.4% |
 | Deterministic on both versions | 572 of 572 compiled-on-both programs (100.0%) |
-| PRs with at least one behavioral difference | 40 of 60 (66.7%) |
+| PRs with at least one behavioral difference | 31 of 60 (51.7%) |
 | Differences by verdict (clusters / programs) | intended 206 / 294, unintended 0 / 0, unclear 11 / 125 |
 | Regression candidates | 0 of 60 classified: none |
 | Changed-line coverage measured | 60 of 60 PRs; at least 80% reached for 23 |
@@ -39,22 +39,22 @@ Recall on seeded regressions: n/a
 | #2945 | 20 (20) | 20/20 / 20/20 | output_diff 15, same 5 | 15 | no regression flagged | 100% of 5 lines | 2 |
 | #2971 | 19 (19) | 0/19 / 0/19 | invalid 19 | 0 | no regression flagged (no measurable changed lines) | n/a | 3 |
 | #2986 | 20 (20) | 13/20 / 0/20 | compile_diff 13, invalid 7 | 13 | no regression flagged | 90% of 38 lines | 4 |
-| #2996 | 20 (20) | 0/20 / 0/20 | compile_diff 13, invalid 7 | 13 | no regression flagged (no measurable changed lines) | n/a | 4 |
+| #2996 | 20 (20) | 0/20 / 0/20 | invalid 20 | 0 | no regression flagged (no measurable changed lines) | n/a | 4 |
 | #2997 | 20 (20) | 20/20 / 20/20 | output_diff 2, same 18 | 2 | no regression flagged (no measurable changed lines) | n/a | 4 |
 | #2999 | 21 (21) | 0/21 / 0/21 | invalid 21 | 0 | no regression flagged (no measurable changed lines) | n/a | 3 |
 | #3000 | 19 (19) | 0/19 / 0/19 | invalid 19 | 0 | no regression flagged (no measurable changed lines) | n/a | 3 |
-| #3001 | 20 (20) | 0/20 / 0/20 | compile_diff 20 | 20 | no regression flagged (no measurable changed lines) | n/a | 2 |
+| #3001 | 20 (20) | 0/20 / 0/20 | invalid 20 | 0 | no regression flagged (no measurable changed lines) | n/a | 2 |
 | #3004 | 20 (20) | 20/20 / 20/20 | same 20 | 0 | no regression flagged (no measurable changed lines) | n/a | 1 |
-| #3005 | 20 (20) | 0/20 / 0/20 | compile_diff 20 | 20 | no regression flagged (no measurable changed lines) | n/a | 4 |
+| #3005 | 20 (20) | 0/20 / 0/20 | invalid 20 | 0 | no regression flagged (no measurable changed lines) | n/a | 4 |
 | #3011 | 19 (19) | 0/19 / 0/19 | invalid 19 | 0 | no regression flagged (no measurable changed lines) | n/a | 3 |
 | #3012 | 20 (20) | 20/20 / 20/20 | output_diff 14, same 6 | 14 | no regression flagged | 100% of 2 lines | 2 |
 | #3014 | 20 (20) | 20/20 / 20/20 | output_diff 4, same 16 | 4 | no regression flagged (no measurable changed lines) | n/a | 4 |
-| #3015 | 19 (19) | 0/19 / 0/19 | compile_diff 19 | 19 | no regression flagged (no measurable changed lines) | n/a | 3 |
+| #3015 | 19 (19) | 0/19 / 0/19 | invalid 19 | 0 | no regression flagged (no measurable changed lines) | n/a | 3 |
 | #3016 | 20 (20) | 20/20 / 20/20 | output_diff 11, same 9 | 11 | no regression flagged | 100% of 1 lines | 3 |
 | #3017 | 20 (20) | 19/20 / 19/20 | invalid 1, output_diff 3, same 16 | 3 | no regression flagged | 100% of 1 lines | 4 |
 | #3022 | 20 (20) | 20/20 / 20/20 | output_diff 16, same 4 | 16 | no regression flagged | 100% of 7 lines | 2 |
 | #3023 | 20 (20) | 20/20 / 9/20 | compile_diff 11, output_diff 9 | 20 | no regression flagged | 84% of 19 lines | 4 |
-| #3025 | 19 (19) | 0/19 / 0/19 | compile_diff 19 | 19 | no regression flagged (no measurable changed lines) | n/a | 2 |
+| #3025 | 19 (19) | 0/19 / 0/19 | invalid 19 | 0 | no regression flagged (no measurable changed lines) | n/a | 2 |
 | #3026 | 20 (20) | 0/20 / 0/20 | invalid 20 | 0 | no regression flagged (no measurable changed lines) | n/a | 3 |
 | #3028 | 19 (19) | 16/19 / 16/19 | invalid 3, output_diff 14, same 2 | 14 | no regression flagged (no measurable changed lines) | n/a | 4 |
 | #3029 | 20 (20) | 0/20 / 0/20 | invalid 20 | 0 | no regression flagged (no measurable changed lines) | n/a | 3 |
@@ -64,7 +64,7 @@ Recall on seeded regressions: n/a
 | #3033 | 20 (20) | 20/20 / 20/20 | output_diff 3, same 17 | 3 | no regression flagged | 100% of 4 lines | 2 |
 | #3034 | 20 (20) | 20/20 / 20/20 | output_diff 4, same 16 | 4 | no regression flagged | 100% of 1 lines | 3 |
 | #3035 | 20 (20) | 20/20 / 20/20 | output_diff 10, same 10 | 10 | no regression flagged | 100% of 1 lines | 2 |
-| #3036 | 20 (20) | 16/20 / 16/20 | compile_diff 2, invalid 2, output_diff 1, same 15 | 3 | no regression flagged, INCONCLUSIVE: only 50% of changed lines reached | 50% of 2 lines | 4 |
+| #3036 | 20 (20) | 16/20 / 16/20 | invalid 4, output_diff 1, same 15 | 1 | no regression flagged, INCONCLUSIVE: only 50% of changed lines reached | 50% of 2 lines | 4 |
 | #3037 | 20 (20) | 20/20 / 20/20 | output_diff 12, same 8 | 12 | no regression flagged | 100% of 5 lines | 2 |
 | #3038 | 20 (20) | 20/20 / 20/20 | output_diff 18, same 2 | 18 | no regression flagged | 100% of 12 lines | 2 |
 | #3039 | 18 (18) | 18/18 / 18/18 | output_diff 14, same 4 | 14 | no regression flagged | 87% of 15 lines | 2 |
@@ -77,7 +77,7 @@ Recall on seeded regressions: n/a
 | #3049 | 20 (20) | 20/20 / 20/20 | output_diff 11, same 9 | 11 | no regression flagged | 100% of 4 lines | 2 |
 | #3050 | 20 (20) | 20/20 / 20/20 | output_diff 10, same 10 | 10 | no regression flagged | 100% of 3 lines | 2 |
 | #3051 | 20 (20) | 20/20 / 20/20 | output_diff 8, same 12 | 8 | no regression flagged | 100% of 6 lines | 2 |
-| #3052 | 20 (20) | 0/20 / 0/20 | compile_diff 1, invalid 19 | 1 | no regression flagged (no measurable changed lines) | n/a | 4 |
+| #3052 | 20 (20) | 0/20 / 0/20 | invalid 20 | 0 | no regression flagged (no measurable changed lines) | n/a | 4 |
 | #3056 | 20 (20) | 0/20 / 0/20 | invalid 20 | 0 | no regression flagged (no measurable changed lines) | n/a | 3 |
 | #3057 | 20 (20) | 0/20 / 0/20 | invalid 20 | 0 | no regression flagged (no measurable changed lines) | n/a | 3 |
 | #3058 | 20 (20) | 2/20 / 2/20 | invalid 18, same 2 | 0 | no regression flagged (no measurable changed lines) | n/a | 3 |
@@ -88,11 +88,11 @@ Recall on seeded regressions: n/a
 | #3064 | 20 (20) | 6/20 / 6/20 | invalid 14, output_diff 5, same 1 | 5 | no regression flagged, INCONCLUSIVE: only 8% of changed lines reached | 8% of 24 lines | 4 |
 | #3067 | 20 (20) | 20/20 / 20/20 | output_diff 13, same 7 | 13 | no regression flagged | 100% of 3 lines | 2 |
 | #3073 | 20 (20) | 0/20 / 0/20 | invalid 20 | 0 | no regression flagged (no measurable changed lines) | n/a | 3 |
-| #3074 | 20 (20) | 9/20 / 9/20 | compile_diff 9, invalid 2, same 9 | 9 | no regression flagged, INCONCLUSIVE: only 0% of changed lines reached | 0% of 4 lines | 4 |
+| #3074 | 20 (20) | 9/20 / 9/20 | invalid 11, same 9 | 0 | no regression flagged, INCONCLUSIVE: only 0% of changed lines reached | 0% of 4 lines | 4 |
 | #3078 | 21 (21) | 0/21 / 0/21 | invalid 21 | 0 | no regression flagged (no measurable changed lines) | n/a | 3 |
 | #3080 | 20 (20) | 0/20 / 0/20 | invalid 20 | 0 | no regression flagged (no measurable changed lines) | n/a | 3 |
-| #3090 | 20 (20) | 0/20 / 0/20 | compile_diff 1, invalid 19 | 1 | no regression flagged (no measurable changed lines) | n/a | 4 |
-| #3095 | 21 (21) | 0/21 / 0/21 | compile_diff 20, invalid 1 | 20 | no regression flagged (no measurable changed lines) | n/a | 4 |
+| #3090 | 20 (20) | 0/20 / 0/20 | invalid 20 | 0 | no regression flagged (no measurable changed lines) | n/a | 4 |
+| #3095 | 21 (21) | 0/21 / 0/21 | invalid 21 | 0 | no regression flagged (no measurable changed lines) | n/a | 4 |
 | #3097 | 20 (20) | 4/20 / 4/20 | invalid 16, same 4 | 0 | no regression flagged (no measurable changed lines) | n/a | 3 |
 
 ## PR #2920: clusters

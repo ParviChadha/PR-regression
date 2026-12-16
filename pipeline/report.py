@@ -22,7 +22,9 @@ Definitions (so the numbers can be defended):
                        one side only is a legitimate API difference, so both numbers are shown.
   in use               entries that are not superseded by a repair
   deterministic        in use, compiles on both versions, and is neither flaky nor a runtime timeout on both
-  behavioral difference an in-use program with status output_diff or compile_diff
+  behavioral difference an in-use program with status output_diff or compile_diff. Saved results made before the
+                       error_signature fix stored some programs that fail the same way on both versions as compile_diff;
+                       they are counted as invalid here (see status_of). Cluster counts still include them.
   regression candidate classify.py judged at least one cluster unintended
   inconclusive         no regression flagged, but changed-line coverage is missing or below 80%: the programs may never
                        have reached the change (a clean result is only trusted when they did)
@@ -39,6 +41,7 @@ ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT))
 from pipeline.common import VARIANTS, Target, write_text  # noqa: E402
+import run  # noqa: E402
 
 
 def load(path):
@@ -84,6 +87,15 @@ def outcome(side):
     return f"output: {out[:140]}" if out else f"exit {side['runs'][0]['exit']}, no output"
 
 
+def status_of(result):
+    """The saved status, except that a program failing with the SAME error on both versions is a broken test, not a
+    difference. results.json files written before run.error_signature was fixed say compile_diff for some of those."""
+    if (result["status"] == "compile_diff" and not result["old"]["compile_ok"] and not result["new"]["compile_ok"]
+            and run.error_signature(result["old"]["compile_stderr"]) == run.error_signature(result["new"]["compile_stderr"])):
+        return "invalid"
+    return result["status"]
+
+
 def collect_pr(tests_dir):
     """Everything the report needs about one PR, or None if the PR has not been through generate + run."""
     tests_dir = Path(tests_dir)
@@ -100,7 +112,8 @@ def collect_pr(tests_dir):
 
     status = {}
     for e in live:
-        status[results[e["file"]]["status"]] = status.get(results[e["file"]]["status"], 0) + 1
+        st = status_of(results[e["file"]])
+        status[st] = status.get(st, 0) + 1
     both_ok = [e for e in live if results[e["file"]]["new"]["compile_ok"] and results[e["file"]]["old"]["compile_ok"]]
     det = [e for e in both_ok if results[e["file"]]["status"] in ("same", "output_diff")]
     cls, cov = load(tests_dir / "classification.json"), load(tests_dir / "coverage.json")

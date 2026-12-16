@@ -112,9 +112,12 @@ def worker(a):
 
 # ---------------------------------------------------------------- host: orchestrate + classify
 def error_signature(stderr):
-    """First compiler error with the location, quoted names and numbers removed, so only its kind is compared."""
+    """First compiler error with the location, quoted names and numbers removed, so only its kind is compared.
+
+    Only lines with "error:" count: "error" alone also matches include paths such as .../<commit sha>/ql/errors.hpp,
+    which differ between the old and the new version and made identical failures look different."""
     for line in stderr.splitlines():
-        if "error" in line.lower():
+        if "error:" in line:
             msg = line.split("error:", 1)[-1]
             msg = re.sub(r"‘[^’]*’|'[^']*'|\"[^\"]*\"", "''", msg)
             return re.sub(r"\d+", "N", msg).strip()

@@ -1,6 +1,6 @@
 # Report: nlohmann-json (baseline pipeline)
 
-59 PR(s) checked, 1173 programs generated, 1173 in use (446 repaired by fix.py). Numbers come only from the files on disk; see the module docstring of pipeline/report.py for each definition.
+59 PR(s) checked, 1173 programs generated, 1173 in use (446 repaired by fix.py; 0 invented library #includes corrected before compiling). Numbers come only from the files on disk; see the module docstring of pipeline/report.py for each definition.
 
 ## Summary
 

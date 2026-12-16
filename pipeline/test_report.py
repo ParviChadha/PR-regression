@@ -88,6 +88,13 @@ class ReportTests(Fixture):
         self.assertEqual((p2["deterministic"], p2["compiled_both_in_use"], p2["differing"]), (1, 2, 0))
         self.assertIsNone(p2["classification"])
 
+    def test_same_failure_on_both_versions_is_not_a_difference(self):
+        def side(sha, msg):
+            return bad(f"In file included from /w/{sha}/ql/errors.hpp:29,\nx.cpp:1:1: error: {msg}")
+        self.assertEqual(report.status_of(res("compile_diff", side("aa", "boom"), side("bb", "boom"), "both")), "invalid")
+        self.assertEqual(report.status_of(res("compile_diff", side("aa", "boom"), side("bb", "bang"), "both")), "compile_diff")
+        self.assertEqual(report.status_of(res("compile_diff", side("aa", "boom"), ok("1"), "old")), "compile_diff")
+
     def test_summary_and_seeded_recall(self):
         recs, s = report.build("t", self.root, self.root / "out")
         self.assertEqual(s["prs_checked"], 2)
